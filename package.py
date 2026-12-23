@@ -21,14 +21,22 @@ args = parser.parse_args()
 repository, separator, digest = args.image.partition("@")
 if not separator or not re.fullmatch(r"sha256:[a-f0-9]{64}", digest):
     parser.error("provide an exact OCI manifest reference")
-if not (args.blobs / digest[7:]).is_file():
-    parser.error("the OCI manifest must already be present in the blob directory")
+
+def verify_blob(path):
+    if path.is_symlink() or not path.is_file() or sha256(path.read_bytes()).hexdigest() != path.name:
+        parser.error(f"missing or invalid content-addressed blob: {path.name}")
+
+
+verify_blob(args.blobs / digest[7:])
+
 
 def stage(path):
     content = path.read_bytes()
     digest = sha256(content).hexdigest()
     blob = args.blobs / digest
-    if not blob.exists():
+    if blob.exists() or blob.is_symlink():
+        verify_blob(blob)
+    else:
         with blob.open("xb") as output:
             output.write(content)
     return "sha256:" + digest
