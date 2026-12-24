@@ -1,0 +1,15 @@
+name: Independent package
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  candidate:
+    uses: fuzzypeanut/fuzzypeanut/.github/workflows/plugin-candidate.yml@f6b82cb9cddcdce45df1d10189c9cf963830660a
+    with:
+      plugin: org.fuzzypeanut.spreadsheets
+      version: 1.0.0-dev.${{ github.run_number }}
+      vite-configs: vite.worker.config.ts vite.native.config.ts
