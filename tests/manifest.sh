@@ -24,6 +24,17 @@ manifest = json.loads(Path("manifest.json").read_text())
 Draft202012Validator(json.loads(Path("/contracts/plugin-manifest.schema.json").read_text()),
                     format_checker=Draft202012Validator.FORMAT_CHECKER).validate(manifest)
 assert manifest["id"] == "org.fuzzypeanut.spreadsheets"
+files = "org.fuzzypeanut.files"
+assert manifest["dependencies"] == [{"id": files, "range": ">=1.0.0-dev.16 <2.0.0", "optional": False}]
+registrations = manifest["registrations"]
+assert registrations["navigation"]["parent"] == files
+[contribution] = registrations["contributions"]
+assert contribution == {"id": "open-editor", "point": files + ".office-editors", "version": "1.0.0",
+                        "handler": "open-editor", "label": "Open in Spreadsheets", "order": 200,
+                        "permission": manifest["id"] + ".personal", "context": []}
+assert any(route["id"] == "personal" and route["permission"] == contribution["permission"]
+           for route in registrations["routes"])
+print("PASS Spreadsheets requires Files and contributes its editor under the personal route permission")
 signature = manifest["integrity"].pop("signature")
 Path("signature").write_bytes(base64.urlsafe_b64decode(signature + "=="))
 Path("payload").write_text(json.dumps(manifest, sort_keys=True, separators=(",", ":")))
