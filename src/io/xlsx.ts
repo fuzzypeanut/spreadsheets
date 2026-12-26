@@ -35,15 +35,17 @@ const hexToArgb = (h: string) => 'FF' + h.replace('#', '').toUpperCase();
 const XLFN = new Set([
   'XLOOKUP', 'XMATCH', 'IFS', 'SWITCH', 'MAXIFS', 'MINIFS', 'CONCAT', 'TEXTJOIN', 'FILTER', 'SORT', 'UNIQUE', 'SEQUENCE',
   'IFNA', 'STDEV.S', 'STDEV.P', 'VAR.S', 'VAR.P', 'MODE.SNGL', 'RANK.EQ', 'PERCENTILE.INC', 'QUARTILE.INC', 'DAYS', 'XOR',
-  'ISFORMULA', 'FORMULATEXT', 'UNICHAR', 'UNICODE',
+  'ISFORMULA', 'FORMULATEXT', 'UNICHAR', 'UNICODE', 'TEXTBEFORE', 'TEXTAFTER', 'TAKE', 'DROP', 'CHOOSECOLS', 'CHOOSEROWS',
 ]);
-const DYNAMIC = new Set(['FILTER', 'SORT', 'UNIQUE', 'SEQUENCE']);
+const DYNAMIC = new Set(['FILTER', 'SORT', 'UNIQUE', 'SEQUENCE', 'TAKE', 'DROP', 'CHOOSECOLS', 'CHOOSEROWS']);
 
 function toExcelFormula(f: string): string {
   return tokenize(f).map((t) => (t.type === 'func' && XLFN.has(t.value as string) ? '_xlfn.' + t.text : t.text)).join('');
 }
 function fromExcelFormula(f: string): string {
-  return f.replace(/_xlfn\.|_xlws\./gi, '').replace(/^=/, '');
+  // Namespace prefixes apply only to function names, never to strings or sheet names.
+  return tokenize(f.replace(/^=/, '')).map(t => t.type === 'func'
+    ? t.text.replace(/^(?:(?:_xlfn|_xlws)\.)+/i, '') : t.text).join('');
 }
 
 function unknownFunctions(f: string): string[] {
@@ -55,15 +57,13 @@ const BORDER_STYLES: BorderStyle[] = ['thin', 'medium', 'thick', 'dashed', 'dott
 // ---------------------------------------------------------------- import
 
 export async function importXLSX(data: ArrayBuffer, title: string): Promise<{ doc: WorkbookJSON; report: FidelityReport }> {
-  await verifyXlsxArchive(data);
+  const lost = await verifyXlsxArchive(data);
   const ExcelJS = await loadExcelJS();
   const x = new ExcelJS.Workbook();
   await x.xlsx.load(data);
-  if (x.properties.date1904) {
-    throw new Error('This workbook uses the unsupported 1904 date system. Convert it to the 1900 date system before importing.');
-  }
-  const lost = new Set<string>();
   const notes = new Set<string>();
+  const macEpoch = x.properties.date1904 === true;
+  if (macEpoch) notes.add('Converted calendar dates from the 1904 date system to the 1900 system. Raw numbers and numeric constants in formulas are unchanged. Check formulas that use date serial numbers.');
   const sheets: Sheet[] = [];
   const idByName = new Map<string, string>();
 
@@ -84,11 +84,25 @@ export async function importXLSX(data: ArrayBuffer, title: string): Promise<{ do
         const formula = (cell as unknown as { formula?: string }).formula;
         if (formula) {
           out.f = fromExcelFormula(formula);
+          const expression = tokenize(out.f);
+          if (expression.some(t => t.type === 'func' && /^(WEBSERVICE|RTD|DDE|CALL|REGISTER\.ID|SQL\.REQUEST)$/i.test(t.text)) ||
+              expression.some(t => t.type === 'bad' && /[|\[]/.test(t.text)) ||
+              expression.some(t => t.type === 'ref' && t.ref?.sheet?.includes('['))) {
+            throw new Error('Formulas using external data are unsupported. The file was not imported.');
+          }
+          if (expression.some(t => t.type === 'bad')) lost.add('Unsupported formula syntax was retained for inspection. Cached answers were discarded.');
           const unk = unknownFunctions(out.f);
           if (unk.length) lost.add(`Unsupported functions (cells show #NAME?): ${[...new Set(unk)].join(', ')}`);
         } else if (v === null || v === undefined) {
           /* style only */
-        } else if (v instanceof Date) out.v = dateToSerial(v);
+        } else if (v instanceof Date) {
+          // ExcelJS has already converted calendar values to UTC using the workbook epoch.
+          // Clock times and elapsed durations must retain their original fraction of a day.
+          const serial = dateToSerial(v);
+          if (!Number.isFinite(serial)) throw new Error('Invalid XLSX calendar date.');
+          const fmt = (cell.numFmt ?? '').replace(/"[^"]*"|\\./g,'');
+          out.v = macEpoch && /h|s/i.test(fmt) && !/[dy]/i.test(fmt) ? serial - 1462 : serial;
+        }
         else if (typeof v === 'number' || typeof v === 'string' || typeof v === 'boolean') out.v = v;
         else if (typeof v === 'object') {
           const o = v as { richText?: { text: string }[]; text?: string; hyperlink?: string; error?: string };
@@ -155,7 +169,8 @@ export async function importXLSX(data: ArrayBuffer, title: string): Promise<{ do
     if (ref && sid && n.ranges.length === 1) names.push({ name: n.name, sheetId: sid, rect: ref.rect });
     else lost.add(`Named range "${n.name}" (non-rectangular or multi-area) was not imported.`);
   }
-  notes.add('Charts, images, pivot tables, macros and threaded comments in XLSX files are not imported.');
+  notes.add('Charts, images, pivot tables and threaded comments are outside the XLSX import subset.');
+  if (!sheets.length) throw new Error('The XLSX file contains no usable worksheets.');
   return {
     doc: { format: 'fuzzypeanut-sheets', version: 1, title, sheets: sheets.map((s) => s.toJSON()), names },
     report: { lost: [...lost], notes: [...notes] },
@@ -300,7 +315,7 @@ export async function exportXLSX(wb: Workbook): Promise<{ data: ArrayBuffer; rep
         const result = isError(val) ? { error: val.code } : val ?? undefined;
         xc.value = { formula: toExcelFormula(cell.f), result } as ExcelJSType.CellFormulaValue;
         if (tokenize(cell.f).some((t) => t.type === 'func' && DYNAMIC.has(t.value as string)))
-          notes.add('Dynamic array formulas (FILTER, SORT, UNIQUE, SEQUENCE) are written as ordinary formulas; older Excel versions show only the first value.');
+          notes.add('Dynamic array formulas are written as ordinary formulas; older Excel versions show only the first value.');
         if (wb.engine.spillAnchor(s.id, r, c) === undefined && Array.isArray(val)) notes.add('Spilled results are recomputed by Excel.');
       } else if (cell.v !== undefined && cell.v !== null) xc.value = cell.v;
       const st = cell.s ?? {};

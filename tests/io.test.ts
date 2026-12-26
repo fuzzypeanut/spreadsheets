@@ -1,3 +1,4 @@
+import {readFile,writeFile} from 'node:fs/promises';
 // File interoperability: CSV and XLSX round trips through the real ExcelJS reader/writer.
 import { describe, expect, it } from 'vitest';
 import ExcelJS from 'exceljs';
@@ -148,15 +149,48 @@ describe('XLSX round trip (ExcelJS writer → ExcelJS reader)', () => {
   });
 });
 
-it('rejects unsupported 1904 date workbooks before presenting recalculated values', async () => {
+it('recalculates date formulas after converting 1904 workbooks', async () => {
   const xlsx=new ExcelJS.Workbook();
   xlsx.properties.date1904=true;
   xlsx.addWorksheet('Dates').getCell('A1').value={formula:'DATE(2024,1,1)',result:43830};
   const data=await xlsx.xlsx.writeBuffer();
-  await expect(importXLSX(data,'Legacy date system')).rejects.toThrow(/1904 date system/);
+  const {doc,report}=await importXLSX(data,'Legacy date system');
+  expect(report.notes.join(' ')).toContain('1904 date system');
+  expect(v(Workbook.fromJSON(doc),'A1')).toBe(45292);
 });
 
 it('rejects truncated XLSX archives', async () => {
   const {data}=await exportXLSX(book({A1:1}));
   await expect(importXLSX(data.slice(0,-30),'Truncated')).rejects.toThrow(/XLSX archive/);
+});
+
+for(const year of [1900,1904]) {
+  it('imports the independent '+year+' calendar, clock and formula fixture', async()=>{
+    const bytes=await readFile('tests/fixtures/ledger-'+year+'.xlsx');
+    const {doc,report}=await importXLSX(Uint8Array.from(bytes).buffer,'Ledger');
+    const wb=Workbook.fromJSON(doc);
+    expect(v(wb,'A1')).toBeCloseTo(45351+13.5/24,8);
+    expect(v(wb,'A2')).toBeCloseTo(8.25/24,8);
+    expect(v(wb,'B1')).toBe(125);
+    expect(v(wb,'C1')).toBe(175);
+    expect(v(wb,'D1')).toBe('_xlfn.Keep this literal');
+    expect(v(wb,'D2')).toBe('#NAME?');
+    expect(v(wb,'D3')).toBe('red');
+    expect(report.lost.join(' ')).toContain('UNRECOGNIZED');
+    expect(report.notes.join(' ').includes('1904 date system')).toBe(year===1904);
+    const {data}=await exportXLSX(wb);
+    if(process.env.OFFICE_OUTPUT) await writeFile(process.env.OFFICE_OUTPUT+'/ledger-'+year+'.xlsx',new Uint8Array(data));
+  });
+}
+it('refuses formulas that retrieve external data',async()=>{
+  const xlsx=new ExcelJS.Workbook();
+  xlsx.addWorksheet('Ledger').getCell('A1').value={formula:'WEBSERVICE("https://example.invalid/")',result:5};
+  await expect(importXLSX(await xlsx.xlsx.writeBuffer(),'Remote')).rejects.toThrow(/external data/);
+});
+
+it('refuses macro and external metadata and names discarded drawing parts',async()=>{
+  const load=async(name:string)=>importXLSX(Uint8Array.from(await readFile('tests/fixtures/'+name+'.xlsx')).buffer,name);
+  await expect(load('macro')).rejects.toThrow(/macros/i);
+  await expect(load('external')).rejects.toThrow(/external data/i);
+  expect((await load('drawing')).report.lost.join(' ')).toContain('drawings');
 });

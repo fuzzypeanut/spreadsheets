@@ -277,3 +277,18 @@ describe('undo/redo', () => {
     expect(sheetId).toBeTruthy();
   });
 });
+
+describe('Office selection and delimiter functions',()=>{
+  it('selects signed slices and repeated indices',()=>{
+    const wb=book({A1:'=TAKE({1,2;3,4},-1)',A3:'=DROP({1,2;3,4},1,-1)',
+      A5:'=CHOOSECOLS({1,2,3},-1,1,1)',A7:'=CHOOSEROWS({1;2;3},-2,1)',
+      A10:'=TAKE({1,2},0)',A11:'=CHOOSECOLS({1,2},3)'});
+    expect(['A1','B1','A3','A5','B5','C5','A7','A8','A10','A11'].map(a=>v(wb,a)))
+      .toEqual([3,4,3,3,1,1,2,1,'#CALC!','#VALUE!']);
+  });
+  it('counts delimiters from either side and handles missing values',()=>{
+    const wb=book({A1:'=TEXTAFTER("a,b,c",",",-1)',A2:'=TEXTBEFORE("One X TWO","x",1,1)',
+      A3:'=TEXTBEFORE("a","|",1,0,1)',A4:'=TEXTAFTER("a","|",1,0,0,"missing")',A5:'=TEXTBEFORE("a","x")'});
+    expect(['A1','A2','A3','A4','A5'].map(a=>v(wb,a))).toEqual(['c','One ','a','missing','#N/A']);
+  });
+});

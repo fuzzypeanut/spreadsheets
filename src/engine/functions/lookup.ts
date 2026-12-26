@@ -421,3 +421,45 @@ def(C, 'UNIQUE', 'UNIQUE(range)', 'Unique rows of a range, in order of appearanc
   }
   return out;
 });
+
+for (const name of ['TAKE', 'DROP'] as const) {
+  def(C, name, name+'(array, rows, [columns])', 'Select or exclude rows and columns from either edge.', 2, 3, 'raw', (args,ctx) => {
+    const matrix = toMatrix(args[0],ctx);
+    const bounds = (count:Value|undefined, length:number) => {
+      if (count == null) return [0,length];
+      const raw = toNumber(toScalar(count,ctx));
+      if (isError(raw)) return raw;
+      const n = Math.trunc(raw);
+      const size = Math.min(Math.abs(n),length);
+      if (name === 'TAKE') return n < 0 ? [length-size,length] : [0,size];
+      return n < 0 ? [0,length-size] : [size,length];
+    };
+    const rows = bounds(args[1],matrix.length);
+    if (isError(rows)) return rows;
+    const cols = bounds(args[2],matrix[0]?.length ?? 0);
+    if (isError(cols)) return cols;
+    if (rows[1] === rows[0] || cols[1] === cols[0]) return err('#CALC!', 'The resulting array is empty.');
+    return matrix.slice(...rows).map(row=>row.slice(...cols));
+  });
+}
+
+for (const name of ['CHOOSECOLS','CHOOSEROWS'] as const) {
+  def(C,name,name+'(array, index1, [index2, ...])','Select, reorder or repeat rows or columns.',2,255,'raw',(args,ctx)=>{
+    const matrix=toMatrix(args[0],ctx);
+    const columns=name==='CHOOSECOLS';
+    const limit=columns ? matrix[0]?.length??0 : matrix.length;
+    const indices:number[]=[];
+    for (const arg of args.slice(1)) {
+      for (const row of toMatrix(arg,ctx)) for (const value of row) {
+        const number=toNumber(value);
+        if (isError(number)) return number;
+        const n=Math.trunc(number);
+        if (!n || Math.abs(n)>limit) return err('#VALUE!', 'Index outside array.');
+        if ((indices.length+1)*(columns ? matrix.length : matrix[0]?.length??0)>1_000_000)
+          return err('#NUM!', 'Selected array exceeds the calculation limit.');
+        indices.push(n<0 ? limit+n : n-1);
+      }
+    }
+    return columns ? matrix.map(row=>indices.map(index=>row[index])) : indices.map(index=>matrix[index].slice());
+  });
+}

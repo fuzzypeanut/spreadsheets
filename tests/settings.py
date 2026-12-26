@@ -76,15 +76,19 @@ def token(org, who, **extra):
         signed = run("openssl","pkeyutl","-sign","-rawin","-inkey","issuer.pem","-in",message.name)
     return payload + "." + encoded(signed)
 
-def request(path="settings/personal", fields=None, who=actor, expected=200, admin=False, org="org-first"):
-    method = "GET" if fields is None else "PUT"
+def request(path="settings/personal", fields=None, who=actor, expected=200, admin=False, org="org-first", method=None, revision=None, key=None):
+    method = method or ("GET" if fields is None else "PUT")
     tls = ssl.create_default_context(cafile=root/"ca.crt")
     tls.load_cert_chain(root/"tls.crt",root/"tls.key")
     headers = {"Authorization":"Bearer "+token(org, who, **({"delegated_by":"admin-gateway"} if admin else {})),"Content-Type":"application/json"}
+    if method != "GET":
+        headers["Idempotency-Key"] = key or str(uuid4())
+    if revision is not None:
+        headers["If-Match"] = f'"{revision}"'
     target = url.rsplit("/",1)[0] + "/" + path
     try:
         answer = urlopen(Request(target, method=method, headers=headers,
-                                 data=json.dumps(fields).encode() if fields else None), context=tls, timeout=5)
+                                 data=json.dumps(fields,separators=(",",":")).encode() if fields else None), context=tls, timeout=5)
     except HTTPError as error:
         answer = error
     with answer:
@@ -125,9 +129,32 @@ def settings():
     diagnosis = request(report,admin=True)
     assert diagnosis == request("settings/effective")
     assert diagnosis["values"][key] == dict(value="dark",source="personal")
+    exercise_edits()
     print("PASS settings validation, diagnosis, isolation and replay")
 
+def exercise_edits():
+    meta = {field:[] for field in ("merges","condFormats","validations","charts","comments","rowSizes","colSizes","hiddenRows","hiddenCols")}
+    meta.update(gridlines=True,dims=dict(rows=51000,cols=10),frozen=dict(rows=0,cols=0))
+    sheet = dict(id="sheet",name="Ledger",meta=meta,cells=[])
+    content = dict(format="fuzzypeanut-sheets",version=1,title="Ledger",sheets=[sheet],names=[])
+    created = request("workbooks",dict(title="Ledger",content=content),method="POST",expected=201)
+    path = "workbooks?id="+created["id"]
+    route = path+"&operation=edit"
+    entries = [[row,0,dict(v=row)] for row in range(50000)]
+    delta = dict(cells=[dict(sheet="sheet", entries=entries)])
+    key = str(uuid4())
+    saved = request(route,delta,revision=1,key=key)
+    assert saved["revision"] == 2 and request(route,delta,revision=1,key=key) == saved
+    entries.append([50000,0,dict(v=50000)])
+    request(route,delta,revision=2,expected=400)
+    loaded = request(path)
+    assert loaded["revision"] == 2
+    assert loaded["content"]["sheets"][0]["cells"] == entries[:-1]
+    write("large-workbook",path)
+    print("PASS one atomic 50,000-cell edit, replay and unchanged data after an oversized edit")
+
 def persisted():
+    assert len(request((root/"large-workbook").read_text())["content"]["sheets"][0]["cells"]) == 50000
     assert ready()["revision"] == 1
     assert request(fields=dict(revision=1,requestId=str(uuid4()),values={"org.fuzzypeanut.spreadsheets.theme":None}))["values"] == {}
     print("PASS settings persistence and reset")

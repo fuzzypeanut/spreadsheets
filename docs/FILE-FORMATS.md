@@ -11,6 +11,21 @@
 Every import and export that loses something shows a report listing it
 ("Not preserved" and "Notes").
 
+## XLSX compatibility checks
+
+The importer checks the package before handing it to ExcelJS. It refuses
+macro-enabled content types, VBA projects, embedded objects, external workbook
+links, external data relationships and remote data formulas. Hyperlinks are
+converted to text. A drawing, chart, image, pivot table or threaded-comment
+part is listed in the loss report. Unsupported function names stay in the
+formula and evaluate to `#NAME?`. Cached answers do not replace formulas.
+
+Calendar dates in 1904 workbooks are converted to the 1900 system. Times and
+elapsed durations keep their fractional-day representation. Numeric constants
+are ambiguous, so they stay unchanged and the report asks the user to check
+date serial arithmetic. The original workbook remains the reference for date
+validation rules and early dates around Excel's 1900 leap-year exception.
+
 ## XLSX supported subset
 
 Preserved in both directions (covered by `tests/io.test.ts`):
@@ -36,7 +51,7 @@ Preserved in both directions (covered by `tests/io.test.ts`):
 Not preserved (reported when encountered or exported):
 
 - Charts (kept in the native format; not written to or read from XLSX), images,
-  pivot tables, macros, threaded comments (exported as nothing; notes are kept),
+  pivot tables, threaded comments (exported as nothing; notes are kept),
   rich text runs (flattened), hyperlinks (text only), theme colours (fall back
   to defaults), gradient fills, rotated text, print settings and built-in names,
   multi-area named ranges, filter criteria, dynamic-array metadata (older Excel

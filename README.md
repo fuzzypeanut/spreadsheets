@@ -57,7 +57,7 @@ opens an example, `?access=viewer` simulates read-only access.
   (case, whole cell, regex, formulas, all sheets), sorting (sheet or range,
   multiple keys, header row), filters (by values or condition), named ranges,
   remove duplicates.
-- **Calculation engine** (`src/engine`): 189 functions (see
+- **Calculation engine** (`src/engine`): 195 functions (see
   [docs/FUNCTIONS.md](docs/FUNCTIONS.md)), relative/absolute/mixed references,
   cross-sheet and whole-column/row references, named ranges, array constants,
   dynamic arrays that spill (FILTER, SORT, UNIQUE, SEQUENCE, array arithmetic),

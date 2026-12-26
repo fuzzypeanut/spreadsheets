@@ -378,3 +378,33 @@ sfn(I, 'N', 'N(value)', 'Value as a number (text gives 0).', 1, 1, (a) => {
 def(I, 'ARRAYFORMULA', 'ARRAYFORMULA(array_formula)', 'Evaluates an expression as an array (arrays spill by default).', 1, 1, 'raw', (args) => args[0]);
 
 export type _M = Matrix;
+
+for (const name of ['TEXTBEFORE','TEXTAFTER'] as const) {
+  sfn(T,name,name+'(text, delimiter, [instance], [match_mode], [match_end], [if_not_found])',
+    'Return the text before or after a delimiter, counting from either end.',2,6,a=>{
+      const text=s(a,0), delimiter=s(a,1), instance=n(a,2,1), mode=n(a,3,0), end=n(a,4,0);
+      if (isError(text)) return text;
+      if (isError(delimiter)) return delimiter;
+      if (isError(instance)) return instance;
+      if (isError(mode)) return mode;
+      if (isError(end)) return end;
+      const count=Math.trunc(instance);
+      if (!count || ![0,1].includes(mode) || ![0,1].includes(end) || (text.length && Math.abs(count)>text.length))
+        return err('#VALUE!', 'Invalid delimiter search arguments.');
+      const before=name==='TEXTBEFORE';
+      if (!delimiter) return before === (count<0) ? text : '';
+      const source=mode?text.toLowerCase():text;
+      const target=mode?delimiter.toLowerCase():delimiter;
+      let pos=count>0?0:source.length;
+      for (let i=0;i<Math.abs(count);i++) {
+        const found=count>0?source.indexOf(target,pos):pos<target.length?-1:source.lastIndexOf(target,pos-target.length);
+        if (found<0) {
+          if (end && i===Math.abs(count)-1) return before===(count>0)?text:'';
+          return a[5]??err('#N/A','Delimiter not found.');
+        }
+        if (i===Math.abs(count)-1) return before?text.slice(0,found):text.slice(found+target.length);
+        pos=count>0 ? found+target.length : found;
+      }
+      return err('#N/A','Delimiter not found.');
+    });
+}

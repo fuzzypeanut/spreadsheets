@@ -12,7 +12,7 @@ export default defineConfig({
       const entry=bundle['main.js'];
       const styles=Object.values(bundle).filter(file=>file.type==='asset'&&file.fileName.endsWith('.css'));
       if (entry?.type!=='chunk'||styles.length!==1||styles[0].type!=='asset') throw new Error('Expected native module and stylesheet');
-      const exported=entry.code.match(/export\s*\{\s*(\w+)\s+as\s+mount\s*\};?\s*$/);
+      const exported=entry.code.match(/export\s*\{\s*([a-zA-Z_$][\w$]*)\s+as\s+mount\s*\};?\s*$/);
       if (!exported || !exported[1]) throw new Error('Expected one native mount export');
       const ui=entry.code.slice(0,exported.index);
       const worker=readFileSync('dist-native-worker/worker.js','utf8');
