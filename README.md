@@ -1,5 +1,19 @@
 # FuzzyPeanut Spreadsheets
 
+[Application PRDs](prds/README.md)
+
+## Standalone builds
+
+Run from this repository with Docker. The backend uses the Rust SDK and Office provider from the platform revision in `compat/suite.json`. The frontend uses the design system at the same revision. Update the Cargo manifest, lockfile and suite pin together.
+
+```sh
+docker build -f Web.Dockerfile .
+docker build --target test .
+docker build .
+```
+
+The web build checks types, runs unit tests and builds both the standalone editor and the native module. The final web image carries the native distribution under `/dist`. Signed installation and retained-data qualification remain open under PRD 0052.
+
 A browser spreadsheet editor for the FuzzyPeanut groupware suite, built with
 **Svelte 5, TypeScript and Vite**. It has its own calculation engine, a
 canvas-rendered virtual grid, CSV/XLSX interoperability and replaceable
@@ -108,9 +122,11 @@ BroadcastChannel between tabs, in-memory) for development and tests.
 
 ## Files and Mail
 
-Spreadsheets provides the optional `org.fuzzypeanut.spreadsheets.resources` 1.0.0 capability ([contract](../../contracts/capabilities/office-resources.openapi.json)). When Files and Mail are installed after it in the same organization:
+Spreadsheets provides the optional `org.fuzzypeanut.spreadsheets.resources` 1.0.0 capability ([contract](https://github.com/fuzzypeanut/fuzzypeanut/blob/main/contracts/capabilities/office-resources.openapi.json)). When Files and Mail are installed after it in the same organization:
 
 - Files can create a workbook from a folder, or link an existing one, and open it here.
 - Mail can attach a copy of a workbook, directly or through its Files link.
 
-Copies are exported only in the native `.json` format (`application/json`), up to 8 MiB. Standard formats such as XLSX and CSV are available from the editor's own export, not through the capability. Every request, including each chunk of an export, rechecks the member's current access to the workbook, and a copy grants the recipient no access to the original. [Interoperability record](../../docs/evidence/native-interoperability-integration/README.md)
+Copies are exported only in the native `.json` format (`application/json`), up to 8 MiB. Standard formats such as XLSX and CSV are available from the editor's own export, not through the capability. Every request, including each chunk of an export, rechecks the member's current access to the workbook, and a copy grants the recipient no access to the original. [Interoperability record](https://github.com/fuzzypeanut/fuzzypeanut/blob/main/docs/evidence/native-interoperability-integration/README.md)
+
+Pull requests use the platform revision in `compat/suite.json`. Weekly and manually dispatched CI test the same application against the newest platform `v*` tag's contracts and deployment fixtures (main until the first tag). The SDK and design system stay pinned. These checks do not authorize a release or change the suite manifest.
