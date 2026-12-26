@@ -1,0 +1,79 @@
+#!/usr/bin/env bash
+set -euo pipefail
+tests=$(cd "$(dirname "$0")" && pwd)
+cd "${FP_PLATFORM_DIR:?Set FP_PLATFORM_DIR to the pinned platform}"
+root=$(mktemp -d /tmp/fp-spreadsheets-test.XXXXXXXX)
+project="fp-spreadsheets-$(basename "$root" | cut -d . -f 2 | tr '[:upper:]' '[:lower:]')"
+export FP_SECRETS_DIR="$root"
+postgres=postgres@sha256:64c8b0d31e4ab6ea665e8426ea406a94bf52de3c05b3a4a8bf713704eefa9328
+python=python@sha256:168d3a5d10f2152f8e8d77b6843ac82c22a846cfefeef7afdf9aa630404e82a7
+authorization=${FP_TEST_AUTHORIZATION_IMAGE:-fuzzypeanut-authorization:controlled-0004}
+spreadsheets=${FP_TEST_SPREADSHEETS_IMAGE:-fuzzypeanut-spreadsheets:implementation}
+compose() { docker compose -p "$project" -f components/deploy/compose.yaml -f components/deploy/tests/compose.test.yaml "$@"; }
+cleanup() {
+    docker rm -f "$project-spreadsheets" "$project-authorization" >/dev/null 2>&1 || true
+    compose down --volumes >/dev/null 2>&1 || true
+    docker run --rm --network none -v "$root:/fixture" --entrypoint sh "$postgres" -ec 'find /fixture -mindepth 1 -delete'
+    rmdir "$root"
+}
+trap cleanup EXIT
+docker run --rm --network none -v "$root:/fixtures" -v "$PWD/components/deploy/tests:/tests:ro" \
+    --entrypoint sh "$postgres" /tests/make-fixtures.sh
+fixture() {
+    docker run --rm --network "${project}_postgres" --user 999:999 -v "$root/client:/fixture" \
+        -v "$tests:/tests:ro" "$python" python -B /tests/settings.py "$@"
+}
+compose up -d --wait postgres
+fixture prepare
+compose exec -T postgres sh -ec 'export PGUSER=postgres PGPASSWORD="$(cat /run/fp/admin-password)"
+    sh /etc/fp/provision-db.sh authorization /fixture/first-migration /fixture/first-runtime >/dev/null
+    sh /etc/fp/provision-db.sh spreadsheets /fixture/second-migration /fixture/second-runtime application >/dev/null'
+run_authority() {
+    docker run --rm --network "${project}_postgres" --user 999:999 -v "$root/client:/fixture:ro" \
+        -e FP_DATABASE_URL_FILE=/fixture/authorization-migration "$authorization" "$@"
+}
+run_authority migrate
+run_authority workload-key admit spreadsheets-test fixture-issuer /fixture/issuer.pub
+run_authority workload-key admit spreadsheets-test "fp.workload.$(printf '%064d' 0)" /fixture/readiness.pub
+for org in org-first org-second; do run_authority install-policy spreadsheets-test "$org" 0 "/fixture/policy-$org"; done
+docker run -d --name "$project-authorization" --network "${project}_postgres" --network-alias fp-client \
+    --user 999:999 -v "$root/client:/run/fp:ro" -v "$root/client:/fixture:ro" -e FP_DATABASE_URL_FILE=/run/fp/authorization-runtime \
+    -e FP_DELEGATION_ISSUER=fixture-issuer -e FP_SETTINGS_GATEWAY_ISSUER=admin-gateway -e FP_SETTINGS_ADMIN_ORGANIZATION=org-first \
+    -e FP_WORKLOAD_TRUST_FILE=/run/fp/trust -e FP_INSTALLATION_CEILING_FILE=/run/fp/ceiling \
+    "$authorization" >/dev/null
+docker run --rm --network "${project}_postgres" -v "$root/client:/fixture:ro" \
+    -e FP_DATABASE_URL_FILE=/fixture/spreadsheets-migration "$spreadsheets" migrate
+docker run -d --name "$project-spreadsheets" --network "${project}_postgres" --network-alias client \
+    --read-only --cap-drop ALL --security-opt no-new-privileges -v "$root/client:/run/fp/workload:ro" -v "$root/client:/fixture:ro" "$spreadsheets" >/dev/null
+fixture crud || { docker logs "$project-spreadsheets"; docker logs "$project-authorization"; exit 1; }
+docker restart "$project-spreadsheets" >/dev/null
+fixture persisted
+# A successful diagnosis writes one content-free receipt. Denials add none.
+compose exec -T postgres sh -ec 'export PGUSER=postgres PGPASSWORD="$(cat /run/fp/admin-password)"
+    psql -X -v ON_ERROR_STOP=1 -d fp_spreadsheets -At' <<'SQL' | grep -Fx '1|1'
+SELECT count(*), count(*) FILTER (WHERE actor='bffffa2f-48e8-4113-9d7c-d0c24c34b64e'
+    AND subject=actor AND organization='org-first' AND occurred_at IS NOT NULL)
+FROM editor_setting_audit WHERE operation='diagnosis';
+SQL
+echo "PASS only the authorized diagnosis recorded its actor, subject, organization and time"
+
+# Validate only the synthetic settings transcript. Keep service keys out of this container.
+docker run --rm -i -v "$tests/manifest-requirements.lock:/requirements.lock:ro" \
+    -v "$PWD/contracts/settings/v1.openapi.json:/settings.json:ro" \
+    -v "$root/client/settings.jsonl:/responses:ro" "$python" sh -se <<'CHECK'
+pip install -q --disable-pip-version-check --no-cache-dir --require-hashes -r /requirements.lock
+python - <<'PYTEST'
+import json
+from pathlib import Path
+from jsonschema import Draft202012Validator
+contract = json.loads(Path('/settings.json').read_text())
+seen = set()
+for line in Path('/responses').read_text().splitlines():
+    schema, instance = json.loads(line)
+    Draft202012Validator({**contract, "$ref": "#/components/schemas/" + schema},
+                         format_checker=Draft202012Validator.FORMAT_CHECKER).validate(instance)
+    seen.add(schema)
+assert seen == {"Snapshot", "Write", "Effective", "Diagnosis", "Conflict"}, seen
+print("PASS live settings exchanges conform to the platform settings v1 contract")
+PYTEST
+CHECK

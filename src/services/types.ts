@@ -143,6 +143,8 @@ type WorkbookDraft = {revision:number;content:WorkbookJSON};
 
 /** Everything the editor needs from its host. */
 export interface Services {
+  theme?: 'light' | 'dark';
+  setTheme?(value: 'light' | 'dark'): void;
   native?: boolean;
   discussions?: DiscussionsService;
   localDraft?(id:string,onError:()=>void):{

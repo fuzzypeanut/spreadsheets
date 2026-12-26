@@ -19,5 +19,5 @@ mkdir "$target"
 git init -q "$target"
 git -C "$target" fetch -q --depth 1 "$repository" "$revision"
 test "$(git -C "$target" rev-parse FETCH_HEAD)" = "$revision"
-git -C "$target" checkout -q FETCH_HEAD -- contracts components/deploy components/authorization
+git -C "$target" checkout -q FETCH_HEAD -- contracts components/deploy components/authorization components/shell
 echo "Platform $1 at $revision"

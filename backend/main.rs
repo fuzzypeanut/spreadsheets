@@ -1,3 +1,4 @@
+mod settings;
 mod audit;
 mod books;
 mod comments;
@@ -85,7 +86,7 @@ async fn actor(app: &App, headers: &HeaderMap) -> Result<Claims, Fault> {
     Ok(who)
 }
 
-async fn checked_actor(app: &App, headers: &HeaderMap) -> Result<Claims, Fault> {
+fn unverified_claims(app: &App, headers: &HeaderMap) -> Result<Claims, Fault> {
     let mut auth = headers.get_all(header::AUTHORIZATION).iter();
     let token = auth.next().and_then(|value| value.to_str().ok())
         .and_then(|value| value.strip_prefix("Bearer ")).filter(|value| value.len() <= 4096)
@@ -100,6 +101,13 @@ async fn checked_actor(app: &App, headers: &HeaderMap) -> Result<Claims, Fault> 
     if app.organization != claims.organization_id {
         return Err(DENIED);
     }
+    claims.delegation = token.to_owned();
+    Ok(claims)
+}
+
+async fn checked_actor(app: &App, headers: &HeaderMap) -> Result<Claims, Fault> {
+    let claims = unverified_claims(app, headers)?;
+    let token = &claims.delegation;
     let resource = ResourceReference {
         organization_id: claims.organization_id.clone(),
         owner: PLUGIN.into(),
@@ -109,7 +117,7 @@ async fn checked_actor(app: &App, headers: &HeaderMap) -> Result<Claims, Fault> 
     };
     // The Authorization authority validates the signature and exact claims of this same proof.
     match app.authorization.authorization(ACTION, &resource, token).await {
-        Ok(true) => { claims.delegation = token.to_owned(); Ok(claims) },
+        Ok(true) => Ok(claims),
         Ok(false) | Err(fuzzypeanut_sdk::Error::Api { status: 401 | 403, .. }) => Err(DENIED),
         Err(_) => Err(UNAVAILABLE),
     }
@@ -176,6 +184,8 @@ async fn main() -> Result<()> {
         .route("/api/v1/plugins/org.fuzzypeanut.spreadsheets/workbooks/{id}/recipients",
             axum::routing::post(sharing::search).layer(DefaultBodyLimit::max(4096)))
         .route(PATH, any(books::workbooks))
+        .route("/api/v1/plugins/org.fuzzypeanut.spreadsheets/settings/{level}", axum::routing::get(settings::get).put(settings::put).layer(DefaultBodyLimit::max(16384)))
+        .route("/api/v1/plugins/org.fuzzypeanut.spreadsheets/settings/diagnosis/{member}", axum::routing::get(settings::diagnose).layer(DefaultBodyLimit::max(1024)))
         .route("/health", axum::routing::get(health))
         .route("/.well-known/fp/readiness", axum::routing::post(readiness))
         .layer(DefaultBodyLimit::max(MAX_CONTENT + 4096))

@@ -114,7 +114,7 @@ export class App {
 
   constructor(services: Services) {
     this.services = services;
-    this.theme = services.native ? 'light' : loadTheme();
+    this.theme = services.native ? (services.theme ?? 'light') : loadTheme();
     this.attach(this.wb);
     this.sheetId = this.wb.sheets[0].id;
     services.identity.currentUser().then((u) => (this.userName = u.name));
@@ -1325,6 +1325,7 @@ export class App {
 
   setTheme(t: 'light' | 'dark') {
     this.theme = t;
+    if (this.services.native) { this.services.setTheme?.(t); return; }
     try {
       localStorage.setItem('fp-sheets:theme', t);
     } catch {
