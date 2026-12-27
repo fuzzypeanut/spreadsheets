@@ -230,7 +230,7 @@ export class App {
       },
       onSnapshot: snapshot=>this.setWorkbook(Workbook.fromJSON(snapshot)),
       rebaseCells: (ops,base)=>{
-        // An open cell editor keeps its own text; only an update to that very cell must wait.
+        // An open cell editor keeps its own text. An update to that very cell is refused, and the editor shows the conflict.
         const editing=this.editor;
         if (editing && ops.some(op=>op.t==='cell' && op.s===editing.sheetId && op.r===editing.row && op.c===editing.col)) return false;
         const sheets=new Map(base.sheets.map(sheet=>[sheet.id,new Map(sheet.cells.map(([r,c,cell])=>[r*16384+c,cell]))]));
