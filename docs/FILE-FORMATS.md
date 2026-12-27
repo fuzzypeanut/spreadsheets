@@ -15,16 +15,26 @@ Every import and export that loses something shows a report listing it
 
 The importer checks the package before handing it to ExcelJS. It refuses
 macro-enabled content types, VBA projects, embedded objects, external workbook
-links, external data relationships and remote data formulas. Hyperlinks are
-converted to text. A drawing, chart, image, pivot table or threaded-comment
-part is listed in the loss report. Unsupported function names stay in the
-formula and evaluate to `#NAME?`. Cached answers do not replace formulas.
+links, external data relationships, remote data formulas and Strict Open XML
+workbooks. Drawings, charts, images, form controls, pivot tables and threaded
+comments are listed in the loss report, as are iterative calculation,
+"precision as displayed", protection, outline groups, sparklines and
+scenarios. Unsupported function names stay in the formula and evaluate to
+`#NAME?`.
+
+Stored results never replace formulas. The importer calculates the workbook
+once and compares it with the results in the file. The report names the
+formulas that differ. Formulas that depend on the clock or on random numbers
+are left out of this comparison.
+
+Files beyond the workbook limits (64 sheets, 450,000 cells) are refused with
+the limit in the message.
 
 Calendar dates in 1904 workbooks are converted to the 1900 system. Times and
 elapsed durations keep their fractional-day representation. Numeric constants
 are ambiguous, so they stay unchanged and the report asks the user to check
-date serial arithmetic. The original workbook remains the reference for date
-validation rules and early dates around Excel's 1900 leap-year exception.
+date serial arithmetic. The original workbook remains the reference for early
+dates around Excel's 1900 leap-year exception.
 
 ## XLSX supported subset
 
@@ -33,29 +43,37 @@ Preserved in both directions (covered by `tests/io.test.ts`):
 - Sheets (names, order, tab colours), cell values (numbers, text, booleans,
   dates as serials with their format), formulas (with cached results so
   other readers can show values before recalculating), error values.
-- Newer functions are written with Excel's `_xlfn.` prefix and read back without it.
+- Newer functions are written with Excel's `_xlfn.` and `_xlws.` prefixes, and
+  LET and LAMBDA names with `_xlpm.`. All are read back without them.
+- Formulas that return arrays are written as array formulas with their current
+  size. In Excel they do not grow with their data. On import, array formulas
+  spill again, and other formulas get `@` where Excel would use one value.
 - Shared formulas are expanded on import.
+- Table names and columns in formulas become cell references on import. Named
+  formulas and constants are written out where they are used.
 - Number formats, fonts (name, size, bold, italic, underline, strike, colour),
   solid fills, horizontal/vertical alignment, wrapping, borders (thin, medium,
-  thick, dashed, dotted, double; other Excel styles map to the nearest).
+  thick, dashed, dotted, double; other Excel styles map to the nearest). Theme
+  and indexed colours are imported as the colour they show.
 - Merged cells, column widths, row heights, hidden rows/columns, frozen panes,
   gridline visibility.
 - Named ranges (single rectangular ranges).
-- Data validation: lists (inline and range), whole/decimal numbers, dates,
-  custom formulas; checkboxes are exported as TRUE/FALSE lists.
+- Data validation: lists (inline and range), decimal numbers, dates, custom
+  formulas; checkboxes are exported as TRUE/FALSE lists. Rules for whole
+  numbers, times, text lengths and calculated limits are imported as formulas.
 - Conditional formatting: cell-value comparisons, text contains, custom
-  formulas, 2- and 3-colour scales (begins/ends-with and empty/not-empty rules are
-  exported as equivalent formulas).
+  formulas, 2- and 3-colour scales (text and empty/not-empty rules are exported
+  as equivalent formulas and recognised again on import).
 - Cell notes.
 
 Not preserved (reported when encountered or exported):
 
 - Charts (kept in the native format; not written to or read from XLSX), images,
   pivot tables, threaded comments (exported as nothing; notes are kept),
-  rich text runs (flattened), hyperlinks (text only), theme colours (fall back
-  to defaults), gradient fills, rotated text, print settings and built-in names,
-  multi-area named ranges, filter criteria, dynamic-array metadata (older Excel
-  versions show only the first value of a spilling formula).
+  rich text runs (flattened), hyperlinks (text only), table styles
+  and table filters, gradient and pattern fills, rotated text, print settings
+  and built-in names, multi-area named ranges, filter criteria, what-if data
+  tables (imported as fixed values).
 - Functions the engine does not implement are imported as written and show
   `#NAME?`; the import report lists them.
 
@@ -64,11 +82,22 @@ Not preserved (reported when encountered or exported):
 `tests/io.test.ts` writes workbooks with the exporter and reads them back with
 the importer, both through the real ExcelJS reader/writer, and also reads a
 workbook authored directly with ExcelJS's own API (shared formulas, rich text,
-dates, an unsupported function). `e2e/files.spec.ts` downloads an XLSX from the
+dates, an unsupported function). It also reads the workbooks in
+`tests/fixtures`, which openpyxl wrote. `e2e/files.spec.ts` downloads an XLSX from the
 running app and re-imports it through the UI.
+
+`tests/office-client.sh` exchanges files with LibreOffice Calc. The exporter
+writes a workbook with the formula catalog and a workbook with names, styles,
+validation and conditional formats. LibreOffice opens them without a network,
+recalculates every formula and saves them. The importer then has to find the
+same results and rules. A deliberately wrong stored result proves that
+LibreOffice recalculated. The files LibreOffice wrote are also kept in
+`tests/fixtures/libreoffice` for the normal unit test run. Newer functions that
+the LibreOffice version does not have are checked only against documented
+Excel results.
 
 **Limit:** these tests do not run Microsoft Excel or Google Sheets. The XLSX
 files follow the OOXML structure ExcelJS produces, which Excel and Sheets open,
 but fidelity in those applications has not been verified by automated tests in
-this repository. Treat "Excel compatible" as "OOXML via ExcelJS, round-trip
-tested" until representative files are checked in the target applications.
+this repository. Treat "Excel compatible" as "tested with ExcelJS, openpyxl and
+LibreOffice" until representative files are checked in the target applications.

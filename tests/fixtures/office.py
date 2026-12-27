@@ -4,8 +4,12 @@ from pathlib import Path
 from sys import argv
 
 from openpyxl import Workbook, load_workbook
+from openpyxl.comments import Comment
 from openpyxl.utils.datetime import MAC_EPOCH, WINDOWS_EPOCH, to_excel
+from openpyxl.workbook.defined_name import DefinedName
 from openpyxl.worksheet.datavalidation import DataValidation
+from openpyxl.worksheet.formula import ArrayFormula
+from openpyxl.worksheet.table import Table
 
 if len(argv) > 1:
     for path in argv[1:]:
@@ -41,6 +45,46 @@ else:
         rule.add("F1:F3")
         sheet.add_data_validation(rule)
         book.save(f"ledger-{year}.xlsx")
+    # Features that calculations depend on: tables, names, array formulas, rules on another sheet and what-if tables.
+    book = Workbook()
+    sheet = book.active
+    sheet.title = "Orders"
+    for row in [["Item", "Net", "Tax [%]"], ["Paper", 100, 20], ["Ink", 50, 10], ["Tape", 30, 0], ["Total", "=SUBTOTAL(109,Orders[Net])", None]]:
+        sheet.append(row)
+    table = Table(displayName="Orders", ref="A1:C5", totalsRowCount=1)
+    sheet.add_table(table)
+    table._initialise_columns()
+    for column, name in zip(table.tableColumns, ["Item", "Net", "Tax [%]"]):
+        column.name = name
+    table.autoFilter = None
+    other = book.create_sheet("Report 1")
+    other["A1"] = "=SUM(Orders[Net])*VAT"
+    other["A2"] = "=ROWS(Orders[])+COLUMNS(Orders[#All])"
+    other["A3"] = "=INDEX(Orders[[Item]:[Net]],2,1)"
+    other["A4"] = "=SUM(Orders[Tax '[%']])"
+    other["A5"] = "=Orders[[#Totals],[Net]]"
+    other["A6"] = "=Gross+Local"
+    other["A7"] = "=Local"
+    other["A8"] = "=COUNTA(Everything)"
+    sheet["E2"] = "=Orders[[#This Row],[Net]]*2"
+    sheet["E3"] = "=Orders[[#This Row],[Net]]*2"
+    sheet["F2"] = "=Local"
+    other["C1"] = ArrayFormula("C1:C3", "=Orders!B2:B4*2")
+    other["D1"] = "=SUM(C1:C3)"
+    book.defined_names["VAT"] = DefinedName("VAT", attr_text="1.25")
+    book.defined_names["Gross"] = DefinedName("Gross", attr_text="SUM(Orders!$B$2:$B$4)*VAT")
+    book.defined_names["Everything"] = DefinedName("Everything", attr_text="Orders!$A:$A")
+    sheet.defined_names["Local"] = DefinedName("Local", attr_text="Orders!$B$2")
+    other.defined_names["Local"] = DefinedName("Local", attr_text="Orders!$B$3")
+    rule = DataValidation(type="list", formula1="Orders!$A$2:$A$4", showErrorMessage=True)
+    rule.add("F1:F1048576")
+    other.add_data_validation(rule)
+    rule = DataValidation(type="textLength", operator="lessThanOrEqual", formula1="5", showErrorMessage=True)
+    rule.add("G1:G9")
+    other.add_data_validation(rule)
+    other["H1"].comment = Comment("On a blank cell", "Reviewer")
+    book.save("features.xlsx")
+
     # Metadata only. The fixtures contain no macro bodies or network data.
     from zipfile import ZipFile, ZIP_DEFLATED
     for kind in ("macro", "external", "drawing"):

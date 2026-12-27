@@ -3,7 +3,7 @@ import { tokenize } from '../parser';
 import { colToName, MAX_COLS, MAX_ROWS, quoteSheet } from '../types';
 import {
   def, err, isError, toMatrix, toNumber, toScalar, toText, toBool, compareScalars, wildcardToRegExp, clampRef,
-  RefValue, type FnCtx, type Matrix, type Scalar, type Value,
+  RefValue, FUNCTIONS, type FnImpl, type FnCtx, type Matrix, type Scalar, type Value,
 } from './registry';
 
 const C = 'Lookup';
@@ -341,11 +341,17 @@ def(C, 'TRANSPOSE', 'TRANSPOSE(array)', 'Swaps rows and columns.', 1, 1, 'raw', 
   return m[0].map((_, j) => m.map((row) => row[j]));
 });
 
-def(C, 'FILTER', 'FILTER(range, condition1, [condition2, ...])', 'Rows (or columns) of a range that meet conditions.', 2, Infinity, 'raw', (args, ctx) => {
+def(C, 'FILTER', 'FILTER(range, condition1, [condition2, ... or value_if_empty])', 'Rows (or columns) of a range that meet conditions.', 2, Infinity, 'raw', (args, ctx) => {
   const m = toMatrix(args[0], ctx);
   const h = m.length;
   const w = m[0]?.length ?? 0;
-  const conds = args.slice(1).map((a) => toMatrix(a, ctx));
+  // Excel's third argument is the value for an empty result. A condition has one value for each row or column.
+  let conds = args.slice(1).map((a) => toMatrix(a, ctx));
+  let empty: Matrix | undefined;
+  if (conds.length === 2 && conds[1].length * (conds[1][0]?.length ?? 0) === 1 && conds[0].length * (conds[0][0]?.length ?? 0) > 1) {
+    empty = conds[1];
+    conds = conds.slice(0, 1);
+  }
   const byRow = conds.every((c) => c.length === h && (c[0]?.length ?? 0) === 1);
   const byCol = !byRow && conds.every((c) => c.length === 1 && (c[0]?.length ?? 0) === w);
   if (!byRow && !byCol) return err('#VALUE!', 'FILTER has mismatched range sizes.');
@@ -375,12 +381,25 @@ def(C, 'FILTER', 'FILTER(range, condition1, [condition2, ...])', 'Rows (or colum
     }
     out = cols.length ? m.map((row) => cols.map((j) => row[j])) : [];
   }
-  if (!out.length || !out[0].length) return err('#N/A', 'No matches are found in FILTER evaluation.');
+  if (!out.length || !out[0].length) return empty ? empty[0][0] ?? '' : err('#N/A', 'No matches are found in FILTER evaluation.');
   return out;
 });
 
 def(C, 'SORT', 'SORT(range, [sort_column], [is_ascending], ...)', 'Sorts the rows of a range.', 1, Infinity, 'raw', (args, ctx) => {
   const m = toMatrix(args[0], ctx).map((r) => [...r]);
+  // Excel's fourth argument, a boolean, sorts columns instead of rows.
+  if (args.length === 4) {
+    const byColumn = toScalar(args[3], ctx);
+    if (typeof byColumn === 'boolean') {
+      args = args.slice(0, 3);
+      if (byColumn) {
+        const flipped = FUNCTIONS.get('SORT')!.impl as FnImpl;
+        const turn = (x: Matrix) => x[0].map((_, j) => x.map((row) => row[j]));
+        const sorted = flipped([turn(m), ...args.slice(1)], ctx);
+        return Array.isArray(sorted) ? turn(sorted) : sorted;
+      }
+    }
+  }
   const keys: { col: number; asc: boolean }[] = [];
   for (let i = 1; i < args.length; i += 2) {
     const c = argNum(args[i], ctx, 1);
@@ -407,19 +426,6 @@ def(C, 'SORT', 'SORT(range, [sort_column], [is_ascending], ...)', 'Sorts the row
     return 0;
   });
   return m;
-});
-
-def(C, 'UNIQUE', 'UNIQUE(range)', 'Unique rows of a range, in order of appearance.', 1, 1, 'raw', (args, ctx) => {
-  const m = toMatrix(args[0], ctx);
-  const seen = new Set<string>();
-  const out: Matrix = [];
-  for (const row of m) {
-    const key = JSON.stringify(row.map((v) => (typeof v === 'string' ? 's' + v.toLowerCase() : isError(v) ? 'e' + v.code : v)));
-    if (seen.has(key)) continue;
-    seen.add(key);
-    out.push(row);
-  }
-  return out;
 });
 
 for (const name of ['TAKE', 'DROP'] as const) {

@@ -4,6 +4,7 @@ import { describe, expect, it } from 'vitest';
 import ExcelJS from 'exceljs';
 import { Workbook } from '../src/model/workbook';
 import { exportXLSX, importXLSX } from '../src/io/xlsx';
+import { readParts } from '../src/io/parts';
 import { csvToWorkbook, parseCSV, sheetToCSV } from '../src/io/csv';
 import { book, set, v, show } from './helpers';
 import { financialExample, inventoryExample, budgetExample, salesExample } from '../src/examples/examples';
@@ -206,7 +207,7 @@ describe('XLSX files as Excel writes them', () => {
   };
 
   it('imports structured table references and refuses references to another workbook', async () => {
-    const formula = (f: string) => load((x) => { x.addWorksheet('Ledger').getCell('A1').value = { formula: f, result: 5 }; });
+    const formula = (f: string) => load((x) => { x.addWorksheet('Ledger').getCell('A1').value = { formula: f }; });
     for (const f of ['SUM(Table1[Amount])', 'Table1[[#This Row],[Net]]*2']) {
       const { wb, report } = await formula(f);
       expect(wb.sheets[0].get(0, 0)!.f).toBe(f);
@@ -242,6 +243,89 @@ describe('XLSX files as Excel writes them', () => {
     for (const text of ['tables', 'Filters', 'protection']) expect(lost).toContain(text);
   });
 
+  it('does not repeat the value of a merged area, and keeps text inside shared formulas', async () => {
+    const { wb, report } = await load((x) => {
+      const ws = x.addWorksheet('Merged');
+      ws.getCell('A1').value = 5;
+      ws.mergeCells('A1:B2');
+      ws.getCell('C1').value = { formula: 'SUM(A1:B2)', result: 5 };
+      ws.getCell('D1').value = { formula: '"A1: "&A1', result: 'A1: 5', shareType: 'shared', ref: 'D1:D3' } as unknown as ExcelJS.CellFormulaValue;
+      ws.getCell('D3').value = { sharedFormula: 'D1', result: 'A1: ' } as ExcelJS.CellSharedFormulaValue;
+    });
+    expect(v(wb, 'C1')).toBe(5);
+    expect(wb.sheets[0].get(2, 3)!.f).toBe('"A1: "&A3');
+    expect(report.lost).toEqual([]);
+  });
+
+  it('fills array formulas again instead of being blocked by their stored results', async () => {
+    const { wb, report } = await load((x) => {
+      const ws = x.addWorksheet('Arrays');
+      [3, 1, 2].forEach((n, i) => { ws.getCell(i + 1, 1).value = n; });
+      ws.getCell('B1').value = { formula: '_xlfn._xlws.SORT(A1:A3)', result: 1, shareType: 'array', ref: 'B1:B3' } as unknown as ExcelJS.CellFormulaValue;
+      ws.getCell('B2').value = 2;
+      ws.getCell('B3').value = 3;
+      ws.getCell('C2').value = { formula: 'A1:A3*2', result: 2 };
+    });
+    expect(['B1', 'B2', 'B3', 'C2'].map((a) => v(wb, a))).toEqual([1, 2, 3, 2]);
+    expect(wb.sheets[0].get(1, 2)!.f).toBe('@A1:A3*2');
+    expect(report.lost).toEqual([]);
+    const again = await roundTrip(wb);
+    expect(again.wb.sheets[0].get(1, 2)!.f).toBe('@A1:A3*2');
+    expect(v(again.wb, 'B3')).toBe(3);
+  });
+
+  it('names the formulas whose stored result is different', async () => {
+    const { report } = await load((x) => {
+      const ws = x.addWorksheet('Totals');
+      ws.getCell('A1').value = { formula: '1+1', result: 3 };
+      ws.getCell('A2').value = { formula: 'RAND()', result: 0.5 };
+      ws.getCell('A3').value = { formula: 'A2+1', result: 1.5 };
+    });
+    expect(report.lost).toEqual(['1 formula result differs from the file: Totals!A1 (file 3, here 2).']);
+  });
+
+  it('writes spill references, names in LET and formulas with errors in a form that Excel reads', async () => {
+    const wb = book({ A1: '=SEQUENCE(3)', B1: '=SUM(A1#)', C1: '=LET(x,A1,x+1)', D1: '=SUM(', E1: '=SPLIT("a b"," ")' });
+    const { data, report } = await exportXLSX(wb);
+    const x = new ExcelJS.Workbook();
+    await x.xlsx.load(data);
+    const f = (a: string) => x.worksheets[0].getCell(a).value as { formula: string };
+    expect(x.worksheets[0].getCell('A1').value).toMatchObject({ formula: '_xlfn.SEQUENCE(3)', shareType: 'array', ref: 'A1:A3' });
+    expect(f('B1').formula).toBe('SUM(_xlfn.ANCHORARRAY(A1))');
+    expect(f('C1').formula).toBe('_xlfn.LET(_xlpm.x,A1,_xlpm.x+1)');
+    expect(f('D1')).toBe('=SUM(');
+    expect(report.lost.join(' ')).toMatch(/syntax errors.*SPLIT/);
+    const { wb: back } = await roundTrip(wb);
+    expect([back.sheets[0].get(0, 1)!.f, back.sheets[0].get(0, 2)!.f, v(back, 'B1')]).toEqual(['SUM(A1#)', 'LET(x,A1,x+1)', 6]);
+  });
+
+  it('converts theme colours, palettes and conditional formats that use statistics', async () => {
+    const { wb, report } = await load((x) => {
+      const ws = x.addWorksheet('Styles');
+      [1, 2, 2, 9].forEach((n, i) => { ws.getCell(i + 1, 1).value = n; });
+      ws.getCell('A1').fill = { type: 'pattern', pattern: 'solid', fgColor: { theme: 4, tint: 0.5999938962981048 } as unknown as ExcelJS.Color };
+      ws.getCell('A1').font = { color: { indexed: 10 } as unknown as ExcelJS.Color };
+      const style = { font: { bold: true } };
+      ws.addConditionalFormatting({ ref: 'A1:A4', rules: [
+        { type: 'top10', rank: 1, percent: false, bottom: false, style, priority: 1 },
+        { type: 'aboveAverage', aboveAverage: true, style, priority: 2 },
+        { type: 'containsText', operator: 'containsBlanks', style, priority: 3 },
+        { type: 'cellIs', operator: 'greaterThan', formulae: ['$A$2'], style, priority: 4 },
+      ] as unknown as ExcelJS.ConditionalFormattingRule[] });
+    });
+    expect(wb.sheets[0].get(0, 0)!.s).toMatchObject({ fill: '#b9cde5', color: '#ff0000' });
+    expect(wb.sheets[0].meta.condFormats.map((c) => c.values[0] ?? c.type)).toEqual(['AND(ISNUMBER(A1),A1>=LARGE($A$1:$A$4,MIN(1,COUNT($A$1:$A$4))))', 'AND(ISNUMBER(A1),A1>AVERAGE($A$1:$A$4))', 'empty', 'A1>($A$2)']);
+    expect(report.lost).toEqual([]);
+  });
+
+  it('escapes quotes in text rules', async () => {
+    const wb = book({ A1: 'say "hi"' });
+    const at = { ranges: [{ r1: 0, c1: 0, r2: 0, c2: 0 }], style: { bold: true } };
+    wb.sheets[0].meta.condFormats.push(...(['textContains', 'textStarts', 'textEnds', 'textNotContains'] as const).map((type) => ({ id: type, type, values: ['"hi"'], ...at })));
+    const { wb: back } = await roundTrip(wb);
+    expect(back.sheets[0].meta.condFormats.map((c) => [c.type, c.values[0]])).toEqual(['textContains', 'textStarts', 'textEnds', 'textNotContains'].map((type) => [type, '"hi"']));
+  });
+
   it.each([false, true])('round-trips date validation (1904 system: %s)', async (date1904) => {
     const { wb } = await load((x) => {
       x.properties.date1904 = date1904;
@@ -252,14 +336,16 @@ describe('XLSX files as Excel writes them', () => {
     expect(again.wb.sheets[0].meta.validations[0].values[0]).toBe('2024-02-29');
   });
 
-  it('finds rules on blank cells, joins their ranges and names limits it cannot read', async () => {
+  it('finds rules on blank cells, joins their ranges and keeps calculated limits', async () => {
     const { wb, report } = await load((x) => {
       const ws = x.addWorksheet('Form');
       for (const a of ['B2', 'B3', 'C2', 'C3', 'E9']) ws.getCell(a).dataValidation = { type: 'list', formulae: ['"Yes,No"'] };
       ws.getCell('A1').dataValidation = { type: 'decimal', operator: 'greaterThan', formulae: ['Z1'] as unknown as number[] };
     });
-    expect(wb.sheets[0].meta.validations.map((rule) => rule.ranges)).toEqual([[{ r1: 1, c1: 1, r2: 2, c2: 2 }, { r1: 8, c1: 4, r2: 8, c2: 4 }]]);
-    expect(report.lost).toEqual(['Data validation with a limit calculated by a formula was not imported.']);
+    const rules = wb.sheets[0].meta.validations;
+    expect(rules.filter((rule) => rule.type === 'list').flatMap((rule) => rule.ranges)).toEqual([{ r1: 1, c1: 1, r2: 2, c2: 2 }, { r1: 8, c1: 4, r2: 8, c2: 4 }]);
+    expect(rules.find((rule) => rule.type === 'formula')!.values).toEqual(['AND(ISNUMBER(A1),A1>(Z1))']);
+    expect(report.lost).toEqual([]);
   });
 
   it('exports dates and percentages typed into a rule as numbers', async () => {
@@ -270,4 +356,43 @@ describe('XLSX files as Excel writes them', () => {
     const { wb: back } = await roundTrip(wb);
     expect(back.sheets[0].meta.validations.map((r) => r.values)).toEqual([['2024-02-29', '2024-03-05'], ['0.05', '0.2']]);
   });
+});
+
+it('calculates tables, names, array formulas and rules from an independent writer', async () => {
+  const bytes = Uint8Array.from(await readFile('tests/fixtures/features.xlsx'));
+  const { doc, report } = await importXLSX(bytes.buffer, 'Features');
+  const wb = Workbook.fromJSON(doc);
+  const values = { A1: 225, A2: 6, A3: 'Ink', A4: 30, A5: 180, A6: 275, A7: 50, A8: 5, C3: 60, D1: 360 };
+  for (const [a, expected] of Object.entries(values)) expect(v(wb, 'Report 1!' + a), a).toBe(expected);
+  expect(['E2', 'E3', 'F2'].map((a) => v(wb, 'Orders!' + a))).toEqual([200, 100, 100]);
+  expect(wb.sheets[0].get(1, 4)!.f).toBe('$B2*2');
+  expect(wb.sheets[1].get(0, 0)!.f).toBe('SUM(Orders!$B$2:$B$4)*(1.25)');
+  expect(wb.sheets[1].meta.validations.map((r) => [r.type, r.values[0], r.ranges[0]])).toEqual([
+    ['listRange', 'Orders!$A$2:$A$4', { r1: 0, c1: 5, r2: 1048575, c2: 5 }], ['formula', 'LEN(G1)<=5', { r1: 0, c1: 6, r2: 8, c2: 6 }],
+  ]);
+  expect(wb.sheets[1].get(0, 7)).toEqual({ note: 'On a blank cell' });
+  expect(report.lost).toEqual(['Excel tables were imported as plain cells, without their style and filters. Formulas that used their names now use cell references.']);
+  expect(report.notes.join(' ')).toMatch(/Named formulas.*text lengths/);
+  expect((await importXLSX((await exportXLSX(wb)).data, 'again')).report.lost).toEqual([]);
+});
+
+it('reads newer rules, short lists of losses and strict files from the package itself', async () => {
+  const files: Record<string, string> = {
+    'xl/workbook.xml': '<workbook xmlns:r="r"><workbookProtection lockStructure="1"/><sheets><sheet name="One" r:id="a"/></sheets><definedNames><definedName name="N" localSheetId="0">One!$A$1</definedName></definedNames><calcPr iterate="1" fullPrecision="0"/></workbook>',
+    'xl/_rels/workbook.xml.rels': '<Relationships><Relationship Id="a" Type="x/worksheet" Target="/xl/worksheets/sheet1.xml"/></Relationships>',
+    'xl/worksheets/sheet1.xml': '<worksheet><cols><col min="1" outlineLevel="1"/></cols><extLst><x14:dataValidations><x14:dataValidation type="list" showErrorMessage="1"><x14:formula1><xm:f>Two!$A$1:$A$3</xm:f></x14:formula1><xm:sqref>B1:B9 D1</xm:sqref></x14:dataValidation></x14:dataValidations><x14:sparklineGroup a="1"/></extLst></worksheet>',
+  };
+  const parts = readParts((name) => files[name]);
+  expect(parts.sheets.get('one')!.validations).toEqual([{ type: 'list', operator: 'between', strict: true, dropdown: true, prompt: false, sqref: 'B1:B9 D1', formulas: ['Two!$A$1:$A$3'] }]);
+  expect(parts.names).toEqual([{ name: 'N', text: 'One!$A$1', sheet: 0 }]);
+  for (const word of ['Iterative', 'Precision', 'protection', 'Sparklines', 'groups']) expect([...parts.lost].join(' ')).toContain(word);
+});
+
+it('reports old form controls that only a VML drawing holds', async () => {
+  const { default: JSZip } = await import('jszip');
+  const zip = await JSZip.loadAsync(await readFile('tests/fixtures/features.xlsx'));
+  const name = 'xl/drawings/commentsDrawing1.vml';
+  zip.file(name, (await zip.file(name)!.async('string')).replace('ObjectType="Note"', 'ObjectType="Button"'));
+  const { report } = await importXLSX(await zip.generateAsync({ type: 'arraybuffer' }), 'Controls');
+  expect(report.lost.join(' ')).toContain('form controls');
 });

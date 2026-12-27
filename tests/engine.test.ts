@@ -292,3 +292,36 @@ describe('Office selection and delimiter functions',()=>{
     expect(['A1','A2','A3','A4','A5'].map(a=>v(wb,a))).toEqual(['c','One ','a','missing','#N/A']);
   });
 });
+
+describe('LAMBDA, LET and references to spilled arrays', () => {
+  const f = (formula: string, cells: Record<string, string | number | boolean> = {}) => v(book({ A1: 1, A2: 2, A3: 3, ...cells, H1: '=' + formula }), 'H1');
+
+  it('calls lambdas directly, by name and through the helpers', () => {
+    expect(f('LAMBDA(x,y,x*y)(3,4)')).toBe(12);
+    expect(f('LET(double,LAMBDA(x,x*2),double(double(5)))')).toBe(20);
+    expect(f('SUM(MAP(A1:A3,LAMBDA(x,x^2)))')).toBe(14);
+    expect(f('REDUCE(1,A1:A3,LAMBDA(a,b,a*b+1))')).toBe(16);
+    expect(f('INDEX(SCAN(0,A1:A3,LAMBDA(a,b,a+b)),3)')).toBe(6);
+    expect(f('SUM(BYROW(A1:B3,LAMBDA(row,MAX(row))))', { B1: 9 })).toBe(14);
+    expect(f('SUM(BYCOL(A1:B3,LAMBDA(c,MAX(c))))', { B1: 9 })).toBe(12);
+    expect(f('INDEX(MAKEARRAY(2,3,LAMBDA(r,c,r*10+c)),2,3)')).toBe(23);
+  });
+
+  it('shows errors for lambdas that nobody calls, wrong arguments and endless recursion', () => {
+    expect(f('LAMBDA(x,x)')).toBe('#CALC!');
+    expect(f('LAMBDA(x,x)(1,2)')).toBe('#VALUE!');
+    expect(f('MAP(A1:A3,5)')).toBe('#VALUE!');
+    expect(f('LET(x,1)')).toBe('#N/A');
+    expect(f('LET(f,LAMBDA(g,g(g)),f(f))')).toMatch(/^#(NUM|ERROR)!$/);
+    expect(f('LET(f,LAMBDA(g,n,IF(n>25,0,g(g,n+1)+g(g,n+1))),f(f,0))')).toBe('#NUM!');
+  });
+
+  it('updates formulas that use a name in LET, a spilled array or an intersection', () => {
+    const wb = book({ A1: 3, B1: '=SEQUENCE(A1)', C1: '=SUM(B1#)', D2: '=@B1:B9*10', E1: '=LET(n,A1,n+1)' });
+    expect(['C1', 'D2', 'E1'].map((a) => v(wb, a))).toEqual([6, 20, 4]);
+    set(wb, 'A1', 4);
+    expect(['C1', 'D2', 'E1'].map((a) => v(wb, a))).toEqual([10, 20, 5]);
+    set(wb, 'B3', 'blocked');
+    expect(v(wb, 'C1')).toBe('#REF!');
+  });
+});

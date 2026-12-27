@@ -16,6 +16,9 @@ function inspect(xml: Uint8Array, losses: Set<string>) {
     const kind = attr('ContentType') || attr('Type');
     if (/macroEnabled|vbaProject|activeX|oleObject|macroSheet|externalLink|connections|queryTable/i.test(kind))
       throw new Error('Macros, embedded objects and external workbook data are unsupported. The file was not imported.');
+    // Strict files store dates as text, which the reader would silently turn into numbers.
+    if (/^https?:\/\/purl\.oclc\.org\/ooxml\//i.test(kind))
+      throw new Error('Strict Open XML workbooks are unsupported. Save the file as a normal Excel workbook (.xlsx) and import it again.');
     if (tag.local === 'Relationship' && (attr('TargetMode').toLowerCase() === 'external' || /^[a-z]+:|^\/\//i.test(attr('Target')))) {
       if (!kind.endsWith('/hyperlink')) throw new Error('An external data relationship prevents importing this workbook.');
       losses.add('External hyperlinks were converted to plain text.');
@@ -24,8 +27,12 @@ function inspect(xml: Uint8Array, losses: Set<string>) {
   parser.write(new TextDecoder('utf-8',{fatal:true}).decode(xml)).close();
 }
 
-export async function verifyXlsxArchive(data: ArrayBuffer | Uint8Array): Promise<Set<string>> {
+// Parts that parts.ts reads.
+const READ = /^(\[Content_Types\]\.xml|.*\.rels|xl\/workbook\.xml|xl\/(?:tables\/|comments)[^.]+\.xml|xl\/worksheets\/[^/]+\.xml|xl\/drawings\/[^/]+\.vml)$/i;
+
+export async function verifyXlsxArchive(data: ArrayBuffer | Uint8Array): Promise<{ losses: Set<string>; read: (name: string) => string | undefined }> {
   const losses = new Set<string>();
+  const parts = new Map<string, Uint8Array>();
   const bytes = ArrayBuffer.isView(data) ? data : new Uint8Array(data);
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   const invalid = () => new Error('Invalid or unsupported XLSX archive.');
@@ -61,13 +68,13 @@ export async function verifyXlsxArchive(data: ArrayBuffer | Uint8Array): Promise
     if (/^xl\/(?:externalLinks\/|vbaProject\.bin$)/i.test(name)) throw new Error('External workbook links and macros are unsupported.');
     if (/^xl\/(?:activeX\/|embeddings\/|macrosheets\/|queryTables\/|connections\.xml$)/i.test(name))
       throw new Error('Embedded objects, macros and external data are unsupported.');
-    // Excel keeps the shape of every cell note in a VML drawing. The note itself is imported.
-    const omitted = /^xl\/(charts|chartsheets|ctrlProps|diagrams|dialogsheets|drawings|media|model|pivotTables|richData|slicers|tables|threadedComments|timelines)\//i.exec(name);
-    if (omitted && !name.endsWith('/') && !/\/vmlDrawing[^/]*$/i.test(name) && !name.includes('/_rels/'))
+    // Excel keeps the shape of every cell note in a VML drawing. The note itself is imported. Old form controls are there too.
+    const omitted = /^xl\/(charts|chartsheets|ctrlProps|diagrams|dialogsheets|drawings|media|model|pivotTables|richData|slicers|threadedComments|timelines)\//i.exec(name);
+    if (omitted && !name.endsWith('/') && !/\.vml$/i.test(name) && !name.includes('/_rels/'))
       losses.add(`Unsupported XLSX content will be omitted: ${omitted[1].toLowerCase()}.`);
     const metadata = name === '[Content_Types].xml' || name.endsWith('.rels');
     if (metadata && size > 2*1024*1024) throw invalid();
-    const xml = metadata ? new Uint8Array(size) : undefined;
+    const xml = READ.test(name) ? new Uint8Array(size) : undefined;
     if (xml && method === 0) xml.set(bytes.subarray(first,first+compressed));
     names.add(name);
     spans.push([local,first+compressed]);
@@ -89,11 +96,14 @@ export async function verifyXlsxArchive(data: ArrayBuffer | Uint8Array): Promise
       } finally { await reader.cancel(); }
       if (actual!==size) throw invalid();
     }
-    if (xml) inspect(xml, losses);
+    if (xml) parts.set(name, xml);
+    if (xml && metadata) inspect(xml, losses);
+    if (xml && /\.vml$/i.test(name) && /ObjectType\s*=\s*["'](?!Note["'])/i.test(new TextDecoder().decode(xml)))
+      losses.add('Unsupported XLSX content will be omitted: form controls.');
     offset+=46+nameLength+extra+comment;
   }
   spans.sort((a,b)=>a[0]-b[0]);
   if (offset!==end || spans.some(([from],index)=>index>0 && from<spans[index-1][1]) ||
       !names.has('[Content_Types].xml') || !names.has('xl/workbook.xml')) throw invalid();
-  return losses;
+  return { losses, read: (name) => (parts.has(name) ? decoder.decode(parts.get(name)) : undefined) };
 }

@@ -298,6 +298,31 @@ export class Engine implements EvalHost {
     return a === undefined ? undefined : [Math.floor(a / MAX_COLS), a % MAX_COLS];
   }
 
+  spillArea(sheetId: string, row: number, col: number): RefValue | undefined {
+    this.getCellValue(sheetId, row, col); // calculates the cell first if it is pending
+    const c = this.sheets.get(sheetId)?.formulas.get(row * MAX_COLS + col);
+    if (!c || c.blocked) return undefined;
+    const r = c.spill ?? { r1: row, c1: col, r2: row, c2: col };
+    return new RefValue(sheetId, r.r1, r.c1, r.r2, r.c2);
+  }
+
+  /** Formulas whose value can change without an edit, as "sheet:key". */
+  volatileCells(): Set<string> {
+    const seen = new Set<number>(this.volatile);
+    const out = new Set<string>();
+    for (const id of seen) {
+      const c = this.byId[id];
+      if (!c) continue;
+      const area = c.spill ?? { r1: c.row, c1: c.col, r2: c.row, c2: c.col };
+      for (let r = area.r1; r <= area.r2; r++)
+        for (let cc = area.c1; cc <= area.c2; cc++) {
+          out.add(`${c.st.id}:${r * MAX_COLS + cc}`);
+          this.cellDependents(c.st, r * MAX_COLS + cc, (d) => seen.add(d));
+        }
+    }
+    return out;
+  }
+
   isFormula(sheetId: string, row: number, col: number): boolean {
     return !!this.sheets.get(sheetId)?.formulas.has(row * MAX_COLS + col);
   }

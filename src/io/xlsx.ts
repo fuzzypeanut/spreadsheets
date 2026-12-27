@@ -3,15 +3,17 @@ import { verifyXlsxArchive } from './archive';
 // docs/FILE-FORMATS.md; anything outside it is listed in the fidelity report.
 import type ExcelJSType from 'exceljs';
 import { Sheet } from '../model/sheet';
-import { newId, type Workbook } from '../model/workbook';
+import { newId, Workbook } from '../model/workbook';
 import type { Border, BorderStyle, Cell, CellStyle, CondFormat, Validation, WorkbookJSON, NamedRange } from '../model/types';
 import { DEFAULT_COLS, DEFAULT_ROWS, DEFAULT_COL_WIDTH, DEFAULT_ROW_HEIGHT } from '../model/types';
-import { cellKey, colToName, keyCol, keyRow, isError, type Rect } from '../engine/types';
-import { tokenize } from '../engine/parser';
+import { cellKey, colToName, keyCol, keyRow, isError, type Rect, type Scalar } from '../engine/types';
+import { rewriteRefs, shiftFormula, tokenize } from '../engine/parser';
 import { textToNumber } from '../engine/format';
-import { FUNCTIONS } from '../engine/functions/registry';
-import { parseA1, parseRangeRef } from '../model/a1';
-import '../engine/evaluator';
+import { needsArray, withIntersection, withoutIntersection } from '../engine/arrays';
+import { absRangeText, parseA1, parseRangeRef, rangeText } from '../model/a1';
+import { fromExcelFormula, inlineNames, readsExternalData, resolveTables, toExcelFormula, unknownFunctions, type Table } from './formulas';
+import { readParts, type PackageParts, type RawValidation } from './parts';
+import { readTheme, resolveColor, type OfficeColor } from './colors';
 import type { FidelityReport } from '../services/types';
 
 type ExcelJS = typeof ExcelJSType;
@@ -26,62 +28,9 @@ const EPOCH = Date.UTC(1899, 11, 30);
 const MAC_EPOCH_DAYS = 1462;
 const dateToSerial = (d: Date) => (d.getTime() - EPOCH) / 86_400_000;
 
-function argbToHex(c?: { argb?: string; theme?: number }, report?: Set<string>): string | undefined {
-  if (!c) return undefined;
-  if (c.argb && /^[0-9a-f]{8}$/i.test(c.argb)) return '#' + c.argb.slice(2).toLowerCase();
-  if (c.theme !== undefined) report?.add('Theme colours are not resolved; affected text/fill colours use defaults.');
-  return undefined;
-}
 const hexToArgb = (h: string) => 'FF' + h.replace('#', '').toUpperCase();
 
-/** Functions Excel stores with the _xlfn. prefix. */
-const XLFN = new Set([
-  'XLOOKUP', 'XMATCH', 'IFS', 'SWITCH', 'MAXIFS', 'MINIFS', 'CONCAT', 'TEXTJOIN', 'FILTER', 'SORT', 'UNIQUE', 'SEQUENCE',
-  'IFNA', 'STDEV.S', 'STDEV.P', 'VAR.S', 'VAR.P', 'MODE.SNGL', 'RANK.EQ', 'PERCENTILE.INC', 'QUARTILE.INC', 'DAYS', 'XOR',
-  'ISFORMULA', 'FORMULATEXT', 'UNICHAR', 'UNICODE', 'TEXTBEFORE', 'TEXTAFTER', 'TAKE', 'DROP', 'CHOOSECOLS', 'CHOOSEROWS',
-]);
-const DYNAMIC = new Set(['FILTER', 'SORT', 'UNIQUE', 'SEQUENCE', 'TAKE', 'DROP', 'CHOOSECOLS', 'CHOOSEROWS']);
-
-function toExcelFormula(f: string): string {
-  return tokenize(f).map((t) => (t.type === 'func' && XLFN.has(t.value as string) ? '_xlfn.' + t.text : t.text)).join('');
-}
-function fromExcelFormula(f: string): string {
-  // Namespace prefixes apply only to function names, never to strings or sheet names.
-  return tokenize(f.replace(/^=/, '')).map(t => t.type === 'func'
-    ? t.text.replace(/^(?:(?:_xlfn|_xlws)\.)+/i, '') : t.text).join('');
-}
-
-function unknownFunctions(f: string): string[] {
-  return tokenize(f).filter((t) => t.type === 'func' && !FUNCTIONS.has(t.value as string)).map((t) => t.value as string);
-}
-
 const BORDER_STYLES: BorderStyle[] = ['thin', 'medium', 'thick', 'dashed', 'dotted', 'double'];
-
-/**
- * True when a formula reads another workbook, a DDE server or a service. A structured table reference
- * (Table1[Amount]) also uses brackets, but only directly after a name.
- */
-function readsExternalData(f: string): boolean {
-  for (let i = 0; i < f.length; i++) {
-    if (f[i] === '|') return true;
-    if (f[i] === '"' || f[i] === "'") {
-      // A doubled quote inside the text reads as two adjacent texts, which is the same here.
-      const end = f.indexOf(f[i], i + 1);
-      if (end < 0) return false;
-      if (f[i] === "'" && f.slice(i, end).includes('[')) return true;
-      i = end;
-    } else if (f[i] === '[') {
-      if (!/[\p{L}\p{N}_.\\]/u.test(f[i - 1] ?? '')) return true;
-      // Skip the column part. An apostrophe there escapes the next character.
-      for (let depth = 0; i < f.length; i++) {
-        if (f[i] === "'") i++;
-        else if (f[i] === '[') depth++;
-        else if (f[i] === ']' && --depth === 0) break;
-      }
-    }
-  }
-  return tokenize(f).some((t) => t.type === 'func' && /^(WEBSERVICE|RTD|DDE|CALL|REGISTER\.ID|SQL\.REQUEST)$/i.test(t.text));
-}
 
 /** A number format that shows only a time or a duration. Colours, locales and conditions in brackets are not date parts. */
 function isTimeOnly(format: string): boolean {
@@ -91,25 +40,51 @@ function isTimeOnly(format: string): boolean {
 
 // ---------------------------------------------------------------- import
 
+/** What the editor's server accepts in one workbook. */
+const MAX_CELLS = 450_000;
+const MAX_SHEETS = 64;
+const MAX_LIST = 20_000;
+const MAX_FORMULA = 4096;
+
+type CellValue = number | string | boolean | { error: string } | null;
+
 export async function importXLSX(data: ArrayBuffer, title: string): Promise<{ doc: WorkbookJSON; report: FidelityReport }> {
-  const lost = await verifyXlsxArchive(data);
+  const { losses: lost, read } = await verifyXlsxArchive(data);
+  const parts = readParts(read);
+  for (const loss of parts.lost) lost.add(loss);
   const ExcelJS = await loadExcelJS();
   const x = new ExcelJS.Workbook();
-  await x.xlsx.load(data);
+  // ExcelJS stores names and validation rules cell by cell, so one rule on a whole column takes a million entries.
+  // It also fails on absolute links to tables, drawings and notes, which openpyxl writes. parts.ts reads all of these.
+  Object.defineProperty(x.definedNames, 'model', { get: () => [], set: () => {} });
+  const loader = x.xlsx as unknown as { _processWorksheetRelsEntry(stream: unknown, model: { worksheetRels: Record<string, { Type: string }[]> }, sheetNo: string): Promise<void> };
+  const readRels = loader._processWorksheetRelsEntry.bind(loader);
+  loader._processWorksheetRelsEntry = async (stream, model, sheetNo) => {
+    await readRels(stream, model, sheetNo);
+    model.worksheetRels[sheetNo] = (model.worksheetRels[sheetNo] ?? []).filter((rel) => !/\/(comments|vmlDrawing)$/.test(rel.Type));
+  };
+  await x.xlsx.load(data, { ignoreNodes: ['dataValidations', 'tableParts', 'drawing', 'legacyDrawing', 'picture'] } as Partial<ExcelJSType.XlsxReadOptions>);
+  if (x.worksheets.length > MAX_SHEETS) throw new Error(`The file has more than ${MAX_SHEETS} worksheets.`);
+  const theme = readTheme((x as unknown as { _themes?: Record<string, string> })._themes?.theme1);
   const notes = new Set<string>();
   const macEpoch = x.properties.date1904 === true;
   if (macEpoch) notes.add('Converted calendar dates from the 1904 date system to the 1900 system. Raw numbers and numeric constants in formulas are unchanged. Check formulas that use date serial numbers.');
-  const sheets: Sheet[] = [];
-  const idByName = new Map<string, string>();
+  const sheets = x.worksheets.map((ws) => new Sheet(newId('s'), ws.name));
+  const idByName = new Map(sheets.map((s) => [s.name.toLowerCase(), s.id]));
+  const { names, convert, isRange, rangeOf } = formulaReader(parts, idByName, lost, notes);
+  /** Results stored in the file, to compare with this engine. */
+  const stored: { s: Sheet; r: number; c: number; v: CellValue }[] = [];
+  let cellCount = 0;
 
-  x.worksheets.forEach((ws) => {
-    const s = new Sheet(newId('s'), ws.name);
-    idByName.set(ws.name.toLowerCase(), s.id);
+  x.worksheets.forEach((ws, index) => {
+    const s = sheets[index];
     if ((ws as unknown as { sheetProtection?: unknown }).sheetProtection) lost.add('Sheet protection was not imported; its cells can be edited.');
     if (ws.autoFilter) lost.add('Filters were not imported. Rows they had hidden stay hidden.');
     if (ws.state && ws.state !== 'visible') notes.add(`Hidden sheet "${ws.name}" was imported as a visible sheet.`);
     let maxR = 0, maxC = 0;
     if (ws.rowCount>250_000 || ws.columnCount>16_384) throw new Error('Worksheet dimensions exceed supported bounds.');
+    /** Cells filled by an array formula in another cell. */
+    const spilled = new Set<number>();
     ws.eachRow({ includeEmpty: true }, (row, rn) => {
       const r = rn - 1;
       if (row.height && Math.abs(row.height * (4 / 3) - DEFAULT_ROW_HEIGHT) > 1) s.meta.rowSizes.push([r, Math.round(row.height * (4 / 3))]);
@@ -117,50 +92,83 @@ export async function importXLSX(data: ArrayBuffer, title: string): Promise<{ do
       row.eachCell({ includeEmpty: false }, (cell, cn) => {
         const c = cn - 1;
         const out: Cell = {};
-        const v = cell.value as unknown;
-        const formula = (cell as unknown as { formula?: string }).formula;
-        if (formula) {
-          out.f = fromExcelFormula(formula);
-          const expression = tokenize(out.f);
-          if (readsExternalData(out.f)) {
-            throw new Error('Formulas using external data are unsupported. The file was not imported.');
-          }
-          if (expression.some(t => t.type === 'bad')) lost.add('Unsupported formula syntax was retained for inspection. Cached answers were discarded.');
-          const unk = unknownFunctions(out.f);
-          if (unk.length) lost.add(`Unsupported functions (cells show #NAME?): ${[...new Set(unk)].join(', ')}`);
-        } else if (v === null || v === undefined) {
-          /* style only */
-        } else if (v instanceof Date) {
+        // ExcelJS repeats the first cell's value in every cell of a merged area.
+        const v = cell.isMerged && cell.master !== cell ? null : (cell.value as unknown);
+        const number = (value: unknown): CellValue => {
+          if (!(value instanceof Date)) return (value ?? null) as CellValue;
           // ExcelJS has already converted calendar values to UTC using the workbook epoch.
           // Clock times and elapsed durations must retain their original fraction of a day.
-          const serial = dateToSerial(v);
+          const serial = dateToSerial(value);
           if (!Number.isFinite(serial)) throw new Error('Invalid XLSX calendar date.');
-          out.v = macEpoch && isTimeOnly(cell.numFmt ?? '') ? serial - MAC_EPOCH_DAYS : serial;
-        }
+          return macEpoch && isTimeOnly(cell.numFmt ?? '') ? serial - MAC_EPOCH_DAYS : serial;
+        };
+        const f = v && typeof v === 'object' ? (v as { formula?: string; sharedFormula?: string; shareType?: string; ref?: string }) : {};
+        if (f.formula || f.sharedFormula) {
+          const master = f.sharedFormula ? ws.getCell(f.sharedFormula) : cell;
+          // The master's own text is moved here, because ExcelJS also changes text inside quotes.
+          const source = (master.value as { formula?: string } | null)?.formula ?? '';
+          const array = f.shareType === 'array';
+          let text = convert(source, ws.name, Number(master.row) - 1);
+          if (f.sharedFormula) text = shiftFormula(text, r - (Number(master.row) - 1), c - (Number(master.col) - 1));
+          if (!array) text = intersect(text, isRange);
+          const result = number(cell.result);
+          if (new TextEncoder().encode(text).length > MAX_FORMULA) {
+            lost.add(`Formulas longer than ${MAX_FORMULA} characters were replaced by their last results.`);
+            if (result !== null && typeof result !== 'object') out.v = result;
+          } else {
+            out.f = text;
+            const toks = tokenize(text);
+            if (toks.some((t) => t.type === 'bad')) lost.add('Unsupported formula syntax was retained for inspection. Cached answers were discarded.');
+            const unknown = unknownFunctions(toks);
+            if (unknown.length) lost.add(`Unsupported functions (cells show #NAME?): ${[...new Set(unknown)].join(', ')}`);
+            else if (result !== null) stored.push({ s, r, c, v: result });
+          }
+          const area = array && f.ref ? parseA1(f.ref) : null;
+          if (area && (area.r2 - area.r1 + 1) * (area.c2 - area.c1 + 1) > 1_000_000) throw new Error('An array formula covers too many cells.');
+          if (area) for (let i = area.r1; i <= area.r2; i++) for (let j = area.c1; j <= area.c2; j++) if (i !== r || j !== c) spilled.add(cellKey(i, j));
+        } else if (f.shareType) {
+          const result = number(cell.result);
+          if (result !== null && typeof result !== 'object') out.v = result;
+          lost.add('What-if data tables were imported as fixed values.');
+        } else if (v === null || v === undefined) {
+          /* style only */
+        } else if (v instanceof Date) out.v = number(v) as number;
         else if (typeof v === 'number' || typeof v === 'string' || typeof v === 'boolean') out.v = v;
         else if (typeof v === 'object') {
-          const o = v as { richText?: { text: string }[]; text?: string; hyperlink?: string; error?: string };
-          if (o.richText) {
+          const o = v as { richText?: { text: string }[]; text?: string | { richText?: { text: string }[] }; hyperlink?: string; error?: string };
+          if (o.hyperlink !== undefined) {
+            out.v = typeof o.text === 'string' ? o.text : o.text?.richText?.map((t) => t.text).join('') ?? String(o.hyperlink);
+            lost.add('Hyperlinks were imported as plain text.');
+          } else if (o.richText) {
             out.v = o.richText.map((t) => t.text).join('');
             notes.add('Rich text inside cells was flattened to plain text.');
-          } else if (o.hyperlink !== undefined) {
-            out.v = typeof o.text === 'string' ? o.text : String(o.hyperlink);
-            lost.add('Hyperlinks were imported as plain text.');
           } else if (o.error) out.f = o.error;
         }
-        const st = importStyle(cell, lost);
+        if (spilled.has(cellKey(r, c)) && out.f === undefined) {
+          // The array formula fills this cell again.
+          if (out.v !== undefined) stored.push({ s, r, c, v: out.v });
+          delete out.v;
+        }
+        const st = importStyle(cell, lost, theme);
         if (st) out.s = st;
-        const note = cell.note as unknown;
-        if (note) out.note = typeof note === 'string' ? note : ((note as { texts?: { text: string }[] }).texts ?? []).map((t) => t.text).join('');
-        if (out.v !== undefined || out.f !== undefined || out.s || out.note) {
+        if (out.v !== undefined || out.f !== undefined || out.s) {
+          if (++cellCount > MAX_CELLS) throw new Error(`The file has more than ${MAX_CELLS.toLocaleString('en-US')} used cells. The file was not imported.`);
           s.cells.set(cellKey(r, c), out);
           maxR = Math.max(maxR, r + 1);
           maxC = Math.max(maxC, c + 1);
         }
       });
     });
-    // Rules are kept by address, so that a rule on a blank input cell is found too.
-    importValidations(s, (ws as unknown as { dataValidations?: { model?: Record<string, ExcelJSType.DataValidation> } }).dataValidations?.model ?? {}, lost, macEpoch);
+    const own = parts.sheets.get(ws.name.toLowerCase());
+    for (const { ref, text } of own?.notes ?? []) {
+      const at = parseA1(ref);
+      if (!at || !text) continue;
+      const k = cellKey(at.r1, at.c1);
+      s.cells.set(k, { ...s.cells.get(k), note: text.slice(0, 32_000) });
+      maxR = Math.max(maxR, at.r1 + 1);
+      maxC = Math.max(maxC, at.c1 + 1);
+    }
+    for (const rule of own?.validations ?? []) importValidation(s, rule, (f) => convert(f, ws.name, -1), rangeOf, lost, notes, macEpoch);
     // columns
     const colCount = Math.max(ws.columnCount, maxC);
     const defW = ws.properties.defaultColWidth;
@@ -181,55 +189,157 @@ export async function importXLSX(data: ArrayBuffer, title: string): Promise<{ do
     const view = ws.views?.[0] as { state?: string; xSplit?: number; ySplit?: number } | undefined;
     if (view?.state === 'frozen') s.meta.frozen = { rows: view.ySplit ?? 0, cols: view.xSplit ?? 0 };
     else if (view?.state === 'split') notes.add('Split panes were not imported.');
-    const tab = (ws.properties as { tabColor?: { argb?: string } }).tabColor;
-    if (tab?.argb) s.meta.tabColor = argbToHex(tab) ?? null;
+    const tab = (ws.properties as { tabColor?: OfficeColor }).tabColor;
+    if (tab) s.meta.tabColor = resolveColor(tab, theme) ?? null;
     // conditional formatting
     const cfs = (ws as unknown as { conditionalFormattings?: { ref: string; rules: Record<string, unknown>[] }[] }).conditionalFormattings ?? [];
-    for (const cf of cfs) importCondFormat(s, cf, lost);
+    for (const cf of cfs) importCondFormat(s, cf, (f) => convert(f, ws.name, -1), lost, theme);
+    for (const key of ['rowSizes', 'colSizes', 'hiddenRows', 'hiddenCols', 'merges'] as const)
+      if (s.meta[key].length > MAX_LIST) {
+        (s.meta[key] as unknown[]).length = MAX_LIST;
+        lost.add(`Sheet "${ws.name}" has more than ${MAX_LIST.toLocaleString('en-US')} hidden, resized or merged areas. The rest were not imported.`);
+      }
     s.meta.dims = { rows: Math.min(1_048_576, Math.max(DEFAULT_ROWS, maxR + 100)), cols: Math.min(16_384, Math.max(DEFAULT_COLS, maxC + 2, colCount)) };
-    sheets.push(s);
   });
 
-  // defined names
-  const names: NamedRange[] = [];
-  const dn = (x.definedNames as unknown as { model: { name: string; ranges: string[] }[] }).model ?? [];
-  for (const n of dn) {
-    if (n.name.startsWith('_xlnm.')) {
-      notes.add('Print areas and other built-in names were not imported.');
-      continue;
-    }
-    const ref = parseRangeRef(n.ranges[0] ?? '');
-    const sid = ref?.sheet ? idByName.get(ref.sheet.toLowerCase()) : undefined;
-    if (ref && sid && n.ranges.length === 1) names.push({ name: n.name, sheetId: sid, rect: ref.rect });
-    else lost.add(`Named range "${n.name}" (non-rectangular or multi-area) was not imported.`);
-  }
   notes.add('Charts, images, pivot tables and threaded comments are outside the XLSX import subset.');
   if (!sheets.length) throw new Error('The XLSX file contains no usable worksheets.');
+  const doc: WorkbookJSON = { format: 'fuzzypeanut-sheets', version: 1, title, sheets: sheets.map((s) => s.toJSON()), names };
+  const different = compareResults(doc, stored, macEpoch);
+  if (different) lost.add(different);
   return {
-    doc: { format: 'fuzzypeanut-sheets', version: 1, title, sheets: sheets.map((s) => s.toJSON()), names },
+    doc,
     report: { lost: [...lost], notes: [...notes] },
   };
 }
 
-function importStyle(cell: ExcelJSType.Cell, lost: Set<string>): CellStyle | undefined {
+function intersect(formula: string, isRange: (name: string) => boolean): string {
+  if (!/[:A-Za-z]/.test(formula)) return formula;
+  try {
+    return withIntersection(formula, isRange);
+  } catch {
+    return formula; // shown as an error, with the original text
+  }
+}
+
+/** Reads names and tables, and returns how to turn formulas of the file into formulas of the editor. */
+function formulaReader(parts: PackageParts, idByName: Map<string, string>, lost: Set<string>, notes: Set<string>) {
+  const tables = new Map<string, Table>();
+  for (const sheet of parts.sheetNames)
+    for (const t of parts.sheets.get(sheet.toLowerCase())?.tables ?? []) {
+      const rect = parseA1(t.ref);
+      if (rect) tables.set(t.name.toLowerCase(), { ...t, sheet, rect });
+    }
+  if (tables.size) lost.add('Excel tables were imported as plain cells, without their style and filters. Formulas that used their names now use cell references.');
+
+  const names: NamedRange[] = [];
+  const global = new Map<string, string>();
+  const local = new Map<string, string>(); // sheet name, line break, name
+  const key = (sheet: string, name: string) => sheet.toLowerCase() + '\n' + name.toUpperCase();
+  const plain = (f: string, sheet: string, row: number) => {
+    if (readsExternalData(f)) throw new Error('Formulas using external data are unsupported. The file was not imported.');
+    return fromExcelFormula(resolveTables(f, tables, { sheet, row }));
+  };
+  const expand = (f: string, sheet: string, depth: number): string => {
+    if (!global.size && !local.size) return f;
+    return inlineNames(f, (name) => {
+      const content = local.get(key(sheet, name)) ?? global.get(name);
+      if (content === undefined || depth > 8) return undefined;
+      if (content.startsWith('(')) notes.add('Named formulas and constants were written out in the formulas that use them.');
+      const full = expand(content, sheet, depth + 1);
+      return full.length > MAX_FORMULA ? undefined : full;
+    });
+  };
+  const used = new Set(parts.names.filter((n) => n.sheet === undefined).map((n) => n.name.toUpperCase()));
+  for (const n of parts.names) {
+    if (/^_xlnm\./i.test(n.name)) {
+      if (/print_/i.test(n.name)) notes.add('Print areas and other built-in names were not imported.');
+      continue;
+    }
+    if (/^_xl/i.test(n.name)) continue; // written by Excel for its own use
+    const owner = n.sheet === undefined ? undefined : parts.sheetNames[n.sheet];
+    const text = plain(n.text, owner ?? '', -1);
+    const ref = parseRangeRef(text);
+    const sheetId = ref?.sheet !== undefined ? idByName.get(ref.sheet.toLowerCase()) : undefined;
+    if (ref && sheetId) {
+      // A local name becomes a workbook name unless another sheet uses the same name.
+      if (owner === undefined || !used.has(n.name.toUpperCase())) names.push({ name: n.name, sheetId, rect: ref.rect });
+      else local.set(key(owner, n.name), absRangeText(ref.rect, ref.sheet));
+      used.add(n.name.toUpperCase());
+      continue;
+    }
+    const toks = tokenize(text);
+    const fixed = toks.every((t) => t.type !== 'ref' || (t.ref!.sheet !== undefined && t.text.replace(/^.*!/, '').split(':').every((x) => /^\$?[A-Z]*\$?\d*$/i.test(x) && x.replace(/[^$]/g, '').length === (/[A-Z]/i.test(x) ? 1 : 0) + (/\d/.test(x) ? 1 : 0))));
+    if (!toks.length || !fixed || toks.some((t) => t.type === 'bad' || t.type === 'referr' || (t.type === 'comma' && !toks.some((u) => u.type === 'func')))) {
+      lost.add(`Named range "${n.name}" (non-rectangular, relative or broken) was not imported.`);
+      continue;
+    }
+    if (owner === undefined) global.set(n.name.toUpperCase(), `(${text})`);
+    else local.set(key(owner, n.name), `(${text})`);
+  }
+  const wide = new Set(names.filter((n) => n.rect.r1 !== n.rect.r2 || n.rect.c1 !== n.rect.c2).map((n) => n.name.toUpperCase()));
+  return {
+    names,
+    convert: (f: string, sheet: string, row: number) => expand(plain(f, sheet, row), sheet, 0),
+    isRange: (name: string) => wide.has(name.toUpperCase()),
+    /** The text itself if it is a range, or the range behind a name. */
+    rangeOf: (f: string) => {
+      if (parseRangeRef(f)) return f;
+      const n = names.find((x) => x.name.toUpperCase() === f.trim().toUpperCase());
+      const sheet = n && [...idByName].find(([, id]) => id === n.sheetId)?.[0];
+      return n && sheet ? absRangeText(n.rect, parts.sheetNames.find((x) => x.toLowerCase() === sheet)) : undefined;
+    },
+  };
+}
+
+/** Name the formulas whose result here is not the one stored in the file. */
+function compareResults(doc: WorkbookJSON, stored: { s: Sheet; r: number; c: number; v: CellValue }[], macEpoch: boolean): string | undefined {
+  if (!stored.length) return undefined;
+  const wb = Workbook.fromJSON(doc);
+  const volatile = wb.engine.volatileCells();
+  const show = (v: CellValue) => (v && typeof v === 'object' ? v.error : typeof v === 'string' ? JSON.stringify(v.slice(0, 30)) : String(v));
+  const found: string[] = [];
+  let count = 0;
+  for (const { s, r, c, v } of stored) {
+    if (volatile.has(`${s.id}:${cellKey(r, c)}`)) continue;
+    const here = wb.value(s.id, r, c);
+    const mine: CellValue = isError(here) ? { error: here.code } : here;
+    let same: boolean;
+    if (typeof v === 'number' && (typeof mine === 'number' || mine === null)) {
+      const n = mine ?? 0, near = (x: number) => Math.abs(n - x) <= 1e-7 * Math.max(1, Math.abs(n), Math.abs(x));
+      same = near(v) || (macEpoch && near(v + MAC_EPOCH_DAYS));
+    } else if (v && mine && typeof v === 'object' && typeof mine === 'object') same = v.error === mine.error;
+    else same = (mine ?? '') === (v ?? '');
+    if (same) continue;
+    count++;
+    if (found.length < 5) found.push(`${rangeText({ r1: r, c1: c, r2: r, c2: c }, s.name)} (file ${show(v)}, here ${show(mine)})`);
+  }
+  return count ? `${count.toLocaleString('en-US')} formula result${count === 1 ? ' differs' : 's differ'} from the file: ${found.join(', ')}${count > found.length ? ' and more' : ''}.` : undefined;
+}
+
+function importStyle(cell: ExcelJSType.Cell, lost: Set<string>, theme: string[]): CellStyle | undefined {
   const st: CellStyle = {};
   const f = cell.font;
   if (f) {
-    // Calibri 11 (Excel default) and Arial 10 (our default) both map to the app default font.
-    if (f.name && f.name !== 'Calibri' && f.name !== 'Arial') st.font = f.name;
+    // Excel's default fonts and Arial 10 (our default) all map to the app default font.
+    if (f.name && !['Calibri', 'Aptos Narrow', 'Arial'].includes(f.name)) {
+      if (/^[\p{L}\p{N} _,-]{1,60}$/u.test(f.name)) st.font = f.name;
+      else lost.add('Fonts with unusual names use the default font.');
+    }
     if (f.size && f.size !== 11 && f.size !== 10) st.size = f.size;
     if (f.bold) st.bold = true;
     if (f.italic) st.italic = true;
     if (f.underline) st.underline = true;
     if (f.strike) st.strike = true;
-    const col = argbToHex(f.color as { argb?: string; theme?: number }, lost);
+    const col = resolveColor(f.color as OfficeColor, theme);
     if (col && col !== '#000000') st.color = col;
   }
-  const fill = cell.fill as { type?: string; pattern?: string; fgColor?: { argb?: string; theme?: number } } | undefined;
+  const fill = cell.fill as { type?: string; pattern?: string; fgColor?: OfficeColor } | undefined;
   if (fill?.type === 'pattern' && fill.pattern === 'solid') {
-    const c = argbToHex(fill.fgColor, lost);
+    const c = resolveColor(fill.fgColor, theme);
     if (c) st.fill = c;
-  } else if (fill?.type === 'gradient') lost.add('Gradient fills were dropped.');
+  } else if (fill?.type === 'pattern' && !['none', 'gray125'].includes(fill.pattern ?? 'none')) lost.add('Pattern fills were dropped.');
+  else if (fill?.type === 'gradient') lost.add('Gradient fills were dropped.');
   const a = cell.alignment;
   if (a) {
     if (a.horizontal === 'left' || a.horizontal === 'center' || a.horizontal === 'right') st.halign = a.horizontal;
@@ -244,7 +354,7 @@ function importStyle(cell: ExcelJSType.Cell, lost: Set<string>): CellStyle | und
     const conv = (x?: Partial<ExcelJSType.Border>): Border | undefined => {
       if (!x?.style) return undefined;
       const style = (BORDER_STYLES.includes(x.style as BorderStyle) ? x.style : x.style.includes('ashDot') || x.style.includes('ashed') ? 'dashed' : x.style === 'hair' ? 'dotted' : 'thin') as BorderStyle;
-      return { style, color: argbToHex(x.color as { argb?: string }) ?? '#000000' };
+      return { style, color: resolveColor(x.color as OfficeColor, theme) ?? '#000000' };
     };
     const borders = { top: conv(b.top), bottom: conv(b.bottom), left: conv(b.left), right: conv(b.right) };
     if (Object.values(borders).some(Boolean)) {
@@ -255,107 +365,120 @@ function importStyle(cell: ExcelJSType.Cell, lost: Set<string>): CellStyle | und
   return Object.keys(st).length ? st : undefined;
 }
 
-function importValidations(s: Sheet, model: Record<string, ExcelJSType.DataValidation>, lost: Set<string>, macEpoch: boolean) {
-  // ExcelJS repeats one object for every address of a rule.
-  const rules = new Map<ExcelJSType.DataValidation, Validation | null>();
-  const byContent = new Map<string, Validation>();
-  const cells = new Map<Validation, number[][]>();
-  for (const [address, dv] of Object.entries(model)) {
-    if (!dv?.type) continue;
-    let rule = rules.get(dv);
-    if (rule === undefined) {
-      const read = importValidation(dv, lost, macEpoch);
-      const key = JSON.stringify(read);
-      rule = read && (byContent.get(key) ?? { id: newId('v'), ranges: [], ...read });
-      if (rule && !byContent.has(key)) {
-        byContent.set(key, rule);
-        cells.set(rule, []);
-        s.meta.validations.push(rule);
-      }
-      rules.set(dv, rule);
-    }
-    const at = rule && parseA1(address);
-    if (rule && at) cells.get(rule)!.push([at.c1, at.r1]);
-  }
-  for (const [rule, positions] of cells) {
-    positions.sort((a, b) => a[0] - b[0] || a[1] - b[1]);
-    const runs: Rect[] = [];
-    for (const [c, r] of positions) {
-      const last = runs[runs.length - 1];
-      if (last?.c1 === c && last.r2 === r - 1) last.r2 = r;
-      else runs.push({ r1: r, c1: c, r2: r, c2: c });
-    }
-    // Join equal runs in neighbouring columns.
-    const open = new Map<string, Rect>();
-    for (const run of runs) {
-      const rows = run.r1 + ':' + run.r2;
-      const left = open.get(rows);
-      if (left?.c2 === run.c1 - 1) left.c2 = run.c1;
-      else {
-        rule.ranges.push(run);
-        open.set(rows, run);
-      }
-    }
-  }
-}
-
-function importValidation(dv: ExcelJSType.DataValidation, lost: Set<string>, macEpoch: boolean): Omit<Validation, 'id' | 'ranges'> | null {
-  const ops: Record<string, Validation['op']> = {
-    between: 'between', notBetween: 'notBetween', greaterThan: 'gt', greaterThanOrEqual: 'gte', lessThan: 'lt', lessThanOrEqual: 'lte', equal: 'eq', notEqual: 'neq',
-  };
-  const f0 = String(dv.formulae?.[0] ?? '');
-  const strict = dv.showErrorMessage !== false && (dv.errorStyle ?? 'stop') === 'stop';
+function importValidation(s: Sheet, dv: RawValidation, convert: (f: string) => string, rangeOf: (f: string) => string | undefined, lost: Set<string>, notes: Set<string>, macEpoch: boolean) {
+  const ranges = dv.sqref.split(/\s+/).map(parseA1).filter((r): r is Rect => !!r);
+  if (!ranges.length || dv.type === 'none') return;
+  if (dv.prompt) lost.add('Input messages of data validation were not imported.');
+  const add = (rule: Omit<Validation, 'id' | 'ranges' | 'strict'>) => s.meta.validations.push({ id: newId('v'), ranges, strict: dv.strict, ...rule });
+  const op = OPERATORS[dv.operator];
+  // Some programs write a second limit that the operator does not use.
+  const [f0 = '', f1 = ''] = dv.formulas.slice(0, op?.endsWith('etween') ? 2 : 1);
   if (dv.type === 'list') {
-    if (f0.startsWith('"')) return { type: 'list', values: f0.slice(1, -1).split(','), strict, showDropdown: true };
-    return { type: 'listRange', values: [f0.replace(/^=/, '')], strict, showDropdown: true };
+    if (/^"[^]*"$/.test(f0)) return void add({ type: 'list', values: f0.slice(1, -1).replace(/""/g, '"').split(',').map((v) => v.trim()), showDropdown: dv.dropdown });
+    const source = rangeOf(convert(f0));
+    if (!source) return void lost.add('Lists calculated by a formula were not imported as data validation.');
+    return void add({ type: 'listRange', values: [source], showDropdown: dv.dropdown });
   }
-  if (dv.type === 'custom') return { type: 'formula', values: [f0.replace(/^=/, '')], strict };
-  if (dv.type === 'whole' || dv.type === 'decimal' || dv.type === 'date') {
-    const limits = [0, 1].map((i) => {
-      const raw = dv.formulae?.[i] as unknown;
-      if (raw === undefined || raw === null) return '';
-      if (!(raw instanceof Date)) return Number.isFinite(Number(raw)) ? String(raw) : null;
-      if (!Number.isFinite(raw.getTime())) return null;
-      // ExcelJS reads a date limit as a 1900 calendar date, whatever date system the workbook declares.
-      const serial = dateToSerial(raw) + (macEpoch ? MAC_EPOCH_DAYS : 0);
-      return Number.isInteger(serial) ? new Date(EPOCH + serial * 86_400_000).toISOString().slice(0, 10) : String(serial);
-    });
-    if (limits.includes(null)) {
-      lost.add('Data validation with a limit calculated by a formula was not imported.');
-      return null;
-    }
-    return { type: dv.type === 'date' ? 'date' : 'number', op: ops[dv.operator ?? 'between'], values: limits as string[], strict };
+  if (dv.type === 'custom') return void add({ type: 'formula', values: [convert(f0)] });
+
+  const literal = (f: string) => (f === '' || Number.isFinite(Number(f)) ? f : null);
+  const limits = [literal(f0), literal(f1)];
+  if (op && dv.type === 'decimal' && !limits.includes(null)) return void add({ type: 'number', op, values: limits as string[] });
+  if (op && dv.type === 'date' && !limits.includes(null)) {
+    return void add({ type: 'date', op, values: (limits as string[]).map((f) => {
+      if (f === '') return '';
+      const serial = Number(f) + (macEpoch ? MAC_EPOCH_DAYS : 0);
+      return Number.isInteger(serial) && serial >= 0 && serial < 2_958_466 ? new Date(EPOCH + serial * 86_400_000).toISOString().slice(0, 10) : String(serial);
+    }) });
   }
-  lost.add(`Data validation of type "${dv.type}" was not imported.`);
-  return null;
+  if (!op || !['whole', 'decimal', 'date', 'time', 'textLength'].includes(dv.type)) return void lost.add(`Data validation of type "${dv.type}" was not imported.`);
+  // The editor has no such rule, but a formula that does the same.
+  const cell = topLeft(ranges);
+  const shift = dv.type === 'date' && macEpoch ? '+' + MAC_EPOCH_DAYS : '';
+  const [a, b] = [f0, f1].map((f, i) => (limits[i] ?? `(${convert(f)})`) + (limits[i] === null ? '' : shift));
+  const value = dv.type === 'textLength' ? `LEN(${cell})` : cell;
+  const tests = dv.type === 'textLength' ? [] : [`ISNUMBER(${cell})`];
+  if (dv.type === 'whole') tests.push(`${cell}=INT(${cell})`);
+  tests.push(compare(value, op, a, b));
+  notes.add('Validation rules for whole numbers, times, text lengths and calculated limits were imported as formulas.');
+  add({ type: 'formula', values: [tests.length > 1 ? `AND(${tests.join(',')})` : tests[0]] });
 }
 
-function importCondFormat(s: Sheet, cf: { ref: string; rules: Record<string, unknown>[] }, lost: Set<string>) {
+const OPERATORS: Record<string, NonNullable<Validation['op']>> = {
+  between: 'between', notBetween: 'notBetween', greaterThan: 'gt', greaterThanOrEqual: 'gte', lessThan: 'lt', lessThanOrEqual: 'lte', equal: 'eq', notEqual: 'neq',
+};
+/** Rules apply to the first cell of their ranges and shift from there. */
+const topLeft = (ranges: Rect[]) => rangeText({ r1: Math.min(...ranges.map((r) => r.r1)), c1: Math.min(...ranges.map((r) => r.c1)), r2: 0, c2: 0 }).split(':')[0];
+function compare(x: string, op: string, a: string, b: string): string {
+  if (op === 'between') return `AND(${x}>=MIN(${a},${b}),${x}<=MAX(${a},${b}))`;
+  if (op === 'notBetween') return `OR(${x}<MIN(${a},${b}),${x}>MAX(${a},${b}))`;
+  return x + { gt: '>', gte: '>=', lt: '<', lte: '<=', eq: '=', neq: '<>' }[op] + a;
+}
+
+/** Recognize the formulas that the export writes for text rules. */
+function textRule(f: string, cell: string): [CondFormat['type'], string[]] | null {
+  if (f === `LEN(TRIM(${cell}))=0`) return ['empty', []];
+  if (f === `LEN(TRIM(${cell}))>0`) return ['notEmpty', []];
+  const m = /^(NOT\(ISERROR\(SEARCH\(|ISERROR\(SEARCH\(|LEFT\([A-Z]+\d+,\d+\)=|RIGHT\([A-Z]+\d+,\d+\)=)"((?:[^"]|"")+)"/.exec(f);
+  if (!m) return null;
+  const text = m[2].replace(/""/g, '"');
+  const type = m[1].startsWith('NOT') ? 'textContains' : m[1].startsWith('IS') ? 'textNotContains' : m[1].startsWith('LEFT') ? 'textStarts' : 'textEnds';
+  const same = { textContains: `NOT(ISERROR(SEARCH("${m[2]}",${cell})))`, textNotContains: `ISERROR(SEARCH("${m[2]}",${cell}))`, textStarts: `LEFT(${cell},${text.length})="${m[2]}"`, textEnds: `RIGHT(${cell},${text.length})="${m[2]}"` }[type];
+  return same === f ? [type, [text]] : null;
+}
+
+function importCondFormat(s: Sheet, cf: { ref: string; rules: Record<string, unknown>[] }, convert: (f: string) => string, lost: Set<string>, theme: string[]) {
   const ranges = cf.ref.split(/\s+/).map(parseA1).filter((x): x is Rect => !!x);
   if (!ranges.length) return;
+  const cell = topLeft(ranges);
+  // Statistics of the formatted cells need one range.
+  const area = ranges.length === 1 ? absRangeText(ranges[0]) : undefined;
   for (const rule of cf.rules) {
-    const style = rule.style as { font?: { bold?: boolean; italic?: boolean; color?: { argb?: string } }; fill?: { bgColor?: { argb?: string }; fgColor?: { argb?: string } } } | undefined;
+    const style = rule.style as { font?: { bold?: boolean; italic?: boolean; underline?: unknown; strike?: boolean; color?: OfficeColor }; fill?: { bgColor?: OfficeColor; fgColor?: OfficeColor }; border?: unknown; numFmt?: unknown } | undefined;
     const st: CondFormat['style'] = {};
     if (style?.font?.bold) st.bold = true;
     if (style?.font?.italic) st.italic = true;
-    const fc = argbToHex(style?.font?.color);
+    if (style?.font?.underline && style.font.underline !== 'none') st.underline = true;
+    if (style?.font?.strike) st.strike = true;
+    const fc = resolveColor(style?.font?.color, theme);
     if (fc) st.color = fc;
-    const fill = argbToHex(style?.fill?.bgColor) ?? argbToHex(style?.fill?.fgColor);
+    const fill = resolveColor(style?.fill?.bgColor, theme) ?? resolveColor(style?.fill?.fgColor, theme);
     if (fill) st.fill = fill;
+    if (style?.border || style?.numFmt) lost.add('Borders and number formats of conditional formats were not imported.');
     const formulae = (rule.formulae as unknown[] | undefined)?.map(String) ?? [];
-    const base = { id: newId('cf'), ranges: ranges.map((r) => ({ ...r })), style: st };
-    const opMap: Record<string, CondFormat['type']> = {
-      greaterThan: 'gt', greaterThanOrEqual: 'gte', lessThan: 'lt', lessThanOrEqual: 'lte', equal: 'eq', notEqual: 'neq', between: 'between', notBetween: 'notBetween',
-    };
-    if (rule.type === 'cellIs' && opMap[rule.operator as string]) s.meta.condFormats.push({ ...base, type: opMap[rule.operator as string], values: formulae.map((f) => f.replace(/^"|"$/g, '')) });
-    else if (rule.type === 'containsText') s.meta.condFormats.push({ ...base, type: rule.operator === 'notContains' ? 'textNotContains' : rule.operator === 'beginsWith' ? 'textStarts' : rule.operator === 'endsWith' ? 'textEnds' : 'textContains', values: [String(rule.text ?? '')] });
-    else if (rule.type === 'expression') s.meta.condFormats.push({ ...base, type: 'formula', values: [fromExcelFormula(formulae[0] ?? '')] });
-    else if (rule.type === 'colorScale') {
-      const colors = ((rule.color as { argb?: string }[]) ?? []).map((c) => argbToHex(c) ?? '#ffffff');
-      s.meta.condFormats.push({ ...base, type: 'colorScale', values: [], scale: colors.length === 3 ? { min: colors[0], mid: colors[1], max: colors[2] } : { min: colors[0] ?? '#ffffff', max: colors[1] ?? '#57bb8a' } });
-      if (((rule.cfvo as { type: string }[]) ?? []).some((v) => v.type !== 'min' && v.type !== 'max' && v.type !== 'percentile'))
+    const add = (type: CondFormat['type'], values: string[] = [], scale?: CondFormat['scale']) =>
+      s.meta.condFormats.push({ id: newId('cf'), ranges: ranges.map((r) => ({ ...r })), style: st, type, values, ...(scale ? { scale } : {}) });
+    // Text rules name their kind as the type or, for some, as the operator.
+    const kind = rule.type === 'containsText' ? String(rule.operator ?? 'containsText') : String(rule.type);
+    const rank = Number(rule.rank ?? 10);
+    if (kind === 'cellIs' && OPERATORS[rule.operator as string]) {
+      const op = OPERATORS[rule.operator as string];
+      const literals = formulae.map((f) => (/^"[^]*"$/.test(f) ? f.slice(1, -1).replace(/""/g, '"') : f !== '' && Number.isFinite(Number(f)) ? f : null));
+      if (!literals.includes(null)) add(op, literals as string[]);
+      else add('formula', [compare(cell, op, ...(formulae.map((f) => `(${convert(f)})`) as [string, string]))]);
+    } else if (['containsText', 'notContainsText', 'beginsWith', 'endsWith'].includes(kind)) {
+      // ExcelJS keeps the formula, not always the text it looks for.
+      const text = typeof rule.text === 'string' ? rule.text : /^[^"]*"((?:[^"]|"")*)"/.exec(formulae[0] ?? '')?.[1].replace(/""/g, '"');
+      if (text) add(({ containsText: 'textContains', notContainsText: 'textNotContains', beginsWith: 'textStarts', endsWith: 'textEnds' } as const)[kind as 'containsText'], [text]);
+      else if (formulae[0]) add('formula', [convert(formulae[0])]);
+      else lost.add(`Conditional format rule type "${kind}" was not imported.`);
+    } else if (kind === 'containsBlanks') add('empty');
+    else if (kind === 'notContainsBlanks') add('notEmpty');
+    else if (kind === 'containsErrors') add('formula', [`ISERROR(${cell})`]);
+    else if (kind === 'notContainsErrors') add('formula', [`NOT(ISERROR(${cell}))`]);
+    else if ((kind === 'duplicateValues' || kind === 'uniqueValues') && area) add('formula', [`AND(${cell}<>"",COUNTIF(${area},${cell})${kind === 'uniqueValues' ? '=' : '>'}1)`]);
+    else if (kind === 'top10' && area) {
+      const n = rule.percent ? `MAX(1,INT(COUNT(${area})*${rank}/100))` : `MIN(${rank},COUNT(${area}))`;
+      add('formula', [`AND(ISNUMBER(${cell}),${cell}${rule.bottom ? '<=SMALL' : '>=LARGE'}(${area},${n}))`]);
+    } else if (kind === 'aboveAverage' && area) add('formula', [`AND(ISNUMBER(${cell}),${cell}${rule.aboveAverage === false ? '<' : '>'}AVERAGE(${area}))`]);
+    else if (kind === 'expression' && textRule(formulae[0] ?? '', cell)) add(...textRule(formulae[0], cell)!);
+    else if (kind === 'expression' || (kind === 'timePeriod' && formulae[0])) add('formula', [convert(formulae[0] ?? '')]);
+    else if (kind === 'colorScale') {
+      const colors = ((rule.color as OfficeColor[]) ?? []).map((c) => resolveColor(c, theme) ?? '#ffffff');
+      add('colorScale', [], colors.length === 3 ? { min: colors[0], mid: colors[1], max: colors[2] } : { min: colors[0] ?? '#ffffff', max: colors[1] ?? '#57bb8a' });
+      if (((rule.cfvo as { type: string; value?: unknown }[]) ?? []).some((v) => v.type !== 'min' && v.type !== 'max' && !(v.type === 'percentile' && Number(v.value) === 50)))
         lost.add('Colour scale thresholds other than min/max were approximated.');
-    } else lost.add(`Conditional format rule type "${String(rule.type)}" was not imported.`);
+    } else lost.add(`Conditional format rule type "${kind}" was not imported.`);
   }
 }
 
@@ -369,8 +492,23 @@ export async function exportXLSX(wb: Workbook): Promise<{ data: ArrayBuffer; rep
   const lost = new Set<string>();
   const notes = new Set<string>();
 
+  const foreign = new Set<string>();
+  // Excel recalculates when it opens the file, so results never depend on this engine alone.
+  x.calcProperties = { fullCalcOnLoad: true };
+  const sheetName = excelSheetNames(wb);
+  if ([...sheetName].some(([from, to]) => from !== to)) lost.add('Sheet names that Excel does not accept were changed.');
+  const renamed = (f: string) => rewriteRefs(f, (ref) => {
+    const to = ref.sheet === undefined ? undefined : sheetName.get(wb.sheets.find((o) => o.name.toLowerCase() === ref.sheet!.toLowerCase())?.name ?? '');
+    return to === undefined || to === ref.sheet ? undefined : { ...ref, sheet: to };
+  });
+  const write = (f: string) => toExcelFormula(renamed(f), foreign);
+  const isRange = (name: string) => {
+    const r = wb.getName(name)?.rect;
+    return !!r && (r.r1 !== r.r2 || r.c1 !== r.c2);
+  };
+
   for (const s of wb.sheets) {
-    const ws = x.addWorksheet(s.name, {
+    const ws = x.addWorksheet(sheetName.get(s.name)!, {
       views: [s.meta.frozen.rows || s.meta.frozen.cols ? { state: 'frozen', xSplit: s.meta.frozen.cols, ySplit: s.meta.frozen.rows } : {}],
       properties: { ...(s.meta.tabColor ? { tabColor: { argb: hexToArgb(s.meta.tabColor) } } : {}), defaultRowHeight: DEFAULT_ROW_HEIGHT * 0.75 } as ExcelJSType.WorksheetProperties,
     });
@@ -391,12 +529,29 @@ export async function exportXLSX(wb: Workbook): Promise<{ data: ArrayBuffer; rep
       const r = keyRow(k), c = keyCol(k);
       const xc = ws.getCell(r + 1, c + 1);
       if (cell.f !== undefined) {
-        const val = wb.value(s.id, r, c);
-        const result = isError(val) ? { error: val.code } : val ?? undefined;
-        xc.value = { formula: toExcelFormula(cell.f), result } as ExcelJSType.CellFormulaValue;
-        if (tokenize(cell.f).some((t) => t.type === 'func' && DYNAMIC.has(t.value as string)))
-          notes.add('Dynamic array formulas are written as ordinary formulas; older Excel versions show only the first value.');
-        if (wb.engine.spillAnchor(s.id, r, c) === undefined && Array.isArray(val)) notes.add('Spilled results are recomputed by Excel.');
+        const result = exportResult(wb.value(s.id, r, c));
+        let array: boolean | null;
+        try {
+          array = needsArray(cell.f, isRange);
+        } catch {
+          array = null;
+        }
+        if (array === null) {
+          // Excel refuses a whole file because of one formula it cannot read.
+          xc.value = '=' + cell.f;
+          lost.add('Formulas with syntax errors were exported as text.');
+        } else {
+          const area = wb.engine.spillArea(s.id, r, c);
+          if (array) {
+            const rect = area ?? { r1: r, c1: c, r2: r, c2: c };
+            xc.value = { formula: write(cell.f), result, shareType: 'array', ref: rectRef(rect) } as unknown as ExcelJSType.CellFormulaValue;
+            for (let i = rect.r1; i <= rect.r2; i++) for (let j = rect.c1; j <= rect.c2; j++) if (i !== r || j !== c) ws.getCell(i + 1, j + 1).value = exportResult(wb.value(s.id, i, j)) as ExcelJSType.CellValue;
+            if (!area?.isSingle) notes.add('Array results are written as array formulas with a fixed size. In Excel they do not grow with their data.');
+          } else xc.value = { formula: write(withoutIntersection(cell.f, isRange)), result } as ExcelJSType.CellFormulaValue;
+        }
+      } else if (typeof cell.v === 'string' && cell.v.length > 32_767) {
+        xc.value = cell.v.slice(0, 32_767);
+        lost.add('Text longer than 32,767 characters was shortened to the Excel limit.');
       } else if (cell.v !== undefined && cell.v !== null) xc.value = cell.v;
       const st = cell.s ?? {};
       const fmt = st.fmt ?? (cell.f !== undefined ? wb.engine.inferredFormat(s.id, r, c) : undefined);
@@ -416,27 +571,18 @@ export async function exportXLSX(wb: Workbook): Promise<{ data: ArrayBuffer; rep
     }
     for (const m of s.meta.merges) ws.mergeCells(m.r1 + 1, m.c1 + 1, m.r2 + 1, m.c2 + 1);
 
-    // data validation (per cell; capped to keep files reasonable)
-    let dvCells = 0;
+    const rules = (ws as unknown as { dataValidations: { model: Record<string, ExcelJSType.DataValidation> } }).dataValidations.model;
     for (const v of s.meta.validations) {
-      const dv = exportValidation(v);
+      const dv = exportValidation(v, write);
       if (!dv) {
-        lost.add(`Validation rule "${v.type}" is not representable in XLSX.`);
+        lost.add(v.type === 'list' ? 'Lists with commas, quotes or more than 255 characters are not representable in XLSX validation.' : `Validation rule "${v.type}" is not representable in XLSX.`);
         continue;
       }
-      for (const r of v.ranges)
-        for (let i = r.r1; i <= Math.min(r.r2, s.meta.dims.rows - 1); i++)
-          for (let j = r.c1; j <= Math.min(r.c2, s.meta.dims.cols - 1); j++) {
-            if (++dvCells > 200_000) {
-              lost.add('Validation on more than 200,000 cells was truncated.');
-              break;
-            }
-            ws.getCell(i + 1, j + 1).dataValidation = dv;
-          }
+      for (const r of v.ranges) rules[rectRef(r)] ??= dv;
     }
     // conditional formatting
     for (const cf of s.meta.condFormats) {
-      const rule = exportCondFormat(cf);
+      const rule = exportCondFormat(cf, write);
       if (!rule) {
         lost.add(`Conditional format "${cf.type}" was not exported.`);
         continue;
@@ -450,10 +596,30 @@ export async function exportXLSX(wb: Workbook): Promise<{ data: ArrayBuffer; rep
   for (const n of wb.names.values()) {
     const sn = wb.sheetNameById(n.sheetId);
     if (!sn) continue;
-    x.definedNames.add(`'${sn.replace(/'/g, "''")}'!${absRef(n.rect)}`, n.name);
+    x.definedNames.add(`'${sheetName.get(sn)!.replace(/'/g, "''")}'!${absRef(n.rect)}`, n.name);
   }
+  if (foreign.size) lost.add(`Excel does not have these functions and shows #NAME?: ${[...foreign].join(', ')}.`);
   const data = (await x.xlsx.writeBuffer()) as ArrayBuffer;
   return { data, report: { lost: [...lost], notes: [...notes] } };
+}
+
+/** Excel allows 31 characters and none of \\ / ? * [ ] : in a sheet name. */
+function excelSheetNames(wb: Workbook): Map<string, string> {
+  const out = new Map<string, string>(), used = new Set<string>();
+  for (const { name } of wb.sheets) {
+    const clean = name.replace(/[\\/?*[\]:]/g, '_').replace(/^'|'$/g, '_') || 'Sheet';
+    let to = clean.slice(0, 31);
+    for (let i = 2; used.has(to.toLowerCase()); i++) to = `${clean.slice(0, 28 - String(i).length)} (${i})`;
+    used.add(to.toLowerCase());
+    out.set(name, to);
+  }
+  return out;
+}
+
+/** A result as Excel stores it. Excel cannot read the error names that it does not have. */
+function exportResult(v: Scalar): CellValue {
+  if (isError(v)) return { error: ['#SPILL!', '#CALC!', '#ERROR!'].includes(v.code) ? '#VALUE!' : v.code };
+  return typeof v === 'string' ? v.slice(0, 32_767) : v;
 }
 
 function rectRef(r: Rect): string {
@@ -463,12 +629,14 @@ function absRef(r: Rect): string {
   return `$${colToName(r.c1)}$${r.r1 + 1}:$${colToName(r.c2)}$${r.r2 + 1}`;
 }
 
-function exportValidation(v: Validation): ExcelJSType.DataValidation | null {
+function exportValidation(v: Validation, write: (f: string) => string): ExcelJSType.DataValidation | null {
   const base = { allowBlank: true, showErrorMessage: true, errorStyle: v.strict ? 'stop' : 'warning' } as const;
   const op: Record<string, string> = { between: 'between', notBetween: 'notBetween', gt: 'greaterThan', gte: 'greaterThanOrEqual', lt: 'lessThan', lte: 'lessThanOrEqual', eq: 'equal', neq: 'notEqual' };
   switch (v.type) {
-    case 'list': return { ...base, type: 'list', formulae: [`"${v.values.join(',')}"`] } as ExcelJSType.DataValidation;
-    case 'listRange': return { ...base, type: 'list', formulae: [v.values[0]] } as ExcelJSType.DataValidation;
+    case 'list':
+      if (v.values.some((x) => /[",]/.test(x)) || v.values.join(',').length > 255) return null;
+      return { ...base, type: 'list', formulae: [`"${v.values.join(',')}"`] } as ExcelJSType.DataValidation;
+    case 'listRange': return { ...base, type: 'list', formulae: [write(v.values[0])] } as ExcelJSType.DataValidation;
     case 'number':
     case 'date': {
       const limits = v.values.filter((x) => x !== '').map(textToNumber);
@@ -477,29 +645,32 @@ function exportValidation(v: Validation): ExcelJSType.DataValidation | null {
       const formulae = v.type === 'date' ? limits.map((x) => new Date(EPOCH + x! * 86_400_000)) : limits;
       return { ...base, type: v.type === 'date' ? 'date' : 'decimal', operator: op[v.op ?? 'between'], formulae } as unknown as ExcelJSType.DataValidation;
     }
-    case 'formula': return { ...base, type: 'custom', formulae: [toExcelFormula(v.values[0] ?? 'TRUE')] } as ExcelJSType.DataValidation;
+    case 'formula': return { ...base, type: 'custom', formulae: [write(v.values[0] ?? 'TRUE')] } as ExcelJSType.DataValidation;
     case 'checkbox': return { ...base, type: 'list', formulae: ['"TRUE,FALSE"'] } as ExcelJSType.DataValidation;
     case 'textContains': return { ...base, type: 'custom', formulae: [`ISNUMBER(SEARCH("${(v.values[0] ?? '').replace(/"/g, '""')}",${rectRef({ ...v.ranges[0], r2: v.ranges[0].r1, c2: v.ranges[0].c1 })}))`] } as ExcelJSType.DataValidation;
   }
 }
 
-function exportCondFormat(cf: CondFormat): Record<string, unknown> | null {
+function exportCondFormat(cf: CondFormat, write: (f: string) => string): Record<string, unknown> | null {
   const style: Record<string, unknown> = {};
   if (cf.style.fill) style.fill = { type: 'pattern', pattern: 'solid', bgColor: { argb: hexToArgb(cf.style.fill) } };
   if (cf.style.color || cf.style.bold || cf.style.italic)
     style.font = { ...(cf.style.color ? { color: { argb: hexToArgb(cf.style.color) } } : {}), bold: cf.style.bold, italic: cf.style.italic };
   const tl = rectRef({ r1: cf.ranges[0].r1, c1: cf.ranges[0].c1, r2: cf.ranges[0].r1, c2: cf.ranges[0].c1 });
-  const num = (s: string) => (s !== '' && !Number.isNaN(Number(s)) ? s : `"${s.replace(/"/g, '""')}"`);
+  const quoted = (s: string) => `"${s.replace(/"/g, '""')}"`;
+  const num = (s: string) => (s === '' ? quoted(s) : String(textToNumber(s) ?? quoted(s)));
+  const text = quoted(cf.values[0] ?? '');
   const ops: Record<string, string> = { gt: 'greaterThan', gte: 'greaterThanOrEqual', lt: 'lessThan', lte: 'lessThanOrEqual', eq: 'equal', neq: 'notEqual', between: 'between', notBetween: 'notBetween' };
   if (ops[cf.type]) return { type: 'cellIs', operator: ops[cf.type], formulae: cf.values.slice(0, cf.type.includes('etween') ? 2 : 1).map(num), style, priority: 1 };
   switch (cf.type) {
-    case 'textContains': return { type: 'containsText', operator: 'containsText', text: cf.values[0], formulae: [`NOT(ISERROR(SEARCH("${cf.values[0]}",${tl})))`], style, priority: 1 };
-    case 'textNotContains': return { type: 'expression', formulae: [`ISERROR(SEARCH("${cf.values[0]}",${tl}))`], style, priority: 1 };
-    case 'textStarts': return { type: 'expression', formulae: [`LEFT(${tl},${cf.values[0].length})="${cf.values[0]}"`], style, priority: 1 };
-    case 'textEnds': return { type: 'expression', formulae: [`RIGHT(${tl},${cf.values[0].length})="${cf.values[0]}"`], style, priority: 1 };
+    // ExcelJS cannot write the text of a "contains text" rule, and LibreOffice reads nothing else. A formula works everywhere.
+    case 'textContains': return { type: 'expression', formulae: [`NOT(ISERROR(SEARCH(${text},${tl})))`], style, priority: 1 };
+    case 'textNotContains': return { type: 'expression', formulae: [`ISERROR(SEARCH(${text},${tl}))`], style, priority: 1 };
+    case 'textStarts': return { type: 'expression', formulae: [`LEFT(${tl},${cf.values[0].length})=${text}`], style, priority: 1 };
+    case 'textEnds': return { type: 'expression', formulae: [`RIGHT(${tl},${cf.values[0].length})=${text}`], style, priority: 1 };
     case 'empty': return { type: 'expression', formulae: [`LEN(TRIM(${tl}))=0`], style, priority: 1 };
     case 'notEmpty': return { type: 'expression', formulae: [`LEN(TRIM(${tl}))>0`], style, priority: 1 };
-    case 'formula': return { type: 'expression', formulae: [toExcelFormula(cf.values[0] ?? 'FALSE')], style, priority: 1 };
+    case 'formula': return { type: 'expression', formulae: [write(cf.values[0] ?? 'FALSE')], style, priority: 1 };
     case 'colorScale': {
       if (!cf.scale) return null;
       const cols = [cf.scale.min, ...(cf.scale.mid ? [cf.scale.mid] : []), cf.scale.max];

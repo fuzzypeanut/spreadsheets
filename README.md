@@ -57,10 +57,12 @@ opens an example, `?access=viewer` simulates read-only access.
   (case, whole cell, regex, formulas, all sheets), sorting (sheet or range,
   multiple keys, header row), filters (by values or condition), named ranges,
   remove duplicates.
-- **Calculation engine** (`src/engine`): 195 functions (see
+- **Calculation engine** (`src/engine`): 380 functions (see
   [docs/FUNCTIONS.md](docs/FUNCTIONS.md)), relative/absolute/mixed references,
   cross-sheet and whole-column/row references, named ranges, array constants,
   dynamic arrays that spill (FILTER, SORT, UNIQUE, SEQUENCE, array arithmetic),
+  spill references (`A1#`), implicit intersection (`@`), LET and LAMBDA with
+  MAP, REDUCE, SCAN, BYROW, BYCOL and MAKEARRAY,
   incremental recalculation in dependency order, circular-reference detection
   (`#REF!` "Circular dependency detected"), all standard error values with
   explanations on hover, 1900 date system serials, volatile NOW/TODAY/RAND.
