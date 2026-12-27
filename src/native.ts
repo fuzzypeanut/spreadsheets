@@ -3,6 +3,7 @@ import {mount as mountComponent, unmount} from 'svelte';
 import App from './ui/App.svelte';
 import Library from './native/Library.svelte';
 import {hostedServices,type Request} from './native/services';
+import type {ThemeChoice} from './services/types';
 import './styles/tokens.css';
 
 interface Context {
@@ -33,8 +34,11 @@ export async function mount(target:HTMLElement,context:Context) {
   target.append(root);
   const preferences = new Preferences((path, options) => context.request(path, options), context.organization, context.user.actorId, target);
   await preferences.load();
-  let selected = preferences.read<string>('theme', '');
-  const setTheme = () => {root.dataset.theme=selected || document.documentElement.dataset.theme || 'light';};
+  // Without a choice, the editor follows the workspace theme.
+  let choice = preferences.read<ThemeChoice>('theme', 'system');
+  let themeChanged = () => {};
+  const currentTheme = () => (choice === 'system' ? document.documentElement.dataset.theme : choice) === 'dark' ? 'dark' : 'light';
+  const setTheme = () => {root.dataset.theme=currentTheme();themeChanged();};
   const theme = new MutationObserver(setTheme);
   setTheme();
   theme.observe(document.documentElement,{attributes:true,attributeFilter:['data-theme']});
@@ -51,11 +55,15 @@ export async function mount(target:HTMLElement,context:Context) {
     const component=route
       ? mountComponent(App,{target:root,props:{initialId:route[1],services:{
         ...hostedServices(request,context.user.actorId,context.organization,navigate),
-        theme: root.dataset.theme === 'dark' ? 'dark' : 'light',
-        setTheme(value: 'dark' | 'light') {
-          selected = value;
-          setTheme();
-          void preferences.save({theme:value});
+        theme: {
+          choice: () => choice,
+          current: currentTheme,
+          set(value) {
+            choice = value;
+            setTheme();
+            void preferences.save({theme:value});
+          },
+          subscribe(changed) {themeChanged = changed;},
         },
       }}})
       : mountComponent(Library,{target:root,props:{request,navigate,base}});

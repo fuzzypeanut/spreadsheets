@@ -30,6 +30,7 @@ for key, row in fields.items():
     expected = ["server", "organization", "personal"] if key.endswith(".page-setup") else ["personal"]
     assert row["levels"] == expected
     if len(expected) > 1: assert row["rule"] == "override"
+assert fields['org.fuzzypeanut.spreadsheets.theme']["choices"] == ["system", "light", "dark"]
 signature = manifest["integrity"].pop("signature")
 Path("signature").write_bytes(base64.urlsafe_b64decode(signature + "=="))
 Path("payload").write_text(json.dumps(manifest, sort_keys=True, separators=(",", ":")))

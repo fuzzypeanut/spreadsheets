@@ -9,7 +9,7 @@ const PREFIX: &str = "org.fuzzypeanut.spreadsheets.";
 
 fn valid(key: &str, value: &Value) -> bool {
     match key {
-        "theme" => matches!(value.as_str(), Some("light" | "dark")),
+        "theme" => matches!(value.as_str(), Some("system" | "light" | "dark")),
         _ => false,
     }
 }
@@ -318,7 +318,10 @@ mod tests {
     use super::*;
     #[test]
     fn only_declared_choices_and_unique_keys() {
-        assert!(valid("theme", &json!("dark")));
+        for choice in ["system", "light", "dark"] {
+            assert!(valid("theme", &json!(choice)));
+        }
+        assert!(!valid("theme", &json!("purple")));
         assert!(!valid("theme", &json!({})));
         assert!(!known("unknown"));
         assert!(

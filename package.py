@@ -55,13 +55,14 @@ manifest = {
     "settings": [
         {
             "id": "org.fuzzypeanut.spreadsheets.theme",
-            "title": "Theme",
-            "description": "Theme in Spreadsheets.",
+            "title": "Editor theme",
+            "description": 'Use a light or dark editor, or "system" to follow the workspace theme.',
             "levels": [
                 "personal"
             ],
             "type": "choice",
             "choices": [
+                "system",
                 "light",
                 "dark"
             ]
