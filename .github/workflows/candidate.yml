@@ -8,8 +8,8 @@ permissions:
   contents: read
 jobs:
   candidate:
-    uses: fuzzypeanut/fuzzypeanut/.github/workflows/plugin-candidate.yml@5ed97675aa026065ffcb8aae259dd2dc68ca720d
+    uses: fuzzypeanut/fuzzypeanut/.github/workflows/plugin-candidate.yml@be1d670a43ebc1ffbe796df9a79d27728c6cfbf6
     with:
       plugin: org.fuzzypeanut.spreadsheets
-      version: 1.0.0-dev.${{ github.run_number }}
+      version: 1.0.0-dev.1000${{ github.run_number }}  # never the version of the pinned platform's own build
       vite-configs: vite.worker.config.ts vite.native.config.ts
