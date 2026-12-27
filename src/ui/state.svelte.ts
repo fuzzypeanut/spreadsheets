@@ -220,6 +220,7 @@ export class App {
         if (role) {
           this.access=role;
           if (this.readOnly) {this.localDraft?.close();this.localDraft=undefined;this.recoveredDraft=undefined;}
+          else if (!this.localDraft) this.startDraft(id);
           return;
         }
         this.docId='';
@@ -249,14 +250,19 @@ export class App {
       },
     }) ?? null;
     this.localDraft?.close();
+    this.localDraft=undefined;
+    if (!this.readOnly) this.startDraft(id);
+    this.sessionRevision = false;
+    if (!this.services.native) setDocHash(id);
+  }
+
+  private startDraft(id:string) {
     const unavailable='Local draft recovery is unavailable. Download a recovery copy if the workbook cannot save.';
-    this.localDraft=this.readOnly ? undefined : this.services.localDraft?.(id,failed=>{
+    this.localDraft=this.services.localDraft?.(id,failed=>{
       if (failed) this.draftNotice=unavailable;
       else if (this.draftNotice===unavailable) this.draftNotice='';
     });
     void this.nextDraft();
-    this.sessionRevision = false;
-    if (!this.services.native) setDocHash(id);
   }
 
   setWorkbook(wb: Workbook) {
