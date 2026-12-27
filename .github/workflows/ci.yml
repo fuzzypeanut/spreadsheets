@@ -34,6 +34,12 @@ jobs:
         run: |
           docker build -f Web.Dockerfile --output "type=local,dest=$RUNNER_TEMP/web" .
           FP_PLATFORM_DIR="$RUNNER_TEMP/platform" FP_TEST_DIST="$RUNNER_TEMP/web/dist" bash tests/manifest.sh
+      - name: Verify migration, cross-browser preferences and offline behavior
+        run: |
+          docker build -t fp-settings-browser:ci -f "$RUNNER_TEMP/platform/components/shell/tests/Dockerfile" "$RUNNER_TEMP/platform/components/shell"
+          docker run --rm --network none --shm-size 512m --user "$(id -u):$(id -g)" -e HOME=/tmp \
+            -v "$PWD/tests/settings-browser.mjs:/fixture-test/settings.mjs:ro" -v "$RUNNER_TEMP/web/dist:/dist:ro" \
+            --entrypoint node fp-settings-browser:ci settings.mjs
       - run: docker build --target test .
       - run: docker build -t fp-spreadsheets:ci .
       - name: Verify the embedded Rust inventory in the final image
@@ -51,3 +57,7 @@ jobs:
             if $missing == [] then "Found \($crates | length) Rust packages in the runtime image"
             else error("Missing from the Rust inventory: \($missing)") end
           ' "$RUNNER_TEMP/dependencies.cdx.json"
+      - name: Verify settings against PostgreSQL and Authorization
+        run: |
+          docker build -t fp-authorization:ci "$RUNNER_TEMP/platform/components/authorization"
+          FP_PLATFORM_DIR="$RUNNER_TEMP/platform" FP_TEST_AUTHORIZATION_IMAGE=fp-authorization:ci FP_TEST_SPREADSHEETS_IMAGE=fp-spreadsheets:ci bash tests/run-settings.sh

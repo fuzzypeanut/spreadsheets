@@ -53,11 +53,27 @@ manifest = {
     "dependencies": [{"id":"org.fuzzypeanut.files","range":">=1.0.0-dev.16 <2.0.0","optional":False}],
     "capabilities": {"provided": [{"id":plugin+".resources","version":"1.0.0","route":"personal",
         "contract":{"path":"/office-resources.openapi.json","digest":stage(Path(__file__).with_name("office-resources.openapi.json"))}}], "consumed": []},
+    "settings": [
+        {
+            "id": "org.fuzzypeanut.spreadsheets.theme",
+            "title": "Editor theme",
+            "description": 'Use a light or dark editor, or "system" to follow the workspace theme.',
+            "levels": [
+                "personal"
+            ],
+            "type": "choice",
+            "choices": [
+                "system",
+                "light",
+                "dark"
+            ]
+        }
+    ],
     "permissions": {"definitions": [{"id":action,"description":"Manage your own spreadsheets in this organization"}],
                     "requests": [{"id":action,"optional":False}]},
     "services": [{"id":"api","image":{"repository":repository,"digest":digest},"port":8080,
                   "health":{"liveness":health,"readiness":health},"resources":{"cpuMillis":250,"memoryMiB":384},
-                  "storage":{"database":True},"audit":True,"migration":{"targetRevision":"0009","mode":"expand"}}],
+                  "storage":{"database":True},"audit":True,"migration":{"targetRevision":"0010","mode":"expand"}}],
     "registrations": {"navigation":{"version":"1.0.0","parent":"org.fuzzypeanut.files"},
                       "contributions":[{"id":"open-editor","point":"org.fuzzypeanut.files.office-editors",
                                         "version":"1.0.0","handler":"open-editor","label":"Open in Spreadsheets",

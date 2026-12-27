@@ -35,6 +35,14 @@ assert contribution == {"id": "open-editor", "point": files + ".office-editors",
 assert any(route["id"] == "personal" and route["permission"] == contribution["permission"]
            for route in registrations["routes"])
 print("PASS Spreadsheets requires Files and contributes its editor under the personal route permission")
+fields = {field["id"]: field for field in manifest["settings"]}
+assert set(fields) == set(['org.fuzzypeanut.spreadsheets.theme'])
+for key, row in fields.items():
+    expected = ["server", "organization", "personal"] if key.endswith(".page-setup") else ["personal"]
+    assert row["levels"] == expected
+    if len(expected) > 1: assert row["rule"] == "override"
+assert fields['org.fuzzypeanut.spreadsheets.theme']["title"] == "Editor theme"
+assert fields['org.fuzzypeanut.spreadsheets.theme']["choices"] == ["system", "light", "dark"]
 signature = manifest["integrity"].pop("signature")
 Path("signature").write_bytes(base64.urlsafe_b64decode(signature + "=="))
 Path("payload").write_text(json.dumps(manifest, sort_keys=True, separators=(",", ":")))
