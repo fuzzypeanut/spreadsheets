@@ -382,7 +382,7 @@ it('reads newer rules, short lists of losses and strict files from the package i
     'xl/_rels/workbook.xml.rels': '<Relationships><Relationship Id="a" Type="x/worksheet" Target="/xl/worksheets/sheet1.xml"/></Relationships>',
     'xl/worksheets/sheet1.xml': '<worksheet><cols><col min="1" outlineLevel="1"/></cols><extLst><x14:dataValidations><x14:dataValidation type="list" showErrorMessage="1"><x14:formula1><xm:f>Two!$A$1:$A$3</xm:f></x14:formula1><xm:sqref>B1:B9 D1</xm:sqref></x14:dataValidation></x14:dataValidations><x14:sparklineGroup a="1"/></extLst></worksheet>',
   };
-  const parts = readParts((name) => files[name]);
+  const parts = readParts((name) => files[name], 64);
   expect(parts.sheets.get('one')!.validations).toEqual([{ type: 'list', operator: 'between', strict: true, dropdown: true, prompt: false, sqref: 'B1:B9 D1', formulas: ['Two!$A$1:$A$3'] }]);
   expect(parts.names).toEqual([{ name: 'N', text: 'One!$A$1', sheet: 0 }]);
   for (const word of ['Iterative', 'Precision', 'protection', 'Sparklines', 'groups']) expect([...parts.lost].join(' ')).toContain(word);
@@ -395,4 +395,87 @@ it('reports old form controls that only a VML drawing holds', async () => {
   zip.file(name, (await zip.file(name)!.async('string')).replace('ObjectType="Note"', 'ObjectType="Button"'));
   const { report } = await importXLSX(await zip.generateAsync({ type: 'arraybuffer' }), 'Controls');
   expect(report.lost.join(' ')).toContain('form controls');
+});
+
+describe('files made to exhaust the importer', () => {
+  const pack = async (change: (zip: import('jszip')) => void | Promise<void>) => {
+    const { default: JSZip } = await import('jszip');
+    const x = new ExcelJS.Workbook();
+    const ws = x.addWorksheet('S');
+    ws.getCell('A1').value = { formula: 'LOOP', result: 7 };
+    ws.getCell('A2').value = { formula: 'GOOD+1', result: 6 };
+    ws.addConditionalFormatting({ ref: 'A1', rules: [{ type: 'expression', priority: 1, formulae: ['A1=1'], style: { font: { bold: true } } }] });
+    const zip = await JSZip.loadAsync((await x.xlsx.writeBuffer()) as ArrayBuffer);
+    await change(zip);
+    return zip.generateAsync({ type: 'arraybuffer' });
+  };
+  const withNames = (names: Record<string, string>) => pack(async (zip) => {
+    const xml = await zip.file('xl/workbook.xml')!.async('string');
+    const list = Object.entries(names).map(([n, f]) => `<definedName name="${n}">${f}</definedName>`).join('');
+    zip.file('xl/workbook.xml', xml.replace(/<definedNames>.*<\/definedNames>|<definedNames\/>/, '').replace('</sheets>', `</sheets><definedNames>${list}</definedNames>`));
+  });
+
+  it('does not expand names that refer to themselves, directly or through others', async () => {
+    const start = performance.now();
+    const loops: Record<string, string>[] = [
+      { LOOP: Array(12).fill('LOOP').join('+') },
+      { LOOP: Array(12).fill('BACK').join('+'), BACK: Array(12).fill('LOOP').join('+') },
+    ];
+    for (const names of loops) {
+      const { doc, report } = await importXLSX(await withNames({ ...names, GOOD: 'HALF+HALF', HALF: '2.5' }), 'loop');
+      const wb = Workbook.fromJSON(doc);
+      expect([v(wb, 'A1'), wb.sheets[0].get(0, 0)!.f, v(wb, 'A2')]).toEqual(['#NAME?', 'LOOP', 6]);
+      expect(report.lost.join(' ')).toContain('refer to themselves');
+    }
+    expect(performance.now() - start).toBeLessThan(5000);
+  });
+
+  it('expands a name once and keeps the last result when the formula gets too long', async () => {
+    // Each name doubles the one before: 2^40 terms.
+    const names: Record<string, string> = { GOOD: '5', N0: '1' };
+    for (let i = 1; i <= 40; i++) names['N' + i] = `N${i - 1}+N${i - 1}`;
+    names.LOOP = 'N40';
+    const { report } = await importXLSX(await withNames(names), 'doubling');
+    expect(report.lost.join(' ')).toContain('too long');
+    const long = await importXLSX(await withNames({ GOOD: '5', LOOP: '1' + '+1'.repeat(2045) }), 'long');
+    const wb = Workbook.fromJSON(long.doc);
+    expect(v(wb, 'A1')).toBe(2046);
+  });
+
+  it('counts worksheets before it reads them', () => {
+    const sheets = (n: number, id: (i: number) => string) => Array.from({ length: n }, (_, i) => `<sheet name="S${i}" id="${id(i)}"/>`).join('');
+    const read: string[] = [];
+    const parts = (xml: string) => (name: string) => {
+      read.push(name);
+      return ({ 'xl/workbook.xml': `<workbook><sheets>${xml}</sheets></workbook>`, 'xl/_rels/workbook.xml.rels': '<Relationships><Relationship Id="r" Type="x/worksheet" Target="worksheets/sheet1.xml"/></Relationships>', 'xl/worksheets/sheet1.xml': '<worksheet/>' } as Record<string, string>)[name];
+    };
+    expect(() => readParts(parts(sheets(65, () => 'r')), 64)).toThrow(/more than 64 worksheets/);
+    expect(read).not.toContain('xl/worksheets/sheet1.xml');
+    expect(() => readParts(parts(sheets(2, () => 'r')), 64)).toThrow(/same part/);
+  });
+
+  it('refuses more names than a workbook can hold, and shortens long text to the size the server accepts', async () => {
+    const names = Object.fromEntries(Array.from({ length: 4097 }, (_, i) => ['Area_' + i, 'S!$A$1:$B$2']));
+    await expect(importXLSX(await withNames(names), 'names')).rejects.toThrow(/4,096 named ranges/);
+    const x = new ExcelJS.Workbook();
+    const ws = x.addWorksheet('S');
+    ws.getCell('A1').value = '€'.repeat(20_000);
+    ws.getCell('B2').value = 1;
+    ws.getCell('B2').note = 'é'.repeat(20_000);
+    const { doc, report } = await importXLSX((await x.xlsx.writeBuffer()) as ArrayBuffer, 'text');
+    const s = Workbook.fromJSON(doc).sheets[0];
+    const size = (t: unknown) => new TextEncoder().encode(String(t)).length;
+    expect([size(s.get(0, 0)!.v), size(s.get(1, 1)!.note)]).toEqual([32_766, 32_768]);
+    expect(report.lost.join(' ')).toContain('32,768 bytes');
+  });
+
+  it('limits the number of rules', async () => {
+    const data = await pack(async (zip) => {
+      const xml = await zip.file('xl/worksheets/sheet1.xml')!.async('string');
+      zip.file('xl/worksheets/sheet1.xml', xml.replace(/<conditionalFormatting.*<\/conditionalFormatting>/, (rule) => rule.repeat(20_001)));
+    });
+    const { doc, report } = await importXLSX(data, 'rules');
+    expect(doc.sheets[0].meta.condFormats).toHaveLength(20_000);
+    expect(report.lost.join(' ')).toContain('more than 20,000 rules');
+  });
 });

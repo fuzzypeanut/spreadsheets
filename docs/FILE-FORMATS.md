@@ -27,8 +27,15 @@ once and compares it with the results in the file. The report names the
 formulas that differ. Formulas that depend on the clock or on random numbers
 are left out of this comparison.
 
-Files beyond the workbook limits (64 sheets, 450,000 cells) are refused with
-the limit in the message.
+Files with more than 64 sheets, 450,000 cells (notes included) or 4,096 named
+ranges are refused with the limit in the message. Beyond 20,000 rules, merges or
+resized or hidden rows and columns per sheet, the rest is dropped and reported. Text
+is cut at 32,768 bytes and reported. The server checks every limit again when the
+workbook is saved, including the size of the whole document.
+
+Named formulas are written out within fixed limits. A name that refers to itself or
+gets longer than 4,096 characters stays in the formula, which shows `#NAME?`. In the
+browser, an import or export that takes longer than two minutes is stopped.
 
 Calendar dates in 1904 workbooks are converted to the 1900 system. Times and
 elapsed durations keep their fractional-day representation. Numeric constants

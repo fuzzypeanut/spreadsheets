@@ -44,13 +44,33 @@ function isTimeOnly(format: string): boolean {
 const MAX_CELLS = 450_000;
 const MAX_SHEETS = 64;
 const MAX_LIST = 20_000;
+const MAX_NAMES = 4096;
 const MAX_FORMULA = 4096;
+const MAX_TEXT = 32_768; // bytes
+/** Longer than Excel allows. Such a formula is not even read. */
+const MAX_SOURCE = 16_384;
+const MAX_NAME_DEPTH = 64;
+/** Characters that named formulas may add to all formulas of a file. */
+const MAX_EXPANSION = 16_000_000;
+
+class FormulaTooLong extends Error {}
+/** True when the text has more than `max` bytes. */
+const exceeds = (text: string, max: number) => text.length > max || (text.length * 3 > max && new TextEncoder().encode(text).length > max);
+
+/** The text as the server accepts it. */
+function fitText(text: string, lost: Set<string>): string {
+  if (text.includes('\0')) text = text.replaceAll('\0', '');
+  if (!exceeds(text, MAX_TEXT)) return text;
+  lost.add(`Text longer than ${MAX_TEXT.toLocaleString('en-US')} bytes was shortened.`);
+  const cut = new Uint8Array(MAX_TEXT);
+  return text.slice(0, new TextEncoder().encodeInto(text, cut).read);
+}
 
 type CellValue = number | string | boolean | { error: string } | null;
 
 export async function importXLSX(data: ArrayBuffer, title: string): Promise<{ doc: WorkbookJSON; report: FidelityReport }> {
   const { losses: lost, read } = await verifyXlsxArchive(data);
-  const parts = readParts(read);
+  const parts = readParts(read, MAX_SHEETS);
   for (const loss of parts.lost) lost.add(loss);
   const ExcelJS = await loadExcelJS();
   const x = new ExcelJS.Workbook();
@@ -75,6 +95,9 @@ export async function importXLSX(data: ArrayBuffer, title: string): Promise<{ do
   /** Results stored in the file, to compare with this engine. */
   const stored: { s: Sheet; r: number; c: number; v: CellValue }[] = [];
   let cellCount = 0;
+  const countCell = () => {
+    if (++cellCount > MAX_CELLS) throw new Error(`The file has more than ${MAX_CELLS.toLocaleString('en-US')} used cells. The file was not imported.`);
+  };
 
   x.worksheets.forEach((ws, index) => {
     const s = sheets[index];
@@ -108,11 +131,16 @@ export async function importXLSX(data: ArrayBuffer, title: string): Promise<{ do
           // The master's own text is moved here, because ExcelJS also changes text inside quotes.
           const source = (master.value as { formula?: string } | null)?.formula ?? '';
           const array = f.shareType === 'array';
-          let text = convert(source, ws.name, Number(master.row) - 1);
-          if (f.sharedFormula) text = shiftFormula(text, r - (Number(master.row) - 1), c - (Number(master.col) - 1));
-          if (!array) text = intersect(text, isRange);
+          let text: string | undefined;
+          try {
+            text = convert(source, ws.name, Number(master.row) - 1);
+            if (f.sharedFormula) text = shiftFormula(text, r - (Number(master.row) - 1), c - (Number(master.col) - 1));
+            if (!array) text = intersect(text, isRange);
+          } catch (e) {
+            if (!(e instanceof FormulaTooLong)) throw e;
+          }
           const result = number(cell.result);
-          if (new TextEncoder().encode(text).length > MAX_FORMULA) {
+          if (text === undefined || exceeds(text, MAX_FORMULA)) {
             lost.add(`Formulas longer than ${MAX_FORMULA} characters were replaced by their last results.`);
             if (result !== null && typeof result !== 'object') out.v = result;
           } else {
@@ -149,10 +177,11 @@ export async function importXLSX(data: ArrayBuffer, title: string): Promise<{ do
           if (out.v !== undefined) stored.push({ s, r, c, v: out.v });
           delete out.v;
         }
+        if (typeof out.v === 'string') out.v = fitText(out.v, lost);
         const st = importStyle(cell, lost, theme);
         if (st) out.s = st;
         if (out.v !== undefined || out.f !== undefined || out.s) {
-          if (++cellCount > MAX_CELLS) throw new Error(`The file has more than ${MAX_CELLS.toLocaleString('en-US')} used cells. The file was not imported.`);
+          countCell();
           s.cells.set(cellKey(r, c), out);
           maxR = Math.max(maxR, r + 1);
           maxC = Math.max(maxC, c + 1);
@@ -164,11 +193,22 @@ export async function importXLSX(data: ArrayBuffer, title: string): Promise<{ do
       const at = parseA1(ref);
       if (!at || !text) continue;
       const k = cellKey(at.r1, at.c1);
-      s.cells.set(k, { ...s.cells.get(k), note: text.slice(0, 32_000) });
+      if (!s.cells.has(k)) countCell();
+      s.cells.set(k, { ...s.cells.get(k), note: fitText(text, lost) });
       maxR = Math.max(maxR, at.r1 + 1);
       maxC = Math.max(maxC, at.c1 + 1);
     }
-    for (const rule of own?.validations ?? []) importValidation(s, rule, (f) => convert(f, ws.name, -1), rangeOf, lost, notes, macEpoch);
+    const convertRule = (f: string) => convert(f, ws.name, -1);
+    const importRule = (list: unknown[], run: () => void) => {
+      if (list.length >= MAX_LIST) return void lost.add(tooMany(ws.name));
+      try {
+        run();
+      } catch (e) {
+        if (!(e instanceof FormulaTooLong)) throw e;
+        lost.add(`Rules with formulas longer than ${MAX_FORMULA} characters were not imported.`);
+      }
+    };
+    for (const rule of own?.validations ?? []) importRule(s.meta.validations, () => importValidation(s, rule, convertRule, rangeOf, lost, notes, macEpoch));
     // columns
     const colCount = Math.max(ws.columnCount, maxC);
     const defW = ws.properties.defaultColWidth;
@@ -193,11 +233,11 @@ export async function importXLSX(data: ArrayBuffer, title: string): Promise<{ do
     if (tab) s.meta.tabColor = resolveColor(tab, theme) ?? null;
     // conditional formatting
     const cfs = (ws as unknown as { conditionalFormattings?: { ref: string; rules: Record<string, unknown>[] }[] }).conditionalFormattings ?? [];
-    for (const cf of cfs) importCondFormat(s, cf, (f) => convert(f, ws.name, -1), lost, theme);
+    for (const { ref, rules } of cfs) for (const rule of rules) importRule(s.meta.condFormats, () => importCondFormat(s, { ref, rules: [rule] }, convertRule, lost, theme));
     for (const key of ['rowSizes', 'colSizes', 'hiddenRows', 'hiddenCols', 'merges'] as const)
       if (s.meta[key].length > MAX_LIST) {
         (s.meta[key] as unknown[]).length = MAX_LIST;
-        lost.add(`Sheet "${ws.name}" has more than ${MAX_LIST.toLocaleString('en-US')} hidden, resized or merged areas. The rest were not imported.`);
+        lost.add(tooMany(ws.name));
       }
     s.meta.dims = { rows: Math.min(1_048_576, Math.max(DEFAULT_ROWS, maxR + 100)), cols: Math.min(16_384, Math.max(DEFAULT_COLS, maxC + 2, colCount)) };
   });
@@ -212,6 +252,8 @@ export async function importXLSX(data: ArrayBuffer, title: string): Promise<{ do
     report: { lost: [...lost], notes: [...notes] },
   };
 }
+
+const tooMany = (sheet: string) => `Sheet "${sheet}" has more than ${MAX_LIST.toLocaleString('en-US')} rules or hidden, resized or merged areas of one kind. The rest were not imported.`;
 
 function intersect(formula: string, isRange: (name: string) => boolean): string {
   if (!/[:A-Za-z]/.test(formula)) return formula;
@@ -240,15 +282,41 @@ function formulaReader(parts: PackageParts, idByName: Map<string, string>, lost:
     if (readsExternalData(f)) throw new Error('Formulas using external data are unsupported. The file was not imported.');
     return fromExcelFormula(resolveTables(f, tables, { sheet, row }));
   };
-  const expand = (f: string, sheet: string, depth: number): string => {
-    if (!global.size && !local.size) return f;
-    return inlineNames(f, (name) => {
+  /** Expanded names by sheet and name. Null while a name is being expanded, and when it refers to itself or gets too long. */
+  const expanded = new Map<string, string | null>();
+  const expand = (f: string, sheet: string, depth: number): string | undefined => {
+    let broken = false;
+    const text = inlineNames(f, (name) => {
       const content = local.get(key(sheet, name)) ?? global.get(name);
-      if (content === undefined || depth > 8) return undefined;
+      if (content === undefined) return undefined;
+      const id = key(sheet, name);
+      let full = expanded.get(id);
+      if (full === undefined) {
+        expanded.set(id, null);
+        full = (depth < MAX_NAME_DEPTH ? expand(content, sheet, depth + 1) : undefined) ?? null;
+        expanded.set(id, full);
+      }
+      if (full === null) {
+        broken = true;
+        lost.add('Named formulas that refer to themselves or are too long were not written out. Formulas that use them show #NAME?');
+        return undefined;
+      }
       if (content.startsWith('(')) notes.add('Named formulas and constants were written out in the formulas that use them.');
-      const full = expand(content, sheet, depth + 1);
-      return full.length > MAX_FORMULA ? undefined : full;
-    });
+      return full;
+    }, MAX_FORMULA);
+    // A name that contains a broken name is broken too, whatever the order in which they are used.
+    return broken && depth > 0 ? undefined : text;
+  };
+  let added = 0;
+  const convert = (f: string, sheet: string, row: number): string => {
+    if (f.length > MAX_SOURCE) throw new FormulaTooLong();
+    const own = plain(f, sheet, row);
+    if (exceeds(own, MAX_FORMULA)) throw new FormulaTooLong();
+    if (!global.size && !local.size) return own;
+    const text = expand(own, sheet, 0);
+    if (text === undefined) throw new FormulaTooLong();
+    if ((added += Math.max(0, text.length - own.length)) > MAX_EXPANSION) throw new Error('The named formulas in this file are too large to write out. The file was not imported.');
+    return text;
   };
   const used = new Set(parts.names.filter((n) => n.sheet === undefined).map((n) => n.name.toUpperCase()));
   for (const n of parts.names) {
@@ -258,7 +326,11 @@ function formulaReader(parts: PackageParts, idByName: Map<string, string>, lost:
     }
     if (/^_xl/i.test(n.name)) continue; // written by Excel for its own use
     const owner = n.sheet === undefined ? undefined : parts.sheetNames[n.sheet];
-    const text = plain(n.text, owner ?? '', -1);
+    const text = n.text.length > MAX_SOURCE ? '' : plain(n.text, owner ?? '', -1);
+    if (!text || exceeds(text, MAX_FORMULA)) {
+      lost.add(`Named range "${n.name.slice(0, 255)}" (non-rectangular, relative, broken or too long) was not imported.`);
+      continue;
+    }
     const ref = parseRangeRef(text);
     const sheetId = ref?.sheet !== undefined ? idByName.get(ref.sheet.toLowerCase()) : undefined;
     if (ref && sheetId) {
@@ -266,12 +338,13 @@ function formulaReader(parts: PackageParts, idByName: Map<string, string>, lost:
       if (owner === undefined || !used.has(n.name.toUpperCase())) names.push({ name: n.name, sheetId, rect: ref.rect });
       else local.set(key(owner, n.name), absRangeText(ref.rect, ref.sheet));
       used.add(n.name.toUpperCase());
+      if (names.length > MAX_NAMES) throw new Error(`The file has more than ${MAX_NAMES.toLocaleString('en-US')} named ranges. The file was not imported.`);
       continue;
     }
     const toks = tokenize(text);
     const fixed = toks.every((t) => t.type !== 'ref' || (t.ref!.sheet !== undefined && t.text.replace(/^.*!/, '').split(':').every((x) => /^\$?[A-Z]*\$?\d*$/i.test(x) && x.replace(/[^$]/g, '').length === (/[A-Z]/i.test(x) ? 1 : 0) + (/\d/.test(x) ? 1 : 0))));
     if (!toks.length || !fixed || toks.some((t) => t.type === 'bad' || t.type === 'referr' || (t.type === 'comma' && !toks.some((u) => u.type === 'func')))) {
-      lost.add(`Named range "${n.name}" (non-rectangular, relative or broken) was not imported.`);
+      lost.add(`Named range "${n.name}" (non-rectangular, relative, broken or too long) was not imported.`);
       continue;
     }
     if (owner === undefined) global.set(n.name.toUpperCase(), `(${text})`);
@@ -280,7 +353,7 @@ function formulaReader(parts: PackageParts, idByName: Map<string, string>, lost:
   const wide = new Set(names.filter((n) => n.rect.r1 !== n.rect.r2 || n.rect.c1 !== n.rect.c2).map((n) => n.name.toUpperCase()));
   return {
     names,
-    convert: (f: string, sheet: string, row: number) => expand(plain(f, sheet, row), sheet, 0),
+    convert,
     isRange: (name: string) => wide.has(name.toUpperCase()),
     /** The text itself if it is a range, or the range behind a name. */
     rangeOf: (f: string) => {

@@ -89,7 +89,7 @@ function fragments(xml: string, tag: string): string[] {
 const SHEET_LOSSES: [RegExp, string][] = [
   [/<\w+:sparklineGroup[\s>]/, 'Sparklines were not imported.'],
   [/<\w+:conditionalFormatting[\s>]/, 'Conditional formats that need a newer Excel feature may be missing or simplified.'],
-  [/<(?:row|col)\s[^>]*\boutlineLevel="[1-9]/, 'Row and column groups were not imported. Collapsed rows and columns stay hidden.'],
+  [/<(?:row|col)\s[^<>]*\boutlineLevel="[1-9]/, 'Row and column groups were not imported. Collapsed rows and columns stay hidden.'],
   [/<scenarios[\s>]/, 'What-if scenarios were not imported.'],
 ];
 
@@ -103,8 +103,14 @@ const target = (base: string, path: string) => {
   return out.join('/');
 };
 
-/** `read` returns the text of a part, or undefined. */
-export function readParts(read: (name: string) => string | undefined): PackageParts {
+/** `read` returns the text of a part, or undefined. Every part is used once, so links cannot multiply the work. */
+export function readParts(read: (name: string) => string | undefined, maxSheets: number): PackageParts {
+  const used = new Set<string>();
+  const once = (path: string) => {
+    if (used.has(path)) return undefined;
+    used.add(path);
+    return read(path);
+  };
   const out: PackageParts = { lost: new Set(), names: [], sheets: new Map(), sheetNames: [] };
   const relations = (part: string) => {
     const at = part.lastIndexOf('/') + 1;
@@ -119,11 +125,14 @@ export function readParts(read: (name: string) => string | undefined): PackagePa
   for (const p of walk(workbook, 'workbookProtection')) if (yes(p.attrs.lockStructure) || yes(p.attrs.lockWindows)) out.lost.add('Workbook protection was not imported; its sheets can be changed.');
 
   const paths = new Map(relations('xl/workbook.xml').map((r) => [r.id, r.path]));
-  for (const sheet of walk(workbook, 'sheet')) {
+  const sheets = [...walk(workbook, 'sheet')];
+  if (sheets.length > maxSheets) throw new Error(`The file has more than ${maxSheets} worksheets.`);
+  for (const sheet of sheets) {
     const name = sheet.attrs.name ?? '';
     out.sheetNames.push(name);
     const path = paths.get(Object.entries(sheet.attrs).find(([k]) => /(^|:)id$/.test(k))?.[1] ?? '');
-    const xml = path && read(path);
+    if (path && used.has(path)) throw new Error('Two worksheets use the same part of the XLSX package.');
+    const xml = path && once(path);
     if (!xml) continue;
     for (const [pattern, message] of SHEET_LOSSES) if (pattern.test(xml)) out.lost.add(message);
     const parts: SheetParts = { validations: [], tables: [], notes: [] };
@@ -141,14 +150,14 @@ export function readParts(read: (name: string) => string | undefined): PackagePa
         });
       }
     for (const r of relations(path)) {
-      const comments = r.type.endsWith('/comments') ? read(r.path) : undefined;
+      const comments = r.type.endsWith('/comments') ? once(r.path) : undefined;
       if (comments)
         for (const c of walk(parse(comments), 'comment')) {
           const text = [...walk(c, 't')].map((t) => t.text).join('');
           // Excel puts an explanation for older versions before the text of a threaded comment.
           parts.notes.push({ ref: c.attrs.ref ?? '', text: decodeEscapes(text.replace(/^\[Threaded comment\][^]*?\nComment:\s*/, '')) });
         }
-      const table = r.type.endsWith('/table') ? read(r.path) : undefined;
+      const table = r.type.endsWith('/table') ? once(r.path) : undefined;
       if (!table) continue;
       const [t] = walk(parse(table), 'table');
       if (!t) continue;

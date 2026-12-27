@@ -12,6 +12,8 @@ const R = undefined; // a required argument
 
 const sum = (ns: number[]) => ns.reduce((a, b) => a + b, 0);
 const mean = (ns: number[]) => sum(ns) / ns.length;
+/** Logarithm of x to the power k. At x = 0 with k = 0 the power is 1. */
+const logPower = (x: number, k: number) => (k === 0 ? 0 : k * Math.log(x));
 const powerSum = (ns: number[], p: number) => {
   const m = mean(ns);
   return ns.reduce((a, b) => a + (b - m) ** p, 0);
@@ -78,7 +80,10 @@ function pairs(left: Value, right: Value, ctx: FnCtx) {
 
 // ---------------------------------------------------------------- descriptive
 
-aggregate('AVEDEV', 'Average absolute deviation from the mean.', (ns) => (ns.length ? mean(ns.map((x) => Math.abs(x - mean(ns)))) : NUM()));
+aggregate('AVEDEV', 'Average absolute deviation from the mean.', (ns) => {
+  const m = mean(ns);
+  return ns.length ? mean(ns.map((x) => Math.abs(x - m))) : NUM();
+});
 aggregate('DEVSQ', 'Sum of squared deviations from the mean.', (ns) => (ns.length ? powerSum(ns, 2) : NUM()));
 aggregate('GEOMEAN', 'Geometric mean of positive numbers.', (ns) => (!ns.length || ns.some((x) => x <= 0) ? NUM() : Math.exp(mean(ns.map(Math.log)))));
 aggregate('HARMEAN', 'Harmonic mean of positive numbers.', (ns) => (!ns.length || ns.some((x) => x <= 0) ? NUM() : ns.length / sum(ns.map((x) => 1 / x))));
@@ -301,14 +306,14 @@ dist('WEIBULL.DIST', 'x, shape, scale, cumulative', 'Weibull distribution.', 4, 
   (x < 0 || a <= 0 || b <= 0 ? NUM() : c ? -Math.expm1(-((x / b) ** a)) : (a / b) * (x / b) ** (a - 1) * Math.exp(-((x / b) ** a))));
 alias('WEIBULL', 'WEIBULL.DIST');
 dist('GAMMA.DIST', 'x, alpha, beta, cumulative', 'Gamma distribution.', 4, (x, a, b, c) =>
-  (x < 0 || a <= 0 || b <= 0 ? NUM() : c ? gammaParts(a, x / b)[0] : Math.exp((a - 1) * Math.log(x) - x / b - a * Math.log(b) - gammaLn(a))));
+  (x < 0 || a <= 0 || b <= 0 ? NUM() : c ? gammaParts(a, x / b)[0] : Math.exp(logPower(x, a - 1) - x / b - a * Math.log(b) - gammaLn(a))));
 alias('GAMMADIST', 'GAMMA.DIST');
 dist('GAMMA.INV', 'probability, alpha, beta', 'Inverse of the cumulative gamma distribution.', 3, (p, a, b) => (p >= 0 && p < 1 && a > 0 && b > 0 ? b * invert((x) => gammaParts(a, x)[0], p, 0) : NUM()));
 alias('GAMMAINV', 'GAMMA.INV');
 dist('BETA.DIST', 'x, alpha, beta, cumulative, [lower], [upper]', 'Beta distribution.', 4, (x, a, b, c, lo, hi) => {
   if (a <= 0 || b <= 0 || x < lo || x > hi || lo === hi) return NUM();
   const y = (x - lo) / (hi - lo);
-  return c ? betaPart(y, a, b) : Math.exp(gammaLn(a + b) - gammaLn(a) - gammaLn(b) + (a - 1) * Math.log(y) + (b - 1) * Math.log1p(-y)) / (hi - lo);
+  return c ? betaPart(y, a, b) : Math.exp(gammaLn(a + b) - gammaLn(a) - gammaLn(b) + logPower(y, a - 1) + (b === 1 ? 0 : (b - 1) * Math.log1p(-y))) / (hi - lo);
 }, [0, 1]);
 dist('BETA.INV', 'probability, alpha, beta, [lower], [upper]', 'Inverse of the cumulative beta distribution.', 3, (p, a, b, lo, hi) =>
   (probability(p) && a > 0 && b > 0 && lo < hi ? lo + (hi - lo) * invert((x) => betaPart(x, a, b), p, 0) : NUM()), [0, 1]);
@@ -365,7 +370,7 @@ alias('POISSON', 'POISSON.DIST');
 const chi = (x: number, k: number) => gammaParts(k / 2, x / 2);
 dist('CHISQ.DIST', 'x, degrees_freedom, cumulative', 'Chi-squared distribution.', 3, (x, k, c) => {
   k = Math.trunc(k);
-  return x < 0 || k < 1 ? NUM() : c ? chi(x, k)[0] : Math.exp((k / 2 - 1) * Math.log(x) - x / 2 - (k / 2) * Math.LN2 - gammaLn(k / 2));
+  return x < 0 || k < 1 ? NUM() : c ? chi(x, k)[0] : Math.exp(logPower(x, k / 2 - 1) - x / 2 - (k / 2) * Math.LN2 - gammaLn(k / 2));
 });
 dist('CHISQ.DIST.RT', 'x, degrees_freedom', 'Right tail of the chi-squared distribution.', 2, (x, k) => (x < 0 || k < 1 ? NUM() : chi(x, Math.trunc(k))[1]));
 alias('CHIDIST', 'CHISQ.DIST.RT');
@@ -395,7 +400,7 @@ const fFn = (name: string, syntax: string, desc: string, fn: (x: number, a: numb
   dist(name, syntax, desc, syntax.split(',').length, (x, a, b, c) => (a < 1 || b < 1 ? NUM() : fn(x, Math.trunc(a), Math.trunc(b), c)));
 fFn('F.DIST', 'x, degrees_freedom1, degrees_freedom2, cumulative', 'F-distribution.', (x, a, b, c) =>
   (x < 0 ? NUM() : c ? betaPart((a * x) / (b + a * x), a / 2, b / 2)
-    : Math.exp(gammaLn((a + b) / 2) - gammaLn(a / 2) - gammaLn(b / 2) + (a / 2) * Math.log(a / b) + (a / 2 - 1) * Math.log(x) - ((a + b) / 2) * Math.log1p((a * x) / b))));
+    : Math.exp(gammaLn((a + b) / 2) - gammaLn(a / 2) - gammaLn(b / 2) + (a / 2) * Math.log(a / b) + logPower(x, a / 2 - 1) - ((a + b) / 2) * Math.log1p((a * x) / b))));
 fFn('F.DIST.RT', 'x, degrees_freedom1, degrees_freedom2', 'Right tail of the F-distribution.', (x, a, b) => (x < 0 ? NUM() : fTail(x, a, b)));
 alias('FDIST', 'F.DIST.RT');
 fFn('F.INV', 'probability, degrees_freedom1, degrees_freedom2', 'Inverse of the F-distribution.', (p, a, b) => (p >= 0 && p < 1 ? invert((x) => betaPart((a * x) / (b + a * x), a / 2, b / 2), p, 0) : NUM()));

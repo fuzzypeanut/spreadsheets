@@ -227,10 +227,15 @@ function tableRef(spec: string, t: Table, at: { sheet: string; row: number }): s
   return sheet + cell(r1, c1) + (r1 === r2 && c1 === c2 ? '' : ':' + cell(r2, c2));
 }
 
-/** Write the contents of names into a formula. LET and LAMBDA parameters hide names. */
-export function inlineNames(f: string, content: (name: string) => string | undefined): string {
+/** Write the contents of names into a formula. LET and LAMBDA parameters hide names. Undefined when the result exceeds `max`. */
+export function inlineNames(f: string, content: (name: string) => string | undefined, max: number): string | undefined {
   const toks = tokenize(f);
   if (!toks.some((t) => t.type === 'name')) return f;
   const names = parameters(toks);
-  return toks.map((t) => (t.type === 'name' && !names.has(nameOf(t)) ? content(nameOf(t)) ?? t.text : t.text)).join('');
+  let out = '';
+  for (const t of toks) {
+    out += t.type === 'name' && !names.has(nameOf(t)) ? content(nameOf(t)) ?? t.text : t.text;
+    if (out.length > max) return undefined;
+  }
+  return out;
 }

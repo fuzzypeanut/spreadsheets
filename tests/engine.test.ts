@@ -333,3 +333,14 @@ it('counts reference areas, shows link text and fills random arrays within their
   expect(drawn.every((n) => Number.isInteger(n) && n >= 5 && n <= 9)).toBe(true);
   expect(v(wb, 'H1')).toBe(null);
 });
+
+it('has densities at the start of a distribution and averages deviations in linear time', () => {
+  const wb = book({ B1: '=CHISQ.DIST(0,2,FALSE)', B2: '=GAMMA.DIST(0,1,1,FALSE)', B3: '=F.DIST(0,2,5,FALSE)', B4: '=BETA.DIST(0,1,3,FALSE)', B5: '=BETA.DIST(1,3,1,FALSE)',
+    B6: '=CHISQ.DIST(0,1,FALSE)', B7: '=CHISQ.DIST(0,3,FALSE)', B8: '=GAMMA.DIST(0,2,1,FALSE)' });
+  expect((v(wb, 'B1') as number)).toBeCloseTo(0.5, 12);
+  for (const [a, x] of [['B2', 1], ['B3', 1], ['B4', 3], ['B5', 3], ['B7', 0], ['B8', 0]] as const) expect(v(wb, a) as number, a).toBeCloseTo(x, 9);
+  expect(v(wb, 'B6')).toBe('#NUM!');
+  const start = performance.now();
+  expect(v(book({ A1: '=AVEDEV(SEQUENCE(200000))' }), 'A1')).toBe(50_000);
+  expect(performance.now() - start).toBeLessThan(2000);
+});
