@@ -34,6 +34,8 @@ jobs:
         run: |
           docker build -f Web.Dockerfile --output "type=local,dest=$RUNNER_TEMP/web" .
           FP_PLATFORM_DIR="$RUNNER_TEMP/platform" FP_TEST_DIST="$RUNNER_TEMP/web/dist" bash tests/manifest.sh
+      - name: Run the standalone editor in Chromium
+        run: bash tests/e2e.sh
       - run: docker build --target test .
       - run: docker build -t fp-spreadsheets:ci .
       - name: Verify the embedded Rust inventory in the final image

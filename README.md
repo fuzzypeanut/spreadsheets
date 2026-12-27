@@ -8,6 +8,7 @@ Run from this repository with Docker. The backend uses the Rust SDK and Office p
 
 ```sh
 docker build -f Web.Dockerfile .
+bash tests/e2e.sh
 docker build --target test .
 docker build .
 ```
