@@ -92,9 +92,8 @@ validation and conditional formats. LibreOffice opens them without a network,
 recalculates every formula and saves them. The importer then has to find the
 same results and rules. A deliberately wrong stored result proves that
 LibreOffice recalculated. The files LibreOffice wrote are also kept in
-`tests/fixtures/libreoffice` for the normal unit test run. Newer functions that
-the LibreOffice version does not have are checked only against documented
-Excel results.
+`tests/fixtures/libreoffice` for the normal unit test run. LAMBDA and its
+helpers are covered by unit tests only, because LibreOffice does not have them.
 
 **Limit:** these tests do not run Microsoft Excel or Google Sheets. The XLSX
 files follow the OOXML structure ExcelJS produces, which Excel and Sheets open,

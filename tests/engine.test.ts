@@ -325,3 +325,11 @@ describe('LAMBDA, LET and references to spilled arrays', () => {
     expect(v(wb, 'C1')).toBe('#REF!');
   });
 });
+
+it('counts reference areas, shows link text and fills random arrays within their limits', () => {
+  const wb = book({ A1: '=AREAS(B1:C3)', A2: '=HYPERLINK("https://example.invalid/","Shop")', A3: '=HYPERLINK("https://example.invalid/")', E1: '=RANDARRAY(2,3,5,9,TRUE)' });
+  expect([v(wb, 'A1'), v(wb, 'A2'), v(wb, 'A3')]).toEqual([1, 'Shop', 'https://example.invalid/']);
+  const drawn = ['E1', 'F1', 'G1', 'E2', 'F2', 'G2'].map((a) => v(wb, a) as number);
+  expect(drawn.every((n) => Number.isInteger(n) && n >= 5 && n <= 9)).toBe(true);
+  expect(v(wb, 'H1')).toBe(null);
+});

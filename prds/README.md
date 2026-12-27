@@ -5,5 +5,5 @@ Application requirements moved from [platform history](https://github.com/fuzzyp
 - [Done · 0015 2 spreadsheets sharing and review](Done/0015-2-spreadsheets-sharing-and-review.md)
 - [Done · 0015 3 spreadsheets collaboration](Done/0015-3-spreadsheets-collaboration.md)
 - [Done · 0015 spreadsheets native](Done/0015-spreadsheets-native.md)
-- [Todo · 0050 spreadsheets office fidelity](Todo/0050-spreadsheets-office-fidelity.md)
+- [Done · 0050 spreadsheets office fidelity](Done/0050-spreadsheets-office-fidelity.md)
 - [Todo · 0071 spreadsheets settings](Todo/0071-spreadsheets-settings.md)
