@@ -26,3 +26,16 @@ CREATE TABLE editor_setting_audit (
     operation text NOT NULL CHECK (operation IN ('personal','server','organization','diagnosis')),
     occurred_at timestamptz NOT NULL DEFAULT clock_timestamp()
 );
+
+DO $$
+DECLARE
+    -- The runtime role: <database>_r when the deployment controller provisioned the database (PRD 0031),
+    -- otherwise <database>_runtime for a database the operator provisioned with provision-db.sh.
+    runtime name := coalesce((SELECT rolname FROM pg_roles WHERE rolname = current_database() || '_r'),
+                             current_database() || '_runtime');
+BEGIN
+    -- The application cannot change or remove a receipt or an audit row it has written.
+    EXECUTE format('REVOKE ALL ON editor_settings, editor_setting_receipt, editor_setting_audit FROM PUBLIC, %1$I', runtime);
+    EXECUTE format('GRANT SELECT, INSERT, UPDATE (revision, choices) ON editor_settings TO %1$I', runtime);
+    EXECUTE format('GRANT SELECT, INSERT ON editor_setting_receipt, editor_setting_audit TO %1$I', runtime);
+END $$;

@@ -56,6 +56,14 @@ SELECT count(*), count(*) FILTER (WHERE actor='bffffa2f-48e8-4113-9d7c-d0c24c34b
 FROM editor_setting_audit WHERE operation='diagnosis';
 SQL
 echo "PASS only the authorized diagnosis recorded its actor, subject, organization and time"
+compose exec -T postgres sh -ec 'export PGUSER=postgres PGPASSWORD="$(cat /run/fp/admin-password)"
+    psql -X -v ON_ERROR_STOP=1 -d fp_spreadsheets -At' <<'SQL' | grep -Fx 'f|f|t'
+SELECT has_table_privilege(runtime, 'editor_setting_audit', 'UPDATE, DELETE, TRUNCATE'),
+       has_table_privilege(runtime, 'editor_setting_receipt', 'UPDATE, DELETE, TRUNCATE'),
+       has_table_privilege(runtime, 'editor_setting_audit', 'INSERT')
+FROM (SELECT rolname AS runtime FROM pg_roles WHERE rolname IN ('fp_spreadsheets_r', 'fp_spreadsheets_runtime')) roles;
+SQL
+echo "PASS the application cannot change its settings receipts or audit rows"
 
 # Validate only the synthetic settings transcript. Keep service keys out of this container.
 docker run --rm -i -v "$tests/manifest-requirements.lock:/requirements.lock:ro" \
