@@ -34,12 +34,16 @@ jobs:
         run: |
           docker build -f Web.Dockerfile --output "type=local,dest=$RUNNER_TEMP/web" .
           FP_PLATFORM_DIR="$RUNNER_TEMP/platform" FP_TEST_DIST="$RUNNER_TEMP/web/dist" bash tests/manifest.sh
+      - name: Run the standalone editor in Chromium
+        run: bash tests/e2e.sh
       - name: Verify migration, cross-browser preferences and offline behavior
         run: |
           docker build -t fp-settings-browser:ci -f "$RUNNER_TEMP/platform/components/shell/tests/Dockerfile" "$RUNNER_TEMP/platform/components/shell"
           docker run --rm --network none --shm-size 512m --user "$(id -u):$(id -g)" -e HOME=/tmp \
             -v "$PWD/tests/settings-browser.mjs:/fixture-test/settings.mjs:ro" -v "$RUNNER_TEMP/web/dist:/dist:ro" \
             --entrypoint node fp-settings-browser:ci settings.mjs
+      - name: Exchange workbooks with LibreOffice
+        run: bash tests/office-client.sh
       - run: docker build --target test .
       - run: docker build -t fp-spreadsheets:ci .
       - name: Verify the embedded Rust inventory in the final image

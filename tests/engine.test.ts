@@ -277,3 +277,70 @@ describe('undo/redo', () => {
     expect(sheetId).toBeTruthy();
   });
 });
+
+describe('Office selection and delimiter functions',()=>{
+  it('selects signed slices and repeated indices',()=>{
+    const wb=book({A1:'=TAKE({1,2;3,4},-1)',A3:'=DROP({1,2;3,4},1,-1)',
+      A5:'=CHOOSECOLS({1,2,3},-1,1,1)',A7:'=CHOOSEROWS({1;2;3},-2,1)',
+      A10:'=TAKE({1,2},0)',A11:'=CHOOSECOLS({1,2},3)'});
+    expect(['A1','B1','A3','A5','B5','C5','A7','A8','A10','A11'].map(a=>v(wb,a)))
+      .toEqual([3,4,3,3,1,1,2,1,'#CALC!','#VALUE!']);
+  });
+  it('counts delimiters from either side and handles missing values',()=>{
+    const wb=book({A1:'=TEXTAFTER("a,b,c",",",-1)',A2:'=TEXTBEFORE("One X TWO","x",1,1)',
+      A3:'=TEXTBEFORE("a","|",1,0,1)',A4:'=TEXTAFTER("a","|",1,0,0,"missing")',A5:'=TEXTBEFORE("a","x")'});
+    expect(['A1','A2','A3','A4','A5'].map(a=>v(wb,a))).toEqual(['c','One ','a','missing','#N/A']);
+  });
+});
+
+describe('LAMBDA, LET and references to spilled arrays', () => {
+  const f = (formula: string, cells: Record<string, string | number | boolean> = {}) => v(book({ A1: 1, A2: 2, A3: 3, ...cells, H1: '=' + formula }), 'H1');
+
+  it('calls lambdas directly, by name and through the helpers', () => {
+    expect(f('LAMBDA(x,y,x*y)(3,4)')).toBe(12);
+    expect(f('LET(double,LAMBDA(x,x*2),double(double(5)))')).toBe(20);
+    expect(f('SUM(MAP(A1:A3,LAMBDA(x,x^2)))')).toBe(14);
+    expect(f('REDUCE(1,A1:A3,LAMBDA(a,b,a*b+1))')).toBe(16);
+    expect(f('INDEX(SCAN(0,A1:A3,LAMBDA(a,b,a+b)),3)')).toBe(6);
+    expect(f('SUM(BYROW(A1:B3,LAMBDA(row,MAX(row))))', { B1: 9 })).toBe(14);
+    expect(f('SUM(BYCOL(A1:B3,LAMBDA(c,MAX(c))))', { B1: 9 })).toBe(12);
+    expect(f('INDEX(MAKEARRAY(2,3,LAMBDA(r,c,r*10+c)),2,3)')).toBe(23);
+  });
+
+  it('shows errors for lambdas that nobody calls, wrong arguments and endless recursion', () => {
+    expect(f('LAMBDA(x,x)')).toBe('#CALC!');
+    expect(f('LAMBDA(x,x)(1,2)')).toBe('#VALUE!');
+    expect(f('MAP(A1:A3,5)')).toBe('#VALUE!');
+    expect(f('LET(x,1)')).toBe('#N/A');
+    expect(f('LET(f,LAMBDA(g,g(g)),f(f))')).toMatch(/^#(NUM|ERROR)!$/);
+    expect(f('LET(f,LAMBDA(g,n,IF(n>25,0,g(g,n+1)+g(g,n+1))),f(f,0))')).toBe('#NUM!');
+  });
+
+  it('updates formulas that use a name in LET, a spilled array or an intersection', () => {
+    const wb = book({ A1: 3, B1: '=SEQUENCE(A1)', C1: '=SUM(B1#)', D2: '=@B1:B9*10', E1: '=LET(n,A1,n+1)' });
+    expect(['C1', 'D2', 'E1'].map((a) => v(wb, a))).toEqual([6, 20, 4]);
+    set(wb, 'A1', 4);
+    expect(['C1', 'D2', 'E1'].map((a) => v(wb, a))).toEqual([10, 20, 5]);
+    set(wb, 'B3', 'blocked');
+    expect(v(wb, 'C1')).toBe('#REF!');
+  });
+});
+
+it('counts reference areas, shows link text and fills random arrays within their limits', () => {
+  const wb = book({ A1: '=AREAS(B1:C3)', A2: '=HYPERLINK("https://example.invalid/","Shop")', A3: '=HYPERLINK("https://example.invalid/")', E1: '=RANDARRAY(2,3,5,9,TRUE)' });
+  expect([v(wb, 'A1'), v(wb, 'A2'), v(wb, 'A3')]).toEqual([1, 'Shop', 'https://example.invalid/']);
+  const drawn = ['E1', 'F1', 'G1', 'E2', 'F2', 'G2'].map((a) => v(wb, a) as number);
+  expect(drawn.every((n) => Number.isInteger(n) && n >= 5 && n <= 9)).toBe(true);
+  expect(v(wb, 'H1')).toBe(null);
+});
+
+it('has densities at the start of a distribution and averages deviations in linear time', () => {
+  const wb = book({ B1: '=CHISQ.DIST(0,2,FALSE)', B2: '=GAMMA.DIST(0,1,1,FALSE)', B3: '=F.DIST(0,2,5,FALSE)', B4: '=BETA.DIST(0,1,3,FALSE)', B5: '=BETA.DIST(1,3,1,FALSE)',
+    B6: '=CHISQ.DIST(0,1,FALSE)', B7: '=CHISQ.DIST(0,3,FALSE)', B8: '=GAMMA.DIST(0,2,1,FALSE)' });
+  expect((v(wb, 'B1') as number)).toBeCloseTo(0.5, 12);
+  for (const [a, x] of [['B2', 1], ['B3', 1], ['B4', 3], ['B5', 3], ['B7', 0], ['B8', 0]] as const) expect(v(wb, a) as number, a).toBeCloseTo(x, 9);
+  expect(v(wb, 'B6')).toBe('#NUM!');
+  const start = performance.now();
+  expect(v(book({ A1: '=AVEDEV(SEQUENCE(200000))' }), 'A1')).toBe(50_000);
+  expect(performance.now() - start).toBeLessThan(2000);
+});

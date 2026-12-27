@@ -3,8 +3,8 @@ use sqlx::PgConnection;
 use std::collections::{BTreeMap, HashSet};
 
 pub(super) const CHECKPOINT_INTERVAL: i64 = 16;
-const MAX_DELTA: usize = 512 * 1024;
-const MAX_CELL_EDITS: usize = 10_000;
+const MAX_DELTA: usize = 2 * 1024 * 1024;
+const MAX_CELL_EDITS: usize = 50_000;
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
@@ -149,6 +149,26 @@ mod tests {
         assert!(apply(&mut workbook,json!({"cells":[{"sheet":"x","entries":entries}]})).is_ok());
         assert_eq!(workbook["sheets"][0]["cells"],json!([
             [0,0,{"v":0}],[0,3,{"v":3}],[2,0,{"v":"new"}],[2,5,{"v":25}],[5,0,{"v":5}],[9,9,{"v":99}]]));
+    }
+
+    #[test]
+    fn larger_atomic_edits_respect_both_limits() {
+        let mut workbook = json!({"sheets":[{"id":"x","cells":[]}]});
+        let entries: Vec<_> = (0..MAX_CELL_EDITS).map(|row| json!([row,0,{"v":row}])).collect();
+        let mut change = json!({"cells":[{"sheet":"x","entries":entries}]});
+        let bytes = serde_json::to_vec(&change).unwrap();
+        assert!(bytes.len() > 512 * 1024 && validate_delta(&bytes).is_ok());
+        assert!(apply(&mut workbook, change.clone()).is_ok());
+        assert_eq!(workbook["sheets"][0]["cells"].as_array().unwrap().len(),MAX_CELL_EDITS);
+        change["cells"][0]["entries"].as_array_mut().unwrap().push(json!([MAX_CELL_EDITS,0,null]));
+        let previous = workbook.clone();
+        assert!(apply(&mut workbook,change).is_err());
+        assert_eq!(workbook,previous);
+        let mut payload = b"{}".to_vec();
+        payload.resize(MAX_DELTA,b' ');
+        assert!(validate_delta(&payload).is_ok());
+        payload.push(b' ');
+        assert!(validate_delta(&payload).is_err());
     }
 
     #[test]
