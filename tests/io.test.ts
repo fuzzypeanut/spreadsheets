@@ -176,6 +176,8 @@ for(const year of [1900,1904]) {
     expect(v(wb,'D1')).toBe('_xlfn.Keep this literal');
     expect(v(wb,'D2')).toBe('#NAME?');
     expect(v(wb,'D3')).toBe('red');
+    const [rule]=wb.sheets[0].meta.validations;
+    expect([rule.type,rule.op,rule.values[0],rule.ranges]).toEqual(['date','gte','2024-02-29',[{r1:0,c1:5,r2:2,c2:5}]]);
     expect(report.lost.join(' ')).toContain('UNRECOGNIZED');
     expect(report.notes.join(' ').includes('1904 date system')).toBe(year===1904);
     const {data}=await exportXLSX(wb);
@@ -193,4 +195,79 @@ it('refuses macro and external metadata and names discarded drawing parts',async
   await expect(load('macro')).rejects.toThrow(/macros/i);
   await expect(load('external')).rejects.toThrow(/external data/i);
   expect((await load('drawing')).report.lost.join(' ')).toContain('drawings');
+});
+
+describe('XLSX files as Excel writes them', () => {
+  const load = async (fill: (x: ExcelJS.Workbook) => void) => {
+    const x = new ExcelJS.Workbook();
+    fill(x);
+    const { doc, report } = await importXLSX((await x.xlsx.writeBuffer()) as ArrayBuffer, 'Excel');
+    return { wb: Workbook.fromJSON(doc), report };
+  };
+
+  it('imports structured table references and refuses references to another workbook', async () => {
+    const formula = (f: string) => load((x) => { x.addWorksheet('Ledger').getCell('A1').value = { formula: f, result: 5 }; });
+    for (const f of ['SUM(Table1[Amount])', 'Table1[[#This Row],[Net]]*2']) {
+      const { wb, report } = await formula(f);
+      expect(wb.sheets[0].get(0, 0)!.f).toBe(f);
+      expect(report.lost.join(' ')).toContain('Unsupported formula syntax');
+    }
+    for (const f of ['[1]Sheet1!A1', "'[Book.xlsx]Sheet 1'!A1", "SUM('[Book.xlsx]Sheet 1'!A:A)", '1+[1]!Total', "'C:\\data\\[Book.xlsx]Sheet1'!Total", "cmd|'/c calc'!A1"])
+      await expect(formula(f), f).rejects.toThrow(/external data/);
+    expect((await formula('"[1]Sheet1!A1 | text"')).report.lost).toEqual([]);
+  });
+
+  it('keeps clock times in 1904 workbooks when the format has a colour, locale or duration', async () => {
+    const formats = ['[Red]h:mm', '[$-409]h:mm AM/PM', '[h]:mm:ss', 'hh:mm:ss'];
+    const { wb } = await load((x) => {
+      x.properties.date1904 = true;
+      const ws = x.addWorksheet('Times');
+      formats.forEach((numFmt, i) => Object.assign(ws.getCell(i + 1, 1), { value: 0.25, numFmt }));
+      Object.assign(ws.getCell('B1'), { value: 43889, numFmt: '[Red]yyyy-mm-dd h:mm' });
+    });
+    formats.forEach((f, i) => expect(v(wb, 'A' + (i + 1)), f).toBeCloseTo(0.25, 8));
+    expect(v(wb, 'B1')).toBe(45351);
+  });
+
+  it('keeps notes without reporting their drawing, and reports filters, protection and tables', async () => {
+    const plain = await load((x) => { const c = x.addWorksheet('Notes').getCell('A1'); c.value = 1; c.note = 'Checked'; });
+    expect(plain.wb.sheets[0].get(0, 0)!.note).toBe('Checked');
+    expect(plain.report.lost).toEqual([]);
+    const x = new ExcelJS.Workbook();
+    const ws = x.addWorksheet('Ledger');
+    ws.addTable({ name: 'Table1', ref: 'A1', columns: [{ name: 'Amount' }], rows: [[5]] });
+    ws.autoFilter = 'A1:A2';
+    await ws.protect('', {});
+    const lost = (await importXLSX((await x.xlsx.writeBuffer()) as ArrayBuffer, 'Reported')).report.lost.join(' ');
+    for (const text of ['tables', 'Filters', 'protection']) expect(lost).toContain(text);
+  });
+
+  it.each([false, true])('round-trips date validation (1904 system: %s)', async (date1904) => {
+    const { wb } = await load((x) => {
+      x.properties.date1904 = date1904;
+      x.addWorksheet('Dates').getCell('A1').dataValidation = { type: 'date', operator: 'greaterThan', formulae: [date1904 ? new Date(Date.UTC(2020, 1, 28)) : new Date(Date.UTC(2024, 1, 29))] };
+    });
+    expect(wb.sheets[0].meta.validations[0].values[0]).toBe('2024-02-29');
+    const again = await roundTrip(wb);
+    expect(again.wb.sheets[0].meta.validations[0].values[0]).toBe('2024-02-29');
+  });
+
+  it('finds rules on blank cells, joins their ranges and names limits it cannot read', async () => {
+    const { wb, report } = await load((x) => {
+      const ws = x.addWorksheet('Form');
+      for (const a of ['B2', 'B3', 'C2', 'C3', 'E9']) ws.getCell(a).dataValidation = { type: 'list', formulae: ['"Yes,No"'] };
+      ws.getCell('A1').dataValidation = { type: 'decimal', operator: 'greaterThan', formulae: ['Z1'] as unknown as number[] };
+    });
+    expect(wb.sheets[0].meta.validations.map((rule) => rule.ranges)).toEqual([[{ r1: 1, c1: 1, r2: 2, c2: 2 }, { r1: 8, c1: 4, r2: 8, c2: 4 }]]);
+    expect(report.lost).toEqual(['Data validation with a limit calculated by a formula was not imported.']);
+  });
+
+  it('exports dates and percentages typed into a rule as numbers', async () => {
+    const wb = book({ A1: '2024-03-01', B1: 0.1 });
+    const rule = (type: 'date' | 'number', c: number, values: string[]) =>
+      ({ id: type, type, op: 'between' as const, values, strict: true, ranges: [{ r1: 0, c1: c, r2: 0, c2: c }] });
+    wb.sheets[0].meta.validations.push(rule('date', 0, ['2024-02-29', '3/5/2024']), rule('number', 1, ['5%', '20%']));
+    const { wb: back } = await roundTrip(wb);
+    expect(back.sheets[0].meta.validations.map((r) => r.values)).toEqual([['2024-02-29', '2024-03-05'], ['0.05', '0.2']]);
+  });
 });

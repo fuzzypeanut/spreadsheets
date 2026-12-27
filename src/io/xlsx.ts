@@ -8,6 +8,7 @@ import type { Border, BorderStyle, Cell, CellStyle, CondFormat, Validation, Work
 import { DEFAULT_COLS, DEFAULT_ROWS, DEFAULT_COL_WIDTH, DEFAULT_ROW_HEIGHT } from '../model/types';
 import { cellKey, colToName, keyCol, keyRow, isError, type Rect } from '../engine/types';
 import { tokenize } from '../engine/parser';
+import { textToNumber } from '../engine/format';
 import { FUNCTIONS } from '../engine/functions/registry';
 import { parseA1, parseRangeRef } from '../model/a1';
 import '../engine/evaluator';
@@ -21,6 +22,8 @@ async function loadExcelJS(): Promise<ExcelJS> {
 }
 
 const EPOCH = Date.UTC(1899, 11, 30);
+/** Days between the 1900 and 1904 date systems. */
+const MAC_EPOCH_DAYS = 1462;
 const dateToSerial = (d: Date) => (d.getTime() - EPOCH) / 86_400_000;
 
 function argbToHex(c?: { argb?: string; theme?: number }, report?: Set<string>): string | undefined {
@@ -54,6 +57,38 @@ function unknownFunctions(f: string): string[] {
 
 const BORDER_STYLES: BorderStyle[] = ['thin', 'medium', 'thick', 'dashed', 'dotted', 'double'];
 
+/**
+ * True when a formula reads another workbook, a DDE server or a service. A structured table reference
+ * (Table1[Amount]) also uses brackets, but only directly after a name.
+ */
+function readsExternalData(f: string): boolean {
+  for (let i = 0; i < f.length; i++) {
+    if (f[i] === '|') return true;
+    if (f[i] === '"' || f[i] === "'") {
+      // A doubled quote inside the text reads as two adjacent texts, which is the same here.
+      const end = f.indexOf(f[i], i + 1);
+      if (end < 0) return false;
+      if (f[i] === "'" && f.slice(i, end).includes('[')) return true;
+      i = end;
+    } else if (f[i] === '[') {
+      if (!/[\p{L}\p{N}_.\\]/u.test(f[i - 1] ?? '')) return true;
+      // Skip the column part. An apostrophe there escapes the next character.
+      for (let depth = 0; i < f.length; i++) {
+        if (f[i] === "'") i++;
+        else if (f[i] === '[') depth++;
+        else if (f[i] === ']' && --depth === 0) break;
+      }
+    }
+  }
+  return tokenize(f).some((t) => t.type === 'func' && /^(WEBSERVICE|RTD|DDE|CALL|REGISTER\.ID|SQL\.REQUEST)$/i.test(t.text));
+}
+
+/** A number format that shows only a time or a duration. Colours, locales and conditions in brackets are not date parts. */
+function isTimeOnly(format: string): boolean {
+  const f = format.replace(/"[^"]*"|\\.|[_*]./g, '').replace(/\[(?!(?:h+|m+|s+)\])[^\]]*\]/gi, '');
+  return /[hs]/i.test(f) && !/[dy]/i.test(f);
+}
+
 // ---------------------------------------------------------------- import
 
 export async function importXLSX(data: ArrayBuffer, title: string): Promise<{ doc: WorkbookJSON; report: FidelityReport }> {
@@ -70,6 +105,8 @@ export async function importXLSX(data: ArrayBuffer, title: string): Promise<{ do
   x.worksheets.forEach((ws) => {
     const s = new Sheet(newId('s'), ws.name);
     idByName.set(ws.name.toLowerCase(), s.id);
+    if ((ws as unknown as { sheetProtection?: unknown }).sheetProtection) lost.add('Sheet protection was not imported; its cells can be edited.');
+    if (ws.autoFilter) lost.add('Filters were not imported. Rows they had hidden stay hidden.');
     if (ws.state && ws.state !== 'visible') notes.add(`Hidden sheet "${ws.name}" was imported as a visible sheet.`);
     let maxR = 0, maxC = 0;
     if (ws.rowCount>250_000 || ws.columnCount>16_384) throw new Error('Worksheet dimensions exceed supported bounds.');
@@ -85,9 +122,7 @@ export async function importXLSX(data: ArrayBuffer, title: string): Promise<{ do
         if (formula) {
           out.f = fromExcelFormula(formula);
           const expression = tokenize(out.f);
-          if (expression.some(t => t.type === 'func' && /^(WEBSERVICE|RTD|DDE|CALL|REGISTER\.ID|SQL\.REQUEST)$/i.test(t.text)) ||
-              expression.some(t => t.type === 'bad' && /[|\[]/.test(t.text)) ||
-              expression.some(t => t.type === 'ref' && t.ref?.sheet?.includes('['))) {
+          if (readsExternalData(out.f)) {
             throw new Error('Formulas using external data are unsupported. The file was not imported.');
           }
           if (expression.some(t => t.type === 'bad')) lost.add('Unsupported formula syntax was retained for inspection. Cached answers were discarded.');
@@ -100,8 +135,7 @@ export async function importXLSX(data: ArrayBuffer, title: string): Promise<{ do
           // Clock times and elapsed durations must retain their original fraction of a day.
           const serial = dateToSerial(v);
           if (!Number.isFinite(serial)) throw new Error('Invalid XLSX calendar date.');
-          const fmt = (cell.numFmt ?? '').replace(/"[^"]*"|\\./g,'');
-          out.v = macEpoch && /h|s/i.test(fmt) && !/[dy]/i.test(fmt) ? serial - 1462 : serial;
+          out.v = macEpoch && isTimeOnly(cell.numFmt ?? '') ? serial - MAC_EPOCH_DAYS : serial;
         }
         else if (typeof v === 'number' || typeof v === 'string' || typeof v === 'boolean') out.v = v;
         else if (typeof v === 'object') {
@@ -118,8 +152,6 @@ export async function importXLSX(data: ArrayBuffer, title: string): Promise<{ do
         if (st) out.s = st;
         const note = cell.note as unknown;
         if (note) out.note = typeof note === 'string' ? note : ((note as { texts?: { text: string }[] }).texts ?? []).map((t) => t.text).join('');
-        const dv = cell.dataValidation as unknown as ExcelJSType.DataValidation | undefined;
-        if (dv && dv.type) importValidation(s, r, c, dv, lost);
         if (out.v !== undefined || out.f !== undefined || out.s || out.note) {
           s.cells.set(cellKey(r, c), out);
           maxR = Math.max(maxR, r + 1);
@@ -127,6 +159,8 @@ export async function importXLSX(data: ArrayBuffer, title: string): Promise<{ do
         }
       });
     });
+    // Rules are kept by address, so that a rule on a blank input cell is found too.
+    importValidations(s, (ws as unknown as { dataValidations?: { model?: Record<string, ExcelJSType.DataValidation> } }).dataValidations?.model ?? {}, lost, macEpoch);
     // columns
     const colCount = Math.max(ws.columnCount, maxC);
     const defW = ws.properties.defaultColWidth;
@@ -221,33 +255,79 @@ function importStyle(cell: ExcelJSType.Cell, lost: Set<string>): CellStyle | und
   return Object.keys(st).length ? st : undefined;
 }
 
-function importValidation(s: Sheet, r: number, c: number, dv: ExcelJSType.DataValidation, lost: Set<string>) {
-  const f0 = String(dv.formulae?.[0] ?? '');
-  const f1 = String(dv.formulae?.[1] ?? '');
-  let rule: Omit<Validation, 'id' | 'ranges'> | null = null;
+function importValidations(s: Sheet, model: Record<string, ExcelJSType.DataValidation>, lost: Set<string>, macEpoch: boolean) {
+  // ExcelJS repeats one object for every address of a rule.
+  const rules = new Map<ExcelJSType.DataValidation, Validation | null>();
+  const byContent = new Map<string, Validation>();
+  const cells = new Map<Validation, number[][]>();
+  for (const [address, dv] of Object.entries(model)) {
+    if (!dv?.type) continue;
+    let rule = rules.get(dv);
+    if (rule === undefined) {
+      const read = importValidation(dv, lost, macEpoch);
+      const key = JSON.stringify(read);
+      rule = read && (byContent.get(key) ?? { id: newId('v'), ranges: [], ...read });
+      if (rule && !byContent.has(key)) {
+        byContent.set(key, rule);
+        cells.set(rule, []);
+        s.meta.validations.push(rule);
+      }
+      rules.set(dv, rule);
+    }
+    const at = rule && parseA1(address);
+    if (rule && at) cells.get(rule)!.push([at.c1, at.r1]);
+  }
+  for (const [rule, positions] of cells) {
+    positions.sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+    const runs: Rect[] = [];
+    for (const [c, r] of positions) {
+      const last = runs[runs.length - 1];
+      if (last?.c1 === c && last.r2 === r - 1) last.r2 = r;
+      else runs.push({ r1: r, c1: c, r2: r, c2: c });
+    }
+    // Join equal runs in neighbouring columns.
+    const open = new Map<string, Rect>();
+    for (const run of runs) {
+      const rows = run.r1 + ':' + run.r2;
+      const left = open.get(rows);
+      if (left?.c2 === run.c1 - 1) left.c2 = run.c1;
+      else {
+        rule.ranges.push(run);
+        open.set(rows, run);
+      }
+    }
+  }
+}
+
+function importValidation(dv: ExcelJSType.DataValidation, lost: Set<string>, macEpoch: boolean): Omit<Validation, 'id' | 'ranges'> | null {
   const ops: Record<string, Validation['op']> = {
     between: 'between', notBetween: 'notBetween', greaterThan: 'gt', greaterThanOrEqual: 'gte', lessThan: 'lt', lessThanOrEqual: 'lte', equal: 'eq', notEqual: 'neq',
   };
+  const f0 = String(dv.formulae?.[0] ?? '');
   const strict = dv.showErrorMessage !== false && (dv.errorStyle ?? 'stop') === 'stop';
   if (dv.type === 'list') {
-    if (f0.startsWith('"')) rule = { type: 'list', values: f0.slice(1, -1).split(','), strict, showDropdown: true };
-    else rule = { type: 'listRange', values: [f0.replace(/^=/, '')], strict, showDropdown: true };
-  } else if (dv.type === 'whole' || dv.type === 'decimal') rule = { type: 'number', op: ops[dv.operator ?? 'between'], values: [f0, f1], strict };
-  else if (dv.type === 'date') rule = { type: 'date', op: ops[dv.operator ?? 'between'], values: [f0, f1], strict };
-  else if (dv.type === 'custom') rule = { type: 'formula', values: [f0.replace(/^=/, '')], strict };
-  else lost.add(`Data validation of type "${dv.type}" was not imported.`);
-  if (!rule) return;
-  // Merge with an identical rule on the previous cell to keep the rule list compact.
-  const key = JSON.stringify(rule);
-  const prev = s.meta.validations.find((v) => {
-    const { id: _id, ranges: _ranges, ...rest } = v;
-    return JSON.stringify(rest) === key;
-  });
-  if (prev) {
-    const last = prev.ranges[prev.ranges.length - 1];
-    if (last.c1 === c && last.c2 === c && last.r2 === r - 1) last.r2 = r;
-    else prev.ranges.push({ r1: r, c1: c, r2: r, c2: c });
-  } else s.meta.validations.push({ id: newId('v'), ranges: [{ r1: r, c1: c, r2: r, c2: c }], ...rule });
+    if (f0.startsWith('"')) return { type: 'list', values: f0.slice(1, -1).split(','), strict, showDropdown: true };
+    return { type: 'listRange', values: [f0.replace(/^=/, '')], strict, showDropdown: true };
+  }
+  if (dv.type === 'custom') return { type: 'formula', values: [f0.replace(/^=/, '')], strict };
+  if (dv.type === 'whole' || dv.type === 'decimal' || dv.type === 'date') {
+    const limits = [0, 1].map((i) => {
+      const raw = dv.formulae?.[i] as unknown;
+      if (raw === undefined || raw === null) return '';
+      if (!(raw instanceof Date)) return Number.isFinite(Number(raw)) ? String(raw) : null;
+      if (!Number.isFinite(raw.getTime())) return null;
+      // ExcelJS reads a date limit as a 1900 calendar date, whatever date system the workbook declares.
+      const serial = dateToSerial(raw) + (macEpoch ? MAC_EPOCH_DAYS : 0);
+      return Number.isInteger(serial) ? new Date(EPOCH + serial * 86_400_000).toISOString().slice(0, 10) : String(serial);
+    });
+    if (limits.includes(null)) {
+      lost.add('Data validation with a limit calculated by a formula was not imported.');
+      return null;
+    }
+    return { type: dv.type === 'date' ? 'date' : 'number', op: ops[dv.operator ?? 'between'], values: limits as string[], strict };
+  }
+  lost.add(`Data validation of type "${dv.type}" was not imported.`);
+  return null;
 }
 
 function importCondFormat(s: Sheet, cf: { ref: string; rules: Record<string, unknown>[] }, lost: Set<string>) {
@@ -389,8 +469,14 @@ function exportValidation(v: Validation): ExcelJSType.DataValidation | null {
   switch (v.type) {
     case 'list': return { ...base, type: 'list', formulae: [`"${v.values.join(',')}"`] } as ExcelJSType.DataValidation;
     case 'listRange': return { ...base, type: 'list', formulae: [v.values[0]] } as ExcelJSType.DataValidation;
-    case 'number': return { ...base, type: 'decimal', operator: op[v.op ?? 'between'], formulae: v.values.filter((x) => x !== '').map(Number) } as unknown as ExcelJSType.DataValidation;
-    case 'date': return { ...base, type: 'date', operator: op[v.op ?? 'between'], formulae: v.values.filter((x) => x !== '').map(Number) } as unknown as ExcelJSType.DataValidation;
+    case 'number':
+    case 'date': {
+      const limits = v.values.filter((x) => x !== '').map(textToNumber);
+      if (limits.some((x) => x === null)) return null;
+      // ExcelJS writes a date limit from a Date, never from a serial.
+      const formulae = v.type === 'date' ? limits.map((x) => new Date(EPOCH + x! * 86_400_000)) : limits;
+      return { ...base, type: v.type === 'date' ? 'date' : 'decimal', operator: op[v.op ?? 'between'], formulae } as unknown as ExcelJSType.DataValidation;
+    }
     case 'formula': return { ...base, type: 'custom', formulae: [toExcelFormula(v.values[0] ?? 'TRUE')] } as ExcelJSType.DataValidation;
     case 'checkbox': return { ...base, type: 'list', formulae: ['"TRUE,FALSE"'] } as ExcelJSType.DataValidation;
     case 'textContains': return { ...base, type: 'custom', formulae: [`ISNUMBER(SEARCH("${(v.values[0] ?? '').replace(/"/g, '""')}",${rectRef({ ...v.ranges[0], r2: v.ranges[0].r1, c2: v.ranges[0].c1 })}))`] } as ExcelJSType.DataValidation;

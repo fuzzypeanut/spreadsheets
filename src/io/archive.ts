@@ -61,10 +61,10 @@ export async function verifyXlsxArchive(data: ArrayBuffer | Uint8Array): Promise
     if (/^xl\/(?:externalLinks\/|vbaProject\.bin$)/i.test(name)) throw new Error('External workbook links and macros are unsupported.');
     if (/^xl\/(?:activeX\/|embeddings\/|macrosheets\/|queryTables\/|connections\.xml$)/i.test(name))
       throw new Error('Embedded objects, macros and external data are unsupported.');
-    if (/^xl\/(?:charts|drawings|media|pivotTables|threadedComments)\//i.test(name)) {
-      const feature = name.split('/')[1].toLowerCase();
-      if (!feature.includes('.')) losses.add(`Unsupported XLSX content will be omitted: ${feature}.`);
-    }
+    // Excel keeps the shape of every cell note in a VML drawing. The note itself is imported.
+    const omitted = /^xl\/(charts|chartsheets|ctrlProps|diagrams|dialogsheets|drawings|media|model|pivotTables|richData|slicers|tables|threadedComments|timelines)\//i.exec(name);
+    if (omitted && !name.endsWith('/') && !/\/vmlDrawing[^/]*$/i.test(name) && !name.includes('/_rels/'))
+      losses.add(`Unsupported XLSX content will be omitted: ${omitted[1].toLowerCase()}.`);
     const metadata = name === '[Content_Types].xml' || name.endsWith('.rels');
     if (metadata && size > 2*1024*1024) throw invalid();
     const xml = metadata ? new Uint8Array(size) : undefined;

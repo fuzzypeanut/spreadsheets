@@ -4,7 +4,8 @@ from pathlib import Path
 from sys import argv
 
 from openpyxl import Workbook, load_workbook
-from openpyxl.utils.datetime import MAC_EPOCH, WINDOWS_EPOCH
+from openpyxl.utils.datetime import MAC_EPOCH, WINDOWS_EPOCH, to_excel
+from openpyxl.worksheet.datavalidation import DataValidation
 
 if len(argv) > 1:
     for path in argv[1:]:
@@ -16,6 +17,9 @@ if len(argv) > 1:
         assert sheet["B1"].value == 125
         assert sheet["C1"].value == "=SUM(B1:B2)"
         assert load_workbook(path, data_only=True)["Ledger"]["C1"].value == 175
+        [rule] = sheet.data_validations.dataValidation
+        assert (str(rule.sqref), rule.type, rule.operator) == ("F1:F3", "date", "greaterThanOrEqual"), rule
+        assert float(rule.formula1) == to_excel(datetime(2024, 2, 29)), rule.formula1
         print("PASS independent reader", Path(path).name)
 else:
     for year, epoch in [(1900, WINDOWS_EPOCH), (1904, MAC_EPOCH)]:
@@ -31,6 +35,11 @@ else:
         sheet["D1"] = '="_xlfn.Keep this literal"'
         sheet["D2"] = "=_xlfn.UNRECOGNIZED(B1)"
         sheet["D3"] = "=_xlfn.TEXTBEFORE(\"red|blue\",\"|\")"
+        # A rule on blank input cells. Its limit is a serial number in the workbook's own date system.
+        rule = DataValidation(type="date", operator="greaterThanOrEqual", formula1=str(int(to_excel(datetime(2024, 2, 29), epoch))),
+                              showErrorMessage=True)
+        rule.add("F1:F3")
+        sheet.add_data_validation(rule)
         book.save(f"ledger-{year}.xlsx")
     # Metadata only. The fixtures contain no macro bodies or network data.
     from zipfile import ZipFile, ZIP_DEFLATED

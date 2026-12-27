@@ -1,6 +1,9 @@
 use super::*;
 use sqlx::PgConnection;
 
+// One edit is at most 2 MiB. A reply stays under the 4 MiB the workbook route also keeps.
+const MAX_REPLY: usize = 4 * 1024 * 1024 - 64 * 1024;
+
 #[derive(Deserialize,Serialize)]
 #[serde(deny_unknown_fields,rename_all="camelCase")]
 struct Position {sheet_id:String,row:u32,col:u32,r2:u32,c2:u32}
@@ -50,5 +53,28 @@ async fn changes(db:&mut PgConnection,tenant:&str,id:Uuid,since:i64,revision:i64
     let complete=edits.len() as i64==end-since &&
         edits.iter().enumerate().all(|(offset,(number,_))| *number==since+1+offset as i64);
     if !complete { return Ok((Vec::new(),true)); }
-    Ok((edits.into_iter().map(|(_,value)|value).collect(),false))
+    Ok((bounded(edits.into_iter().map(|(_,value)|value).collect(),MAX_REPLY),false))
+}
+
+/// The leading edits that fit in one reply, never fewer than one. The caller asks again for the rest.
+fn bounded(mut edits:Vec<Value>,limit:usize) -> Vec<Value> {
+    let mut size=0;
+    let fit=edits.iter().take_while(|edit| { size+=edit.to_string().len(); size<=limit }).count();
+    edits.truncate(fit.max(1));
+    edits
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_reply_is_bounded_and_always_advances() {
+        let edits=vec![json!({"revision":2}),json!({"revision":3}),json!({"revision":4})];
+        let one=edits[0].to_string().len();
+        assert_eq!(bounded(edits.clone(),one*3),edits);
+        assert_eq!(bounded(edits.clone(),one*3-1),edits[..2]);
+        assert_eq!(bounded(edits.clone(),1),edits[..1]);
+        assert!(bounded(Vec::new(),1).is_empty());
+    }
 }
