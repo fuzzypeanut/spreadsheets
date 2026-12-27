@@ -8,6 +8,13 @@ import {cellOnly,cellOps,disjoint,emptyDelta,withCells,workbookDelta,type Workbo
 export type Request = <T>(path: string, init?: RequestInit) => Promise<T>;
 export interface Summary { id: string; title: string; revision: number; updatedAt: string; role: AccessLevel; starred: boolean; preview: string[][] }
 interface Saved extends Summary { content: WorkbookJSON }
+interface SyncState {
+  role:AccessLevel; revision:number; reset:boolean;
+  peers:{actor:string;selection:{sheetId:string;row:number;col:number;r2:number;c2:number}}[];
+  edits:{revision:number;actor:string;delta:WorkbookDelta}[];
+}
+// Every refused attempt means another member's edit was saved, so a busy workbook still advances.
+const SAVE_ATTEMPTS=20;
 interface WorkbookChunk extends Summary {offset:number; nextOffset:number|null; contentChunk:string}
 
 async function loadWorkbook(request:Request,path:string):Promise<Saved> {
@@ -92,6 +99,11 @@ export function change<T>(request: Request, path: string, method: string, value?
 }
 
 export class SaveConflict extends Error {}
+/** The request may succeed unchanged later: no answer, or the service is restarting or busy. */
+export function transient(error:unknown) {
+  const status=(error as {status?:number})?.status;
+  return status===undefined ? error instanceof TypeError : status===0 || status===429 || status>=500;
+}
 
 export function hostedServices(request: Request, actor: string, organization:string, navigate: (path: string) => boolean): Services {
   const revisions = new Map<string,number>();
@@ -113,7 +125,33 @@ export function hostedServices(request: Request, actor: string, organization:str
       throw error;
     }
   };
-  const save = async (id:string,doc:WorkbookJSON,allowRebase=true):Promise<void> => {
+  // Applies the edits other members saved since the revision held here to the open workbook and its saved base.
+  // False when one of them overlaps the pending edit or changes more than cells.
+  const catchUp = async (id:string,delta:WorkbookDelta):Promise<boolean> => {
+    const accept=(remote:WorkbookDelta,base:WorkbookJSON) =>
+      disjoint(delta,remote) && !!open.get(id)?.rebaseCells?.(cellOps(remote),base);
+    for (;;) {
+      const from=revisions.get(id)!;
+      const base=savedWorkbooks.get(id)!;
+      const state=await request<SyncState>(path(id)+'&operation=sync&since='+from);
+      if (state.revision===from) return true;
+      if (state.reset || !state.edits.length) {
+        const fresh=await loadWorkbook(request,path(id));
+        if (!accept(workbookDelta(base,fresh.content),base)) return false;
+        revisions.set(id,fresh.revision);
+        savedWorkbooks.set(id,fresh.content);
+        continue;
+      }
+      let current=base;
+      for (const edit of state.edits) {
+        if (!accept(edit.delta,current)) return false;
+        current=withCells(current,edit.delta);
+        savedWorkbooks.set(id,current);
+        revisions.set(id,edit.revision);
+      }
+    }
+  };
+  const save = async (id:string,doc:WorkbookJSON,attempt=1):Promise<void> => {
     const previous=savedWorkbooks.get(id);
     const revision=revisions.get(id);
     if (!previous || revision===undefined) throw new Error('Open the workbook before saving.');
@@ -136,21 +174,16 @@ export function hostedServices(request: Request, actor: string, organization:str
     } catch(error) {
       const status=(error as {status?:number})?.status;
       if (status && status<500) pending.delete(id);
-      if (status===412 && allowRebase && !retry) {
-        const fresh=await loadWorkbook(request,path(id));
-        const remote=workbookDelta(previous,fresh.content);
-        if (disjoint(delta,remote) && open.get(id)?.rebaseCells?.(cellOps(remote),previous)) {
-          revisions.set(id,fresh.revision);
-          savedWorkbooks.set(id,fresh.content);
-          return save(id,withCells(fresh.content,delta),false);
-        }
-      }
-      if (status===412) throw new SaveConflict('This workbook changed in another window. Download a recovery copy before reopening it.');
-      throw error;
+      if (status!==412) throw error;
+      // The edit held for a retry was never saved: its cells are still part of doc.
+      if (retry) return save(id,doc,attempt);
+      if (attempt<SAVE_ATTEMPTS && await catchUp(id,delta)) return save(id,withCells(savedWorkbooks.get(id)!,delta),attempt+1);
+      throw new SaveConflict('This workbook changed in another window. Download a recovery copy before reopening it.');
     }
   };
   return {
     native:true,
+    transient,
     identity:{currentUser:async () => ({id:actor,name:'You'})},
     persistence:{
       async list() {
@@ -184,15 +217,12 @@ export function hostedServices(request: Request, actor: string, organization:str
         let position:Omit<Presence,'user'>|undefined;
         const refresh=async()=>{
           const from=revisions.get(id);
+          let behind=false;
           try {
             if (closed || from===undefined) return;
             const route=path(id)+'&operation=sync&since='+from;
             const selection=position;
-            const state=await request<{
-              role:AccessLevel; revision:number; reset:boolean;
-              peers:{actor:string;selection:{sheetId:string;row:number;col:number;r2:number;c2:number}}[];
-              edits:{revision:number;actor:string;delta:WorkbookDelta}[];
-            }>(route,selection?{method:'POST',headers:{'Content-Type':'application/json'},
+            const state=await request<SyncState>(route,selection?{method:'POST',headers:{'Content-Type':'application/json'},
               body:JSON.stringify({sheetId:selection.sheetId,row:selection.row,col:selection.col,
                 r2:selection.range?.r2??selection.row,c2:selection.range?.c2??selection.col})}:undefined);
             if (closed) return;
@@ -219,6 +249,8 @@ export function hostedServices(request: Request, actor: string, organization:str
                 revisions.set(id,edit.revision);
               }
               savedWorkbooks.set(id,current);
+              // A reply holds a few edits. Fetch the rest at once, or a busy workbook falls further behind.
+              behind=revisions.get(id)!<state.revision;
             }
           } catch(error) {
             const status=(error as {status?:number})?.status;
@@ -228,7 +260,7 @@ export function hostedServices(request: Request, actor: string, organization:str
               handlers.onAccess?.(null);
             }
           } finally {
-            if (!closed) timer=setTimeout(refresh,900);
+            if (!closed) timer=setTimeout(refresh,behind?0:900);
           }
         };
         timer=setTimeout(refresh,0);

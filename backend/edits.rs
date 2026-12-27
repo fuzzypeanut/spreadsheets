@@ -67,20 +67,27 @@ pub(super) fn apply(workbook: &mut Value, change: Value) -> Result<(), Fault> {
         if edits.entries.is_empty() || !seen.insert(edits.sheet.clone()) { return Err(INVALID); }
         let sheet = sheets.iter_mut().find(|s| s["id"]==edits.sheet).ok_or(INVALID)?;
         let cells = sheet["cells"].as_array_mut().ok_or(INVALID)?;
-        let mut indexed = BTreeMap::new();
-        for mut value in std::mem::take(cells) {
-            let row = value[0].as_u64().ok_or(INVALID)?;
-            let col = value[1].as_u64().ok_or(INVALID)?;
-            indexed.insert((row,col),value[2].take());
-        }
-        let mut positions = HashSet::new();
+        let mut changes: BTreeMap<(u64,u64),Option<Value>> = BTreeMap::new();
         for (row,col,data) in edits.entries {
             let key = (u64::from(row),u64::from(col));
-            if key.0>=1_048_576 || key.1>=16_384 || !positions.insert(key) { return Err(INVALID); }
-            if let Some(data) = data { indexed.insert(key,data); }
-            else { indexed.remove(&key); }
+            if key.0>=1_048_576 || key.1>=16_384 || changes.insert(key,data).is_some() { return Err(INVALID); }
         }
-        cells.extend(indexed.into_iter().map(|((r,c),value)|json!([r,c,value])));
+        // One pass that moves the cells it keeps. A read replays up to 15 edits over every cell of the workbook.
+        let mut existing = std::mem::take(cells).into_iter().map(|cell| {
+            Some(((cell[0].as_u64()?,cell[1].as_u64()?),cell))
+        }).collect::<Option<Vec<_>>>().ok_or(INVALID)?;
+        if !existing.is_sorted_by_key(|(key,_)| *key) { existing.sort_by_key(|(key,_)| *key); }
+        cells.reserve(existing.len()+changes.len());
+        let added = |((r,c),data): ((u64,u64),Option<Value>)| data.map(|value| json!([r,c,value]));
+        let mut changes = changes.into_iter().peekable();
+        for (key,cell) in existing {
+            while let Some(change) = changes.next_if(|(position,_)| *position<key) { cells.extend(added(change)); }
+            match changes.next_if(|(position,_)| *position==key) {
+                Some(change) => cells.extend(added(change)),
+                None => cells.push(cell),
+            }
+        }
+        cells.extend(changes.filter_map(added));
     }
     Ok(())
 }
@@ -133,6 +140,15 @@ mod tests {
         let expected=workbook.clone();
         assert!(apply(&mut workbook,delta).is_ok());
         assert_eq!(workbook,expected);
+    }
+
+    #[test]
+    fn edit_merges_into_cells_in_any_stored_order() {
+        let mut workbook=json!({"sheets":[{"id":"x","cells":[[5,0,{"v":5}],[0,3,{"v":3}],[2,1,{"v":21}],[2,0,{"v":20}]]}]});
+        let entries=json!([[9,9,{"v":99}],[2,1,null],[0,0,{"v":0}],[2,0,{"v":"new"}],[4,4,null],[2,5,{"v":25}]]);
+        assert!(apply(&mut workbook,json!({"cells":[{"sheet":"x","entries":entries}]})).is_ok());
+        assert_eq!(workbook["sheets"][0]["cells"],json!([
+            [0,0,{"v":0}],[0,3,{"v":3}],[2,0,{"v":"new"}],[2,5,{"v":25}],[5,0,{"v":5}],[9,9,{"v":99}]]));
     }
 
     #[test]

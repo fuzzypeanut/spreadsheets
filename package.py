@@ -55,7 +55,7 @@ manifest = {
     "permissions": {"definitions": [{"id":action,"description":"Manage your own spreadsheets in this organization"}],
                     "requests": [{"id":action,"optional":False}]},
     "services": [{"id":"api","image":{"repository":repository,"digest":digest},"port":8080,
-                  "health":{"liveness":health,"readiness":health},"resources":{"cpuMillis":250,"memoryMiB":384},
+                  "health":{"liveness":health,"readiness":health},"resources":{"cpuMillis":500,"memoryMiB":384},
                   "storage":{"database":True},"audit":True,"migration":{"targetRevision":"0009","mode":"expand"}}],
     "registrations": {"navigation":{"version":"1.0.0","parent":"org.fuzzypeanut.files"},
                       "routes":[{"id":"personal","prefix":"/api/v1/plugins/" + plugin,"service":"api",

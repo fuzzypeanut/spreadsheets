@@ -123,8 +123,9 @@ pub(super) async fn workbooks(
         .bind(format!("{org}/{}:{request}",who.sub)).execute(&mut *tx).await?;
     let mut resource_role = None;
     let mut current = if let Some(id)=selected.id {
+        // The content is read below, once the request is neither a replay nor out of date.
         let row: (Uuid,i64,String,Value,bool,i64) = sqlx::query_as(
-            "SELECT actor,revision,title,content,deleted_at IS NOT NULL,checkpoint_revision FROM workbook WHERE organization=$1 AND id=$2 FOR UPDATE")
+            "SELECT actor,revision,title,'null'::jsonb,deleted_at IS NOT NULL,checkpoint_revision FROM workbook WHERE organization=$1 AND id=$2 FOR UPDATE")
             .bind(org).bind(id).fetch_optional(&mut *tx).await?.ok_or(MISSING)?;
         let role = if row.4 {
             if action != "delete" || row.0 != who.sub { return Err(MISSING); }
@@ -160,6 +161,10 @@ pub(super) async fn workbooks(
     if let Some((_, revision, _, _, deleted,_)) = current.as_ref() {
         if *deleted { return Err(MISSING); }
         if requires_revision && expected != Some(*revision) { return Err(STALE); }
+    }
+    if let Some((_, _, _, content, _, _)) = current.as_mut().filter(|_| matches!(action,"rename"|"duplicate"|"edit"|"comment")) {
+        *content = sqlx::query_scalar("SELECT content FROM workbook WHERE organization=$1 AND id=$2")
+            .bind(org).bind(selected.id).fetch_one(&mut *tx).await?;
     }
     if let Some(id) = selected.id {
         if matches!(action, "sharing" | "star" | "unstar" | "comment") {

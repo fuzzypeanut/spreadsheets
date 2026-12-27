@@ -67,6 +67,8 @@ export interface Menu {
 export const REF_COLORS = ['#1a73e8', '#d93025', '#7e3794', '#188038', '#e8710a', '#12b5cb', '#c5221f', '#9334e6'];
 
 const AUTOSAVE_MS = 800;
+const RETRY_MS = 2000;
+const MAX_RETRY_MS = 15_000;
 type Sel = Selection & { focus: { row: number; col: number } };
 const ORIGIN: Sel = { ranges: [{ r1: 0, c1: 0, r2: 0, c2: 0 }], active: { row: 0, col: 0 }, focus: { row: 0, col: 0 } };
 
@@ -111,6 +113,7 @@ export class App {
   private sessionRevision = false;
   private saveJob: Promise<void> | null = null;
   private editGeneration = 0;
+  private retryDelay = RETRY_MS;
 
   constructor(services: Services) {
     this.services = services;
@@ -227,7 +230,9 @@ export class App {
       },
       onSnapshot: snapshot=>this.setWorkbook(Workbook.fromJSON(snapshot)),
       rebaseCells: (ops,base)=>{
-        if (this.editor) return false;
+        // An open cell editor keeps its own text; only an update to that very cell must wait.
+        const editing=this.editor;
+        if (editing && ops.some(op=>op.t==='cell' && op.s===editing.sheetId && op.r===editing.row && op.c===editing.col)) return false;
         const sheets=new Map(base.sheets.map(sheet=>[sheet.id,new Map(sheet.cells.map(([r,c,cell])=>[r*16384+c,cell]))]));
         for (const op of ops) {
           if (!this.wb.hasSheet(op.s) ||
@@ -317,10 +322,18 @@ export class App {
         if (generation === this.editGeneration) break;
       } while (this.docId === docId);
       this.saving = 'saved';
+      this.retryDelay = RETRY_MS;
       this.localDraft?.confirmed();
       if (!this.services.native) setTitle(this.wb.title);
     } catch (error) {
       this.saving = 'error';
+      if (this.services.transient?.(error)) {
+        // The service is unreachable or restarting. Keep trying, so the last edit before a disconnection is not left unsaved.
+        if (!this.saveTimer) this.saveTimer = setTimeout(() => this.flushSave(), this.retryDelay);
+        const repeated = this.retryDelay > RETRY_MS;
+        this.retryDelay = Math.min(MAX_RETRY_MS, this.retryDelay * 2);
+        if (repeated) return;
+      }
       if (this.services.native) this.notify(error instanceof Error ? error.message : 'Could not save the workbook.', 'error');
     }
   }

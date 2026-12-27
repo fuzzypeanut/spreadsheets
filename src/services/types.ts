@@ -144,6 +144,8 @@ type WorkbookDraft = {revision:number;content:WorkbookJSON};
 /** Everything the editor needs from its host. */
 export interface Services {
   native?: boolean;
+  /** True when a failed save may succeed unchanged later, so the editor retries it. */
+  transient?(error: unknown): boolean;
   discussions?: DiscussionsService;
   localDraft?(id:string,onError:()=>void):{
     remember(snapshot:()=>WorkbookJSON):void;
