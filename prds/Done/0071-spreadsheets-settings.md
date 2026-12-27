@@ -1,6 +1,6 @@
 # PRD 0071 — Spreadsheets settings
 
-Status: **In progress.** Implements the [shared Office requirements](https://github.com/fuzzypeanut/fuzzypeanut/blob/main/prds/Todo/0071-office-settings-levels.md) in the standalone editor.
+Status: **Done** in this repository. Implements the [shared Office requirements](https://github.com/fuzzypeanut/fuzzypeanut/blob/main/prds/Todo/0071-office-settings-levels.md) in the standalone editor.
 
 | Requirement | Behavior | Verification |
 | --- | --- | --- |
@@ -25,7 +25,7 @@ The application role cannot change or remove settings receipts or audit rows. Di
 
 Run on AMD64 on 2026-12-27 with the platform at `03cc2137db6d0cd5290253c8be7d723251dcbed3`. The pull request workflow runs the same checks.
 
-- The Docker builds in README.md, with the Rust and web unit tests.
+- The Docker builds in README.md, with 3 Rust and 319 web tests.
 - `tests/manifest.sh` signs the native module and settings declaration with a temporary key and a synthetic image digest.
 - `tests/run-settings.sh` runs the application against PostgreSQL and Authorization, including a restart.
 - `tests/settings-browser.mjs` mounts the built module in independent Chromium contexts with a simulated settings transport.
