@@ -34,6 +34,8 @@ jobs:
         run: |
           docker build -f Web.Dockerfile --output "type=local,dest=$RUNNER_TEMP/web" .
           FP_PLATFORM_DIR="$RUNNER_TEMP/platform" FP_TEST_DIST="$RUNNER_TEMP/web/dist" bash tests/manifest.sh
+      - name: Run the standalone editor in Chromium
+        run: bash tests/e2e.sh
       - name: Verify migration, cross-browser preferences and offline behavior
         run: |
           docker build -t fp-settings-browser:ci -f "$RUNNER_TEMP/platform/components/shell/tests/Dockerfile" "$RUNNER_TEMP/platform/components/shell"
