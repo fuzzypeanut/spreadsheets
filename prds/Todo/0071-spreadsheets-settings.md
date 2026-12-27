@@ -15,7 +15,7 @@ Status: **In progress.** Implements the [shared Office requirements](https://git
 | --- | --- | --- |
 | `org.fuzzypeanut.spreadsheets.theme` | Personal | `system`, `light`, `dark` |
 
-Without a choice, and with `system`, the hosted editor follows the workspace theme, as in Documents and Presentations. The member changes it with the theme button or **View > Theme**.
+Without a choice, and with `system`, the hosted editor follows the workspace theme, as in Documents and Presentations. The member changes it with the theme button or **View > Theme**. Following the workspace is not stored until it replaces another choice. Spreadsheets has no default for new workbooks, so workbooks created here or from Files are not affected.
 
 The hosted editor uses a browser cache scoped to the organization and member. The standalone editor keeps its theme in the browser. If the earlier browser theme cannot be saved to the server, it stays in use in that browser and is saved the next time.
 

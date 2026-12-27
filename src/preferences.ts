@@ -8,6 +8,8 @@ const prefix = 'org.fuzzypeanut.spreadsheets.';
 const fields: Record<string, string> = {"theme": "theme"};
 const choices: Record<string, string[]> = {"theme": ["system", "light", "dark"]};
 const numbers: Record<string, [number,number]> = {};
+/** What applies without a choice. */
+const defaults: Record<string, Value> = {"theme": "system"};
 const flags = new Set<string>([]);
 
 function valid(name: string, value: unknown): value is Value {
@@ -109,7 +111,9 @@ export class Preferences {
     for (const [name, value] of Object.entries(changes)) {
       if (!valid(name, value) || this.locked(name)) continue;
       const key = prefix + fields[name];
-      if (this.values[key]?.value === value && Object.hasOwn(baseline.values, key)) continue;
+      const current = this.values[key];
+      // Send only what differs from the member's current choice, so that a default does not become a stored choice.
+      if (current ? current.source === 'personal' && current.value === value : defaults[name] === value) continue;
       values[key] = name === 'pageSetup' ? {value:String(value), locked:false} : value;
     }
     if (!Object.keys(values).length) return;
