@@ -141,8 +141,18 @@ export interface ImportExportService {
 
 type WorkbookDraft = {revision:number;content:WorkbookJSON};
 
+export type ThemeChoice = 'system' | 'light' | 'dark';
+/** The member's theme in a hosted editor. "system" follows the workspace theme. */
+export interface ThemeService {
+  choice(): ThemeChoice;
+  current(): 'light' | 'dark';
+  set(choice: ThemeChoice): void;
+  subscribe(changed: () => void): void;
+}
+
 /** Everything the editor needs from its host. */
 export interface Services {
+  theme?: ThemeService;
   native?: boolean;
   discussions?: DiscussionsService;
   localDraft?(id:string,onError:()=>void):{

@@ -2,6 +2,74 @@
   "openapi": "3.1.0",
   "info": {"title": "FuzzyPeanut Spreadsheets", "version": "1.0.0"},
   "paths": {
+    "/api/v1/plugins/org.fuzzypeanut.spreadsheets/settings/personal": {
+      "get": {
+        "operationId": "readPersonalSettings",
+        "responses": {
+          "200": {
+            "description": "Settings v1 snapshot or resolved values"
+          },
+          "403": {
+            "description": "Access denied"
+          }
+        }
+      },
+      "put": {
+        "operationId": "writePersonalSettings",
+        "description": "Settings v1 partial write with requestId, revision and values. Null clears a choice.",
+        "responses": {
+          "200": {
+            "description": "Updated snapshot"
+          },
+          "400": {
+            "description": "Invalid setting"
+          },
+          "403": {
+            "description": "Access denied"
+          },
+          "409": {
+            "description": "Stale revision or reused request ID"
+          }
+        }
+      }
+    },
+    "/api/v1/plugins/org.fuzzypeanut.spreadsheets/settings/effective": {
+      "get": {
+        "operationId": "readEffectiveSettings",
+        "responses": {
+          "200": {
+            "description": "Settings v1 snapshot or resolved values"
+          },
+          "403": {
+            "description": "Access denied"
+          }
+        }
+      }
+    },
+    "/api/v1/plugins/org.fuzzypeanut.spreadsheets/settings/diagnosis/{member}": {
+      "get": {
+        "operationId": "readDiagnosisSettings",
+        "responses": {
+          "200": {
+            "description": "Settings v1 snapshot or resolved values"
+          },
+          "403": {
+            "description": "Access denied"
+          }
+        },
+        "parameters": [
+          {
+            "name": "member",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ]
+      }
+    },
     "/api/v1/plugins/org.fuzzypeanut.spreadsheets/workbooks/{id}/recipients": {
       "post": {
         "operationId": "searchShareRecipients",

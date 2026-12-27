@@ -1,7 +1,9 @@
+import {Preferences} from './preferences';
 import {mount as mountComponent, unmount} from 'svelte';
 import App from './ui/App.svelte';
 import Library from './native/Library.svelte';
 import {hostedServices,type Request} from './native/services';
+import type {ThemeChoice} from './services/types';
 import './styles/tokens.css';
 
 interface Context {
@@ -13,7 +15,7 @@ interface Context {
 }
 declare const sheetsStyles:string;
 
-export function mount(target:HTMLElement,context:Context) {
+export async function mount(target:HTMLElement,context:Context) {
   const document=target.ownerDocument;
   const root=document.createElement('div');
   const route=/^\/workbook\/([a-f0-9-]{36})$/i.exec(context.location.split('?')[0]);
@@ -30,13 +32,20 @@ export function mount(target:HTMLElement,context:Context) {
   }`);
   document.adoptedStyleSheets=[...document.adoptedStyleSheets,stylesheet];
   target.append(root);
-  const setTheme = () => {root.dataset.theme=document.documentElement.dataset.theme ?? 'light';};
+  const preferences = new Preferences((path, options) => context.request(path, options), context.organization, context.user.actorId, target);
+  await preferences.load();
+  // Without a choice, the editor follows the workspace theme.
+  let choice = preferences.read<ThemeChoice>('theme', 'system');
+  let themeChanged = () => {};
+  const currentTheme = () => (choice === 'system' ? document.documentElement.dataset.theme : choice) === 'dark' ? 'dark' : 'light';
+  const setTheme = () => {root.dataset.theme=currentTheme();themeChanged();};
   const theme = new MutationObserver(setTheme);
   setTheme();
   theme.observe(document.documentElement,{attributes:true,attributeFilter:['data-theme']});
   const dispose=()=>{
     document.adoptedStyleSheets=document.adoptedStyleSheets.filter(candidate=>candidate!==stylesheet);
     theme.disconnect();
+    preferences.dispose();
     root.remove();
   };
   const request:Request=(path,options)=>context.request(path,options);
@@ -44,7 +53,19 @@ export function mount(target:HTMLElement,context:Context) {
   try {
     const base='/apps/'+encodeURIComponent(context.organization)+'/org.fuzzypeanut.spreadsheets';
     const component=route
-      ? mountComponent(App,{target:root,props:{initialId:route[1],services:hostedServices(request,context.user.actorId,context.organization,navigate)}})
+      ? mountComponent(App,{target:root,props:{initialId:route[1],services:{
+        ...hostedServices(request,context.user.actorId,context.organization,navigate),
+        theme: {
+          choice: () => choice,
+          current: currentTheme,
+          set(value) {
+            choice = value;
+            setTheme();
+            void preferences.save({theme:value});
+          },
+          subscribe(changed) {themeChanged = changed;},
+        },
+      }}})
       : mountComponent(Library,{target:root,props:{request,navigate,base}});
     return {async unmount(){try {await unmount(component);} finally {dispose();}}};
   } catch(error) {
