@@ -16,45 +16,40 @@ const FORMATS: FileFormat[] = [
 declare const __FP_NATIVE__: boolean;
 const native = typeof __FP_NATIVE__ !== "undefined" && __FP_NATIVE__;
 
-let worker: Worker | null = null;
+/** Far more than the largest accepted workbook needs. */
+const JOB_LIMIT = 120_000;
 let workerBroken = false;
-let seq = 0;
-const waiting = new Map<number, { resolve: (v: unknown) => void; reject: (e: Error) => void }>();
 
 class WorkerUnavailable extends Error {}
 
-/** Run an XLSX job in a Web Worker; returns null when workers are unavailable. */
+/** Run an XLSX job in a Web Worker of its own, so a file that never finishes cannot block later ones. Null when workers are unavailable. */
 function xlsxJob<T>(msg: Record<string, unknown>, transfer: Transferable[] = []): Promise<T> | null {
   if (typeof Worker === 'undefined' || workerBroken) return null;
+  let worker: Worker;
   try {
-    if (!worker) {
-      worker = native
-        ? new Worker(import.meta.url, {type:'module'})
-        : new Worker(new URL('./xlsx.worker.ts', import.meta.url), {type:'module'});
-      worker.onmessage = (e: MessageEvent<{ id: number; ok: boolean; result?: unknown; error?: string }>) => {
-        const w = waiting.get(e.data.id);
-        if (!w) return;
-        waiting.delete(e.data.id);
-        if (e.data.ok) w.resolve(e.data.result);
-        else w.reject(new Error(e.data.error));
-      };
-      worker.onerror = (e) => {
-        console.warn('XLSX worker failed.', e.message);
-        workerBroken = true;
-        worker?.terminate();
-        worker = null;
-        for (const w of waiting.values()) w.reject(new WorkerUnavailable(e.message));
-        waiting.clear();
-      };
-    }
+    worker = native
+      ? new Worker(import.meta.url, {type:'module'})
+      : new Worker(new URL('./xlsx.worker.ts', import.meta.url), {type:'module'});
   } catch {
     workerBroken = true;
     return null;
   }
-  const id = ++seq;
+  let timer: ReturnType<typeof setTimeout>;
   return new Promise<T>((resolve, reject) => {
-    waiting.set(id, { resolve: resolve as (v: unknown) => void, reject });
-    worker!.postMessage({ ...msg, id }, transfer);
+    timer = setTimeout(() => reject(new Error('The XLSX file took too long to process. It may be damaged or too complex.')), JOB_LIMIT);
+    worker.onmessage = (e: MessageEvent<{ ok: boolean; result?: T; error?: string }>) => {
+      if (e.data.ok) resolve(e.data.result as T);
+      else reject(new Error(e.data.error));
+    };
+    worker.onerror = (e) => {
+      console.warn('XLSX worker failed.', e.message);
+      workerBroken = true;
+      reject(new WorkerUnavailable(e.message));
+    };
+    worker.postMessage(msg, transfer);
+  }).finally(() => {
+    clearTimeout(timer);
+    worker.terminate();
   });
 }
 

@@ -138,7 +138,8 @@ export function tokenize(src: string): Token[] {
         push(code === '#REF!' ? 'referr' : 'err', code.length, { value: code });
         continue;
       }
-      push('bad', 1);
+      // A1# is the whole array that spills from A1.
+      push(toks[toks.length - 1]?.type === 'ref' ? 'op' : 'bad', 1);
       continue;
     }
     // Sheet-qualified reference
@@ -189,7 +190,7 @@ export function tokenize(src: string): Token[] {
       push('op', 2);
       continue;
     }
-    if ('+-*/^&=<>%:'.includes(ch)) {
+    if ('+-*/^&=<>%:@'.includes(ch)) {
       push('op', 1);
       continue;
     }
@@ -211,11 +212,14 @@ export type Node =
   | { t: 'str'; v: string }
   | { t: 'bool'; v: boolean }
   | { t: 'err'; v: ErrorCode }
-  | { t: 'ref'; ref: RefInfo }
-  | { t: 'name'; name: string }
+  | { t: 'ref'; ref: RefInfo; at: number }
+  | { t: 'name'; name: string; at: number }
   | { t: 'fn'; name: string; args: Node[] }
   | { t: 'un'; op: '-' | '+'; a: Node }
   | { t: 'pct'; a: Node }
+  | { t: 'at'; a: Node } // implicit intersection
+  | { t: 'spill'; a: Node }
+  | { t: 'call'; fn: Node; args: Node[] }
   | { t: 'bin'; op: string; a: Node; b: Node }
   | { t: 'arr'; rows: Node[][] }
   | { t: 'missing' };
@@ -245,6 +249,24 @@ export function parseFormula(src: string): Node {
     return t;
   };
 
+  function parseArgs(): Node[] {
+    expect('lp', '(');
+    const args: Node[] = [];
+    if (peek()?.type === 'rp') {
+      next();
+      return args;
+    }
+    for (;;) {
+      const pk = peek();
+      if (pk && (pk.type === 'comma' || pk.type === 'rp')) args.push({ t: 'missing' });
+      else args.push(parseExpr(0));
+      const sep = next();
+      if (!sep) throw new ParseError('Missing )');
+      if (sep.type === 'rp') return args;
+      if (sep.type !== 'comma') throw new ParseError(`Unexpected "${sep.text}"`);
+    }
+  }
+
   function parsePrefix(): Node {
     const t = next();
     if (!t) throw new ParseError('Unexpected end of formula');
@@ -259,26 +281,14 @@ export function parseFormula(src: string): Node {
       case 'referr':
         return { t: 'err', v: t.value as ErrorCode };
       case 'ref':
-        return { t: 'ref', ref: t.ref! };
+        return { t: 'ref', ref: t.ref!, at: t.start };
       case 'name':
-        return { t: 'name', name: t.value as string };
+        return { t: 'name', name: t.value as string, at: t.start };
       case 'func': {
-        expect('lp', '(');
-        const args: Node[] = [];
-        if (peek()?.type === 'rp') {
-          next();
-          return { t: 'fn', name: t.value as string, args };
-        }
-        for (;;) {
-          const pk = peek();
-          if (pk && (pk.type === 'comma' || pk.type === 'rp')) args.push({ t: 'missing' });
-          else args.push(parseExpr(0));
-          const sep = next();
-          if (!sep) throw new ParseError('Missing )');
-          if (sep.type === 'rp') break;
-          if (sep.type !== 'comma') throw new ParseError(`Unexpected "${sep.text}"`);
-        }
-        return { t: 'fn', name: t.value as string, args };
+        let node: Node = { t: 'fn', name: t.value as string, args: parseArgs() };
+        // LAMBDA(x, x+1)(5)
+        while (peek()?.type === 'lp') node = { t: 'call', fn: node, args: parseArgs() };
+        return node;
       }
       case 'lp': {
         const e = parseExpr(0);
@@ -302,6 +312,7 @@ export function parseFormula(src: string): Node {
       }
       case 'op':
         if (t.text === '-' || t.text === '+') return { t: 'un', op: t.text, a: parseExpr(UNARY_PREC) };
+        if (t.text === '@') return { t: 'at', a: parseExpr(UNARY_PREC) };
         throw new ParseError(`Unexpected operator "${t.text}"`);
       default:
         throw new ParseError(`Unexpected "${t.text}"`);
@@ -334,6 +345,11 @@ export function parseFormula(src: string): Node {
         if (PCT_PREC < minPrec) break;
         next();
         left = { t: 'pct', a: left };
+        continue;
+      }
+      if (t.text === '#') {
+        next();
+        left = { t: 'spill', a: left };
         continue;
       }
       const prec = BIN_PREC[t.text];

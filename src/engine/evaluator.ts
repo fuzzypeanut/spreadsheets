@@ -6,11 +6,25 @@ import './functions/math';
 import './functions/text';
 import './functions/lookup';
 import './functions/datefin';
+import './functions/statistics';
+import './functions/extended';
+import './functions/arrays';
 
 export interface EvalCtx extends FnCtx {
   /** Shift applied to relative references (used by conditional formatting / validation rules). */
   dr?: number;
   dc?: number;
+  /** Names defined by LET and LAMBDA parameters, in upper case. */
+  scope?: Map<string, Value>;
+  /** LAMBDA calls left for this formula. */
+  budget?: { calls: number };
+}
+
+/** A LAMBDA that nobody called yet. A cell shows it as an error. */
+class Lambda extends FormulaError {
+  constructor(readonly params: string[], readonly body: Node, readonly ctx: EvalCtx) {
+    super('#CALC!', 'A LAMBDA needs values in parentheses.');
+  }
 }
 
 export function resolveRef(ref: RefInfo, ctx: EvalCtx): RefValue | FormulaError {
@@ -129,6 +143,8 @@ export function evaluate(node: Node, ctx: EvalCtx): Value {
     case 'ref':
       return resolveRef(node.ref, ctx);
     case 'name': {
+      const local = ctx.scope?.get(node.name.toUpperCase());
+      if (local !== undefined) return local;
       const v = ctx.host.resolveName(node.name, ctx.sheetId);
       return v === undefined ? err('#NAME?', `Unknown range name: '${node.name.toUpperCase()}'.`) : v;
     }
@@ -165,19 +181,131 @@ export function evaluate(node: Node, ctx: EvalCtx): Value {
       const b = deref(evaluate(node.b, ctx), ctx);
       return lift2(a, b, (x, y) => arith(node.op, x, y));
     }
-    case 'fn':
+    case 'at': {
+      const v = evaluate(node.a, ctx);
+      if (Array.isArray(v)) return v[0]?.[0] ?? null;
+      if (!(v instanceof RefValue) || v.isSingle) return v;
+      const row = ctx.row + (ctx.dr ?? 0), col = ctx.col + (ctx.dc ?? 0);
+      if (v.c1 === v.c2 && row >= v.r1 && row <= v.r2) return new RefValue(v.sheetId, row, v.c1, row, v.c1);
+      if (v.r1 === v.r2 && col >= v.c1 && col <= v.c2) return new RefValue(v.sheetId, v.r1, col, v.r1, col);
+      return err('#VALUE!', 'The range does not cross the row or column of this cell.');
+    }
+    case 'spill': {
+      const v = evaluate(node.a, ctx);
+      if (isError(v)) return v;
+      const area = v instanceof RefValue && v.isSingle ? ctx.host.spillArea?.(v.sheetId, v.r1, v.c1) : undefined;
+      return area ?? err('#REF!', 'No array spills from this cell.');
+    }
+    case 'call':
+      return call(evaluate(node.fn, ctx), node.args.map((a) => () => evaluate(a, ctx)));
+    case 'fn': {
+      const local = ctx.scope?.get(node.name);
+      if (local instanceof Lambda) return call(local, node.args.map((a) => () => evaluate(a, ctx)));
+      const special = SPECIAL[node.name];
+      if (special && arity(node.name, node.args.length) === null) return special(node.args, ctx);
       return callFunction(node.name, node.args, ctx);
+    }
   }
+}
+
+/** Evaluate a LAMBDA. A missing argument is an empty value. */
+function call(f: Value, args: (() => Value)[]): Value {
+  if (!(f instanceof Lambda)) return isError(f) ? f : err('#VALUE!', 'A LAMBDA is expected.');
+  if (args.length !== f.params.length) return err('#VALUE!', `The LAMBDA expects ${f.params.length} arguments, but got ${args.length}.`);
+  const budget = f.ctx.budget!;
+  if (--budget.calls < 0) return err('#NUM!', 'The formula exceeds the calculation limit.');
+  const scope = new Map(f.ctx.scope);
+  f.params.forEach((name, i) => scope.set(name, args[i]()));
+  return evaluate(f.body, { ...f.ctx, scope });
+}
+
+/** Call a LAMBDA whose result fills one cell of an array. */
+function callOne(f: Value, args: Value[], ctx: EvalCtx): Scalar {
+  const r = deref(call(f, args.map((a) => () => a)), ctx);
+  if (!Array.isArray(r)) return r instanceof Lambda ? err('#CALC!', r.message) : r;
+  return r.length === 1 && r[0].length === 1 ? r[0][0] : err('#CALC!', 'The LAMBDA must return one value.');
+}
+
+const localName = (n: Node) => (n.t === 'name' ? n.name.toUpperCase() : null);
+const MAX_CALLS = 1_000_000;
+const limited = (ctx: EvalCtx): EvalCtx => (ctx.budget ? ctx : { ...ctx, budget: { calls: MAX_CALLS } });
+
+/** Functions that define names or call a LAMBDA. */
+const SPECIAL: Record<string, (args: Node[], ctx: EvalCtx) => Value> = {
+  LET(args, ctx) {
+    if (args.length % 2 === 0) return err('#N/A', 'LET expects pairs of a name and a value, then a calculation.');
+    const inner = { ...limited(ctx), scope: new Map(ctx.scope) };
+    for (let i = 0; i < args.length - 1; i += 2) {
+      const name = localName(args[i]);
+      if (!name) return err('#NAME?', 'LET expects a name.');
+      // A LAMBDA keeps the names that were defined before it.
+      inner.scope.set(name, evaluate(args[i + 1], { ...inner, scope: new Map(inner.scope) }));
+    }
+    return evaluate(args[args.length - 1], inner);
+  },
+  LAMBDA(args, ctx) {
+    const params = args.slice(0, -1).map(localName);
+    if (params.includes(null) || new Set(params).size !== params.length) return err('#VALUE!', 'LAMBDA parameters must be different names.');
+    return new Lambda(params as string[], args[args.length - 1], limited(ctx));
+  },
+  MAP(args, ctx) {
+    ctx = limited(ctx);
+    const f = evaluate(args[args.length - 1], ctx);
+    const arrays = args.slice(0, -1).map((a) => toMatrix(evaluate(a, ctx), ctx));
+    const h = Math.max(...arrays.map((m) => m.length)), w = Math.max(...arrays.map((m) => m[0].length));
+    return Array.from({ length: h }, (_, i) => Array.from({ length: w }, (_x, j) =>
+      callOne(f, arrays.map((m) => (m[i] && j < m[i].length ? m[i][j] : err('#N/A', 'Array sizes do not match.'))), ctx)));
+  },
+  REDUCE(args, ctx) {
+    ctx = limited(ctx);
+    const f = evaluate(args[2], ctx);
+    let total = evaluate(args[0], ctx);
+    for (const row of toMatrix(evaluate(args[1], ctx), ctx)) for (const x of row) total = call(f, [() => total, () => x]);
+    return total;
+  },
+  SCAN(args, ctx) {
+    ctx = limited(ctx);
+    const f = evaluate(args[2], ctx);
+    let total: Value = evaluate(args[0], ctx);
+    return toMatrix(evaluate(args[1], ctx), ctx).map((row) => row.map((x) => (total = callOne(f, [total, x], ctx)) as Scalar));
+  },
+  BYROW(args, ctx) {
+    ctx = limited(ctx);
+    const f = evaluate(args[1], ctx);
+    return toMatrix(evaluate(args[0], ctx), ctx).map((row) => [callOne(f, [[row]], ctx)]);
+  },
+  BYCOL(args, ctx) {
+    ctx = limited(ctx);
+    const f = evaluate(args[1], ctx);
+    const m = toMatrix(evaluate(args[0], ctx), ctx);
+    return [m[0].map((_, j) => callOne(f, [m.map((row) => [row[j]])], ctx))];
+  },
+  MAKEARRAY(args, ctx) {
+    ctx = limited(ctx);
+    const size = [0, 1].map((i) => toNumber(deref(evaluate(args[i], ctx), ctx) as Scalar));
+    const bad = size.find(isError);
+    if (bad) return bad;
+    const [h, w] = (size as number[]).map(Math.trunc);
+    if (!(h >= 1 && w >= 1)) return err('#VALUE!', 'The size must be positive.');
+    if (h * w > MAX_CALLS) return err('#NUM!', 'Array result exceeds the calculation limit.');
+    const f = evaluate(args[2], ctx);
+    return Array.from({ length: h }, (_, i) => Array.from({ length: w }, (_x, j) => callOne(f, [i + 1, j + 1], ctx)));
+  },
+};
+
+/** An error when a function does not accept this number of arguments. */
+function arity(name: string, n: number): FormulaError | null {
+  const def = FUNCTIONS.get(name)!;
+  if (n >= def.min && n <= def.max) return null;
+  const range = def.max === Infinity ? `at least ${def.min}` : def.min === def.max ? `${def.min}` : `between ${def.min} and ${def.max}`;
+  return err('#N/A', `Wrong number of arguments to ${name}. Expected ${range} arguments, but got ${n} arguments.`);
 }
 
 function callFunction(name: string, argNodes: Node[], ctx: EvalCtx): Value {
   const def = FUNCTIONS.get(name) ?? FUNCTIONS.get(name.replace(/^_XLFN\.|^_XLWS\./, ''));
   if (!def) return err('#NAME?', `Unknown function: '${name}'.`);
-  const n = argNodes.length;
-  if (n < def.min || n > def.max) {
-    const range = def.max === Infinity ? `at least ${def.min}` : def.min === def.max ? `${def.min}` : `between ${def.min} and ${def.max}`;
-    return err('#N/A', `Wrong number of arguments to ${name}. Expected ${range} arguments, but got ${n} arguments.`);
-  }
+  const wrong = arity(def.name, argNodes.length);
+  if (wrong) return wrong;
   if (def.kind === 'lazy') {
     const thunks = argNodes.map((a) => () => evaluate(a, ctx));
     return (def.impl as LazyImpl)(thunks, ctx);
@@ -224,16 +352,31 @@ export interface Deps {
 
 export function collectDeps(node: Node): Deps {
   const d: Deps = { refs: [], names: [], volatile: false };
+  // Names bound by LET and LAMBDA are not named ranges.
+  let bound = new Set<string>();
   const walk = (n: Node) => {
     switch (n.t) {
       case 'ref': d.refs.push(n.ref); break;
-      case 'name': d.names.push(n.name); break;
-      case 'un': case 'pct': walk(n.a); break;
+      case 'name': if (!bound.has(n.name.toUpperCase())) d.names.push(n.name); break;
+      case 'un': case 'pct': case 'at': case 'spill': walk(n.a); break;
+      case 'call': walk(n.fn); n.args.forEach(walk); break;
       case 'bin': walk(n.a); walk(n.b); break;
       case 'fn': {
         const def = FUNCTIONS.get(n.name);
         if (def?.volatile) d.volatile = true;
-        n.args.forEach(walk);
+        const outer = bound;
+        if (n.name === 'LET' || n.name === 'LAMBDA') {
+          bound = new Set(bound);
+          n.args.forEach((a, i) => {
+            const name = i < n.args.length - 1 && (n.name === 'LAMBDA' || i % 2 === 0) ? localName(a) : null;
+            // A LET value may still use a named range that the name after it hides.
+            if (name) {
+              if (n.name === 'LET') walk(n.args[i + 1]);
+              bound.add(name);
+            } else if (n.name === 'LAMBDA' || i === n.args.length - 1) walk(a);
+          });
+        } else n.args.forEach(walk);
+        bound = outer;
         break;
       }
       case 'arr': n.rows.forEach((r) => r.forEach(walk)); break;

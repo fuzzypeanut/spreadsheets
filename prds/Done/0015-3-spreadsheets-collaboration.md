@@ -1,6 +1,6 @@
 # PRD 0015-3 — Spreadsheets increment 3: incremental durability and collaboration
 
-Status: **Done.** Increment 3 of the [Spreadsheets PRD](0015-spreadsheets-native.md), which holds the shared context. The owner approved Increments 2 and 3 together, accepted their qualification at `4be4954`, and they were integrated at `1e00e27` ([evidence](https://github.com/fuzzypeanut/fuzzypeanut/blob/main/docs/verification-spreadsheets.md#increments-2-and-3-qualification)). Sustained collaboration with representative large workbooks is release qualification and is in [PRD 0061](https://github.com/fuzzypeanut/fuzzypeanut/blob/main/prds/Todo/0061-foundation-release-qualification.md); larger atomic editing batches continue in [PRD 0050](../Todo/0050-spreadsheets-office-fidelity.md).
+Status: **Done.** Increment 3 of the [Spreadsheets PRD](0015-spreadsheets-native.md), which holds the shared context. The owner approved Increments 2 and 3 together, accepted their qualification at `4be4954`, and they were integrated at `1e00e27` ([evidence](https://github.com/fuzzypeanut/fuzzypeanut/blob/main/docs/verification-spreadsheets.md#increments-2-and-3-qualification)). Sustained collaboration with representative large workbooks is release qualification and is in [PRD 0061](https://github.com/fuzzypeanut/fuzzypeanut/blob/main/prds/Todo/0061-foundation-release-qualification.md); larger atomic editing batches were delivered in [PRD 0050](0050-spreadsheets-office-fidelity.md).
 
 ## Acceptance
 

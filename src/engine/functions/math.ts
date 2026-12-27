@@ -1,7 +1,7 @@
 // Mathematical and statistical functions.
 import { roundDecimal, roundHalfAway } from '../format';
 import {
-  def, alias, collectNumbers, err, isError, makeCriteria, numResult, toMatrix, toNumber, toScalar, flatten, compareScalars,
+  def, alias, collectNumbers, err, isError, makeCriteria, numResult, toMatrix, toNumber, toScalar, flatten, compareScalars, withoutSubtotals,
   RefValue, FUNCTIONS, type FnCtx, type Matrix, type Scalar, type Value,
 } from './registry';
 
@@ -120,6 +120,7 @@ numFn(M, 'ODD', 'ODD(value)', 'Rounds up to the nearest odd integer.', 1, 1, (x)
   return s * (c % 2 ? c : c + 1);
 });
 function fact(n: number): number {
+  if (n > 170) return Infinity; // beyond the largest number, and an unbounded loop
   let r = 1;
   for (let i = 2; i <= n; i++) r *= i;
   return r;
@@ -129,8 +130,9 @@ numFn(M, 'COMBIN', 'COMBIN(n, k)', 'Number of combinations.', 2, 2, (n, k) => {
   n = Math.trunc(n);
   k = Math.trunc(k);
   if (n < 0 || k < 0 || k > n) return NUM();
+  k = Math.min(k, n - k);
   let r = 1;
-  for (let i = 1; i <= k; i++) r = (r * (n - k + i)) / i;
+  for (let i = 1; i <= k && Number.isFinite(r); i++) r = (r * (n - k + i)) / i;
   return Math.round(r);
 });
 function gcd2(a: number, b: number): number {
@@ -464,14 +466,14 @@ def(S, 'CORREL', 'CORREL(data_y, data_x)', 'Pearson correlation coefficient.', 2
   return sxy / Math.sqrt(sxx * syy);
 });
 
-def(M, 'SUBTOTAL', 'SUBTOTAL(function_code, range1, ...)', 'Subtotal using a function code (1-11, 101-111).', 2, Infinity, 'raw', (args, ctx) => {
+def(M, 'SUBTOTAL', 'SUBTOTAL(function_code, range1, ...)', 'Subtotal using a function code (1-11, 101-111). Skips nested subtotals. Hidden rows are included.', 2, Infinity, 'raw', (args, ctx) => {
   const code = toNumber(toScalar(args[0], ctx));
   if (isError(code)) return code;
   const names: Record<number, string> = { 1: 'AVERAGE', 2: 'COUNT', 3: 'COUNTA', 4: 'MAX', 5: 'MIN', 6: 'PRODUCT', 7: 'STDEV', 8: 'STDEVP', 9: 'SUM', 10: 'VAR', 11: 'VARP' };
   const fname = names[code > 100 ? code - 100 : code];
   if (!fname) return err('#VALUE!', 'Unknown SUBTOTAL function code.');
   const d = FUNCTIONS.get(fname)!;
-  return (d.impl as (a: Value[], c: FnCtx) => Value)(args.slice(1), ctx);
+  return (d.impl as (a: Value[], c: FnCtx) => Value)(args.slice(1).map((a) => withoutSubtotals(a, ctx)), ctx);
 });
 
 
