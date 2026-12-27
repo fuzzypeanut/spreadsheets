@@ -13,7 +13,8 @@ openssl genpkey -algorithm ED25519 -out test.key
 printf fixture >image
 digest=$(sha256sum image | cut -d" " -f1)
 cp image "blobs/$digest"
-python -B /app/package.py blobs "localhost/fuzzypeanut-spreadsheets@sha256:$digest" /dist/main.js test.key manifest.json
+package() { python -B /app/package.py blobs "localhost/fuzzypeanut-spreadsheets@sha256:$digest" /dist/main.js test.key "$1"; }
+package manifest.json
 openssl pkey -in test.key -pubout -out test.pub
 python - <<'PYTEST'
 import base64, hashlib, json, subprocess
@@ -38,4 +39,16 @@ assert manifest["capabilities"]["provided"][0]["contract"]["digest"] == "sha256:
 assert manifest["services"][0]["migration"]["targetRevision"] == max(p.name.split("_")[0] for p in Path("/app/migrations").glob("*.sql"))
 print("PASS signed spreadsheets manifest, native module, Office contract and migration target")
 PYTEST
+# Reusing intact staged assets works. A corrupt descriptor or any corrupt
+# staged asset must fail before a new signed manifest is created.
+package second.json
+for blob in blobs/*; do
+    mv "$blob" saved
+    printf corrupt >"$blob"
+    if package rejected.json 2>error; then echo "Signed a corrupt blob" >&2; exit 1; fi
+    grep -q "missing or invalid content-addressed blob" error
+    test ! -e rejected.json
+    mv saved "$blob"
+done
+echo "PASS rejected every corrupted staged blob before signing"
 SH
