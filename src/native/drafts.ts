@@ -1,4 +1,5 @@
 import type {WorkbookJSON} from '../model/types';
+import {untilAvailable} from './availability';
 
 type Request = <T>(path:string,options?:RequestInit)=>Promise<T>;
 export type Draft = {revision:number; content:WorkbookJSON};
@@ -104,9 +105,12 @@ export class LocalDraftJournal {
   }
 
   async recovery():Promise<RecoveredDraft | undefined> {
-    const {db,key,scope,aad}=await this.open();
+    // A reload often happens because the service is away. The draft must still be offered when it is back.
+    const until=Date.now()+120_000;
+    const {db,key,scope,aad}=await untilAvailable(()=>this.open(),()=>Date.now()<until);
     const entries: Stored[]=await result(db.transaction('drafts').objectStore('drafts').index('scope').getAll(scope));
     for (const entry of entries.sort((a,b)=>b.updated-a.updated)) {
+      if (entry.slot===scope+'/'+this.id) continue;
       try {
         const clear=await crypto.subtle.decrypt({name:'AES-GCM',iv:entry.iv,additionalData:aad},key,entry.cipher);
         const draft:Draft=JSON.parse(new TextDecoder().decode(clear));

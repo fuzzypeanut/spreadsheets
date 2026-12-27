@@ -2,6 +2,7 @@ import type { WorkbookJSON } from '../model/types';
 import type { AccessLevel, CollaborationHandlers, DiscussionThread, Presence, Revision, Services } from '../services/types';
 import { files } from '../io/files';
 import { workbookComments } from '../services/local';
+import {transient} from './availability';
 import {LocalDraftJournal} from './drafts';
 import {cellOnly,cellOps,disjoint,emptyDelta,withCells,workbookDelta,type WorkbookDelta} from './delta';
 
@@ -99,12 +100,6 @@ export function change<T>(request: Request, path: string, method: string, value?
 }
 
 export class SaveConflict extends Error {}
-/** The request may succeed unchanged later: no answer, or the service is restarting or busy. */
-export function transient(error:unknown) {
-  const status=(error as {status?:number})?.status;
-  return status===undefined ? error instanceof TypeError : status===0 || status===429 || status>=500;
-}
-
 export function hostedServices(request: Request, actor: string, organization:string, navigate: (path: string) => boolean): Services {
   const revisions = new Map<string,number>();
   const roles = new Map<string,AccessLevel>();

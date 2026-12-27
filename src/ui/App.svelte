@@ -10,6 +10,7 @@
   import Menu from './Menu.svelte';
   import Dialogs from './Dialogs.svelte';
   import Popups from './Popups.svelte';
+  import { untilAvailable } from '../native/availability';
   import { localServices } from '../services/local';
   import type { Services } from '../services/types';
 
@@ -28,9 +29,11 @@
     const m = /#doc=([\w-]+)/.exec(location.hash);
     const params = new URLSearchParams(location.search);
     const example = params.get('example');
+    let mounted = true;
     (async () => {
       try {
-        if (initialId) await app.openDocument(initialId);
+        // The page may have been reloaded because the service is away. Keep loading until it is back.
+        if (initialId) await untilAvailable(() => app.openDocument(initialId), () => mounted);
         else if (example) await app.openExample(example);
         else if (m) await app.openDocument(m[1]);
         else {
@@ -57,6 +60,7 @@
     window.addEventListener('beforeunload', beforeUnload);
     if (!services.native) window.addEventListener('hashchange', hash);
     return () => {
+      mounted = false;
       window.removeEventListener('beforeunload', beforeUnload);
       window.removeEventListener('hashchange', hash);
       app.dispose();
