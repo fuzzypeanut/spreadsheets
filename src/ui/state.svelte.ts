@@ -15,7 +15,7 @@ import { isValid, validationAt, listItems, describeRule } from '../model/rules';
 import { parseRangeRef, validName, rangeText } from '../model/a1';
 import { measureCell, measureWrappedHeight } from '../render/renderer';
 import type { Selection } from '../render/renderer';
-import type { Services, FidelityReport, Revision, Presence, CollabSession, AccessLevel } from '../services/types';
+import type { Services, FidelityReport, Revision, Presence, CollabSession, AccessLevel, ThemeChoice } from '../services/types';
 import { EXAMPLES } from '../examples/examples';
 
 export type PanelKind = null | 'cf' | 'validation' | 'chart' | 'comments' | 'history' | 'names';
@@ -78,6 +78,7 @@ export class App {
   editor = $state<EditorState | null>(null);
   zoom = $state(1);
   theme = $state<'light' | 'dark'>('light');
+  themeChoice = $state<ThemeChoice>('light');
   showGridlines = $state(true);
   showFormulas = $state(false);
   showFormulaBar = $state(true);
@@ -114,7 +115,9 @@ export class App {
 
   constructor(services: Services) {
     this.services = services;
-    this.theme = services.native ? 'light' : loadTheme();
+    this.themeChoice = services.native ? (services.theme?.choice() ?? 'system') : loadTheme();
+    this.theme = services.theme?.current() ?? (this.themeChoice === 'dark' ? 'dark' : 'light');
+    services.theme?.subscribe(() => (this.theme = services.theme!.current()));
     this.attach(this.wb);
     this.sheetId = this.wb.sheets[0].id;
     services.identity.currentUser().then((u) => (this.userName = u.name));
@@ -1323,8 +1326,13 @@ export class App {
     return rectName(r);
   }
 
-  setTheme(t: 'light' | 'dark') {
-    this.theme = t;
+  setTheme(t: ThemeChoice) {
+    this.themeChoice = t;
+    if (this.services.native) {
+      this.services.theme?.set(t);
+      return;
+    }
+    this.theme = t === 'dark' ? 'dark' : 'light';
     try {
       localStorage.setItem('fp-sheets:theme', t);
     } catch {

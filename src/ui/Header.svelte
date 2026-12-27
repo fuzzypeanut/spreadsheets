@@ -93,7 +93,7 @@
     {/each}
     <button class="icon" title="Version history" aria-label="Version history" onclick={() => (app.panel = app.panel === 'history' ? null : 'history')}><Icon path={history} size={22} /></button>
     <button class="icon" title="Comments" aria-label="Comments" onclick={() => (app.panel = app.panel === 'comments' ? null : 'comments')}><Icon path={comments} size={22} /></button>
-    {#if !app.services.native}<button class="icon" title={app.theme === 'dark' ? 'Light theme' : 'Dark theme'} aria-label="Toggle theme" data-testid="theme-toggle" onclick={() => app.setTheme(app.theme === 'dark' ? 'light' : 'dark')}>
+    {#if !app.services.native || app.services.theme}<button class="icon" title={app.theme === 'dark' ? 'Light theme' : 'Dark theme'} aria-label="Toggle theme" data-testid="theme-toggle" onclick={() => app.setTheme(app.theme === 'dark' ? 'light' : 'dark')}>
       <Icon path={app.theme === 'dark' ? sun : moon} size={22} />
     </button>{/if}
   </div>
