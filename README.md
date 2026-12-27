@@ -122,10 +122,12 @@ BroadcastChannel between tabs, in-memory) for development and tests.
 
 ## Files and Mail
 
-Spreadsheets provides the optional `org.fuzzypeanut.spreadsheets.resources` 1.0.0 capability ([contract](https://github.com/fuzzypeanut/fuzzypeanut/blob/main/contracts/capabilities/office-resources.openapi.json)). When Files and Mail are installed after it in the same organization:
+Spreadsheets requires Files 1.0.0-dev.16 or later 1.x. The Registry refuses to install it with `DEPENDENCY_MISSING` until a compatible Files is active, and Files can't be removed while Spreadsheets is installed. The signed manifest contributes `open-editor` to the `org.fuzzypeanut.files.office-editors` extension point, so Files offers Spreadsheets to members who may use it (platform [PRD 0043](https://github.com/fuzzypeanut/fuzzypeanut/blob/main/prds/Todo/0043-office-editors-require-files.md)). Content, versions and grants stay in Spreadsheets. Files stores only references.
+
+Spreadsheets provides the `org.fuzzypeanut.spreadsheets.resources` 1.0.0 capability ([contract](https://github.com/fuzzypeanut/fuzzypeanut/blob/main/contracts/capabilities/office-resources.openapi.json)). In the same organization:
 
 - Files can create a workbook from a folder, or link an existing one, and open it here.
-- Mail can attach a copy of a workbook, directly or through its Files link.
+- Mail, when installed, can attach a copy of a workbook, directly or through its Files link.
 
 Copies are exported only in the native `.json` format (`application/json`), up to 8 MiB. Standard formats such as XLSX and CSV are available from the editor's own export, not through the capability. Every request, including each chunk of an export, rechecks the member's current access to the workbook, and a copy grants the recipient no access to the original. [Interoperability record](https://github.com/fuzzypeanut/fuzzypeanut/blob/main/docs/evidence/native-interoperability-integration/README.md)
 
