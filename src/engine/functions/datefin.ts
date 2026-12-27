@@ -1,76 +1,53 @@
 // Date/time and financial functions.
 import { dateToSerial, nowSerial, parseDateTime, serialToParts } from '../format';
 import {
-  def, err, isError, toNumber, toScalar, toText, flatten, numResult, collectNumbers,
-  type FnCtx, type Scalar, type Value,
+  def, err, isError, toNumber, toScalar, toText, flatten, numResult, collectNumbers, numeric, FUNCTIONS,
+  type FnCtx, type FnImpl, type Scalar, type Value,
 } from './registry';
 
 const D = 'Date';
 const F = 'Financial';
 const NUM = (m = 'Invalid numeric argument.') => err('#NUM!', m);
 
-function nums(a: Scalar[], defaults: (number | undefined)[]): number[] | Scalar {
-  const out: number[] = [];
-  for (let i = 0; i < defaults.length; i++) {
-    const v = a[i];
-    if (v === undefined || (v === null && defaults[i] !== undefined)) {
-      out.push(defaults[i] ?? 0);
-      continue;
-    }
-    const n = toNumber(v);
-    if (isError(n)) return n;
-    out.push(n);
-  }
-  return out;
-}
-
-/** Scalar function with numeric args; `defaults[i] === undefined` means required. */
-function nfn(cat: string, name: string, syntax: string, desc: string, min: number, defaults: (number | undefined)[], fn: (...a: number[]) => Scalar, extra: { hint?: 'date' | 'datetime' | 'time' | 'currency' | 'percent'; volatile?: boolean } = {}) {
-  def(cat, name, syntax, desc, min, defaults.length, 'scalar', (args) => {
-    const ns = nums(args as Scalar[], defaults);
-    if (!Array.isArray(ns)) return ns;
-    const r = fn(...ns);
-    return typeof r === 'number' ? numResult(r) : r;
-  }, extra);
-}
-
 const day = (s: number) => Math.floor(s);
 const parts = (s: number) => serialToParts(s);
 
 // ---------------------------------------------------------------- dates
 
-nfn(D, 'DATE', 'DATE(year, month, day)', 'Converts a year, month and day into a date.', 3, [undefined, undefined, undefined], (y, m, d) => {
+numeric(D, 'DATE', 'DATE(year, month, day)', 'Converts a year, month and day into a date.', 3, [undefined, undefined, undefined], (y, m, d) => {
   y = Math.trunc(y);
   if (y >= 0 && y < 1900) y += 1900;
   if (y < 0 || y > 9999) return NUM('Year out of range.');
   const s = Math.round((Date.UTC(y, Math.trunc(m) - 1, Math.trunc(d)) - Date.UTC(1899, 11, 30)) / 86400000);
   return s < 0 ? NUM('Date is before 1899-12-30.') : s;
 }, { hint: 'date' });
-nfn(D, 'TIME', 'TIME(hour, minute, second)', 'Converts hours, minutes and seconds into a time.', 3, [undefined, undefined, undefined], (h, m, s) => {
+numeric(D, 'TIME', 'TIME(hour, minute, second)', 'Converts hours, minutes and seconds into a time.', 3, [undefined, undefined, undefined], (h, m, s) => {
   const t = (Math.trunc(h) * 3600 + Math.trunc(m) * 60 + Math.trunc(s)) / 86400;
   if (t < 0) return NUM();
   return t - Math.floor(t);
 }, { hint: 'time' });
 def(D, 'TODAY', 'TODAY()', 'Current date.', 0, 0, 'raw', (_a, ctx) => Math.floor(nowSerial(ctx.host.now())), { volatile: true, hint: 'date' });
 def(D, 'NOW', 'NOW()', 'Current date and time.', 0, 0, 'raw', (_a, ctx) => nowSerial(ctx.host.now()), { volatile: true, hint: 'datetime' });
-nfn(D, 'YEAR', 'YEAR(date)', 'Year of a date.', 1, [undefined], (s) => (s < 0 ? NUM() : parts(s).y));
-nfn(D, 'MONTH', 'MONTH(date)', 'Month of a date (1-12).', 1, [undefined], (s) => (s < 0 ? NUM() : parts(s).m));
-nfn(D, 'DAY', 'DAY(date)', 'Day of the month.', 1, [undefined], (s) => (s < 0 ? NUM() : parts(s).d));
-nfn(D, 'HOUR', 'HOUR(time)', 'Hour component (0-23).', 1, [undefined], (s) => (s < 0 ? NUM() : parts(s).hh));
-nfn(D, 'MINUTE', 'MINUTE(time)', 'Minute component.', 1, [undefined], (s) => (s < 0 ? NUM() : parts(s).mi));
-nfn(D, 'SECOND', 'SECOND(time)', 'Second component.', 1, [undefined], (s) => (s < 0 ? NUM() : parts(s).ss));
-nfn(D, 'WEEKDAY', 'WEEKDAY(date, [type])', 'Day of the week as a number.', 1, [undefined, 1], (s, t) => {
+numeric(D, 'YEAR', 'YEAR(date)', 'Year of a date.', 1, [undefined], (s) => (s < 0 ? NUM() : parts(s).y));
+numeric(D, 'MONTH', 'MONTH(date)', 'Month of a date (1-12).', 1, [undefined], (s) => (s < 0 ? NUM() : parts(s).m));
+numeric(D, 'DAY', 'DAY(date)', 'Day of the month.', 1, [undefined], (s) => (s < 0 ? NUM() : parts(s).d));
+numeric(D, 'HOUR', 'HOUR(time)', 'Hour component (0-23).', 1, [undefined], (s) => (s < 0 ? NUM() : parts(s).hh));
+numeric(D, 'MINUTE', 'MINUTE(time)', 'Minute component.', 1, [undefined], (s) => (s < 0 ? NUM() : parts(s).mi));
+numeric(D, 'SECOND', 'SECOND(time)', 'Second component.', 1, [undefined], (s) => (s < 0 ? NUM() : parts(s).ss));
+numeric(D, 'WEEKDAY', 'WEEKDAY(date, [type])', 'Day of the week as a number.', 1, [undefined, 1], (s, t) => {
   const dow = parts(s).dow; // 0 = Sunday
   if (t === 1) return dow + 1;
   if (t === 2) return ((dow + 6) % 7) + 1;
   if (t === 3) return (dow + 6) % 7;
+  if (t >= 11 && t <= 17) return ((dow - Math.trunc(t) + 17) % 7) + 1; // 11 starts on Monday, 17 on Sunday
   return NUM('Invalid WEEKDAY type.');
 });
-nfn(D, 'WEEKNUM', 'WEEKNUM(date, [type])', 'Week number of the year.', 1, [undefined, 1], (s, t) => {
+numeric(D, 'WEEKNUM', 'WEEKNUM(date, [type])', 'Week number of the year.', 1, [undefined, 1], (s, t) => {
   const p = parts(s);
   const jan1 = dateToSerial(p.y, 1, 1);
-  const startDow = t === 2 ? 1 : 0; // week starts Sunday (1) or Monday (2)
-  if (t !== 1 && t !== 2) return NUM('Invalid WEEKNUM type.');
+  if (t === 21) return (FUNCTIONS.get('ISOWEEKNUM')!.impl as FnImpl)([s], undefined as never) as Scalar;
+  const startDow = t === 1 ? 0 : t === 2 ? 1 : t >= 11 && t <= 17 ? (Math.trunc(t) - 10) % 7 : -1;
+  if (startDow < 0) return NUM('Invalid WEEKNUM type.');
   const jan1Dow = (parts(jan1).dow - startDow + 7) % 7;
   return Math.floor((day(s) - jan1 + jan1Dow) / 7) + 1;
 });
@@ -82,9 +59,9 @@ function addMonths(s: number, months: number, eom: boolean): number {
   const last = new Date(Date.UTC(y, m, 0)).getUTCDate();
   return dateToSerial(y, m, eom ? last : Math.min(p.d, last));
 }
-nfn(D, 'EDATE', 'EDATE(start_date, months)', 'Date a number of months away.', 2, [undefined, undefined], (s, m) => (s < 0 ? NUM() : addMonths(s, m, false)), { hint: 'date' });
-nfn(D, 'EOMONTH', 'EOMONTH(start_date, months)', 'Last day of the month a number of months away.', 2, [undefined, undefined], (s, m) => (s < 0 ? NUM() : addMonths(s, m, true)), { hint: 'date' });
-nfn(D, 'DAYS', 'DAYS(end_date, start_date)', 'Days between two dates.', 2, [undefined, undefined], (e, s) => day(e) - day(s));
+numeric(D, 'EDATE', 'EDATE(start_date, months)', 'Date a number of months away.', 2, [undefined, undefined], (s, m) => (s < 0 ? NUM() : addMonths(s, m, false)), { hint: 'date' });
+numeric(D, 'EOMONTH', 'EOMONTH(start_date, months)', 'Last day of the month a number of months away.', 2, [undefined, undefined], (s, m) => (s < 0 ? NUM() : addMonths(s, m, true)), { hint: 'date' });
+numeric(D, 'DAYS', 'DAYS(end_date, start_date)', 'Days between two dates.', 2, [undefined, undefined], (e, s) => day(e) - day(s));
 def(D, 'DATEDIF', 'DATEDIF(start_date, end_date, unit)', 'Difference between dates in Y, M, D, MD, YM or YD.', 3, 3, 'scalar', (a) => {
   const s = toNumber(a[0] as Scalar), e = toNumber(a[1] as Scalar), u = toText(a[2] as Scalar);
   if (isError(s)) return s;
@@ -169,7 +146,7 @@ def(D, 'WORKDAY', 'WORKDAY(start_date, num_days, [holidays])', 'Date a number of
   return d;
 }, { hint: 'date' });
 
-nfn(D, 'YEARFRAC', 'YEARFRAC(start_date, end_date, [day_count_convention])', 'Fraction of a year between two dates.', 2, [undefined, undefined, 0], (s, e, basis) => {
+numeric(D, 'YEARFRAC', 'YEARFRAC(start_date, end_date, [day_count_convention])', 'Fraction of a year between two dates.', 2, [undefined, undefined, 0], (s, e, basis) => {
   if (s > e) [s, e] = [e, s];
   const a = parts(s), b = parts(e);
   const b360 = (d1: number, m1: number, y1: number, d2: number, m2: number, y2: number) => ((y2 - y1) * 360 + (m2 - m1) * 30 + (d2 - d1)) / 360;
@@ -222,17 +199,17 @@ function ipmt(r: number, per: number, n: number, pv: number, fvv: number, type: 
   return interest * r;
 }
 
-nfn(F, 'PMT', 'PMT(rate, number_of_periods, present_value, [future_value], [end_or_beginning])', 'Periodic payment for an annuity.', 3,
+numeric(F, 'PMT', 'PMT(rate, number_of_periods, present_value, [future_value], [end_or_beginning])', 'Periodic payment for an annuity.', 3,
   [undefined, undefined, undefined, 0, 0], (r, n, pv, f, t) => (n === 0 ? NUM('Number of periods cannot be 0.') : pmt(r, n, pv, f, t ? 1 : 0)), { hint: 'currency' });
-nfn(F, 'FV', 'FV(rate, number_of_periods, payment_amount, [present_value], [end_or_beginning])', 'Future value of an investment.', 3,
+numeric(F, 'FV', 'FV(rate, number_of_periods, payment_amount, [present_value], [end_or_beginning])', 'Future value of an investment.', 3,
   [undefined, undefined, undefined, 0, 0], (r, n, p, pv, t) => fv(r, n, p, pv, t ? 1 : 0), { hint: 'currency' });
-nfn(F, 'PV', 'PV(rate, number_of_periods, payment_amount, [future_value], [end_or_beginning])', 'Present value of an investment.', 3,
+numeric(F, 'PV', 'PV(rate, number_of_periods, payment_amount, [future_value], [end_or_beginning])', 'Present value of an investment.', 3,
   [undefined, undefined, undefined, 0, 0], (r, n, p, f, t) => {
     if (r === 0) return -(f + p * n);
     const g = Math.pow(1 + r, n);
     return -(f + (p * (1 + r * (t ? 1 : 0)) * (g - 1)) / r) / g;
   }, { hint: 'currency' });
-nfn(F, 'NPER', 'NPER(rate, payment_amount, present_value, [future_value], [end_or_beginning])', 'Number of payment periods.', 3,
+numeric(F, 'NPER', 'NPER(rate, payment_amount, present_value, [future_value], [end_or_beginning])', 'Number of payment periods.', 3,
   [undefined, undefined, undefined, 0, 0], (r, p, pv, f, t) => {
     if (r === 0) return p === 0 ? NUM() : -(pv + f) / p;
     const tt = t ? 1 : 0;
@@ -241,11 +218,11 @@ nfn(F, 'NPER', 'NPER(rate, payment_amount, present_value, [future_value], [end_o
     if (num / den <= 0) return NUM();
     return Math.log(num / den) / Math.log(1 + r);
   });
-nfn(F, 'IPMT', 'IPMT(rate, period, number_of_periods, present_value, [future_value], [end_or_beginning])', 'Interest portion of a payment.', 4,
+numeric(F, 'IPMT', 'IPMT(rate, period, number_of_periods, present_value, [future_value], [end_or_beginning])', 'Interest portion of a payment.', 4,
   [undefined, undefined, undefined, undefined, 0, 0], (r, per, n, pv, f, t) => (per < 1 || per > n ? NUM('Period out of range.') : ipmt(r, per, n, pv, f, t ? 1 : 0)), { hint: 'currency' });
-nfn(F, 'PPMT', 'PPMT(rate, period, number_of_periods, present_value, [future_value], [end_or_beginning])', 'Principal portion of a payment.', 4,
+numeric(F, 'PPMT', 'PPMT(rate, period, number_of_periods, present_value, [future_value], [end_or_beginning])', 'Principal portion of a payment.', 4,
   [undefined, undefined, undefined, undefined, 0, 0], (r, per, n, pv, f, t) => (per < 1 || per > n ? NUM('Period out of range.') : pmt(r, n, pv, f, t ? 1 : 0) - ipmt(r, per, n, pv, f, t ? 1 : 0)), { hint: 'currency' });
-nfn(F, 'RATE', 'RATE(number_of_periods, payment_per_period, present_value, [future_value], [end_or_beginning], [rate_guess])', 'Interest rate per period.', 3,
+numeric(F, 'RATE', 'RATE(number_of_periods, payment_per_period, present_value, [future_value], [end_or_beginning], [rate_guess])', 'Interest rate per period.', 3,
   [undefined, undefined, undefined, 0, 0, 0.1], (n, p, pv, f, t, guess) => {
     const tt = t ? 1 : 0;
     const g = (r: number) => (r === 0 ? pv + p * n + f : pv * Math.pow(1 + r, n) + (p * (1 + r * tt) * (Math.pow(1 + r, n) - 1)) / r + f);
@@ -333,12 +310,12 @@ def(F, 'XIRR', 'XIRR(cashflow_amounts, cashflow_dates, [rate_guess])', 'Internal
   return r === null ? NUM('XIRR did not converge.') : r;
 }, { hint: 'percent' });
 
-nfn(F, 'SLN', 'SLN(cost, salvage, life)', 'Straight-line depreciation for one period.', 3, [undefined, undefined, undefined], (c, s, l) => (l === 0 ? err('#DIV/0!', 'Life cannot be 0.') : (c - s) / l), { hint: 'currency' });
-nfn(F, 'SYD', 'SYD(cost, salvage, life, period)', "Sum-of-years' digits depreciation.", 4, [undefined, undefined, undefined, undefined], (c, s, l, p) => {
+numeric(F, 'SLN', 'SLN(cost, salvage, life)', 'Straight-line depreciation for one period.', 3, [undefined, undefined, undefined], (c, s, l) => (l === 0 ? err('#DIV/0!', 'Life cannot be 0.') : (c - s) / l), { hint: 'currency' });
+numeric(F, 'SYD', 'SYD(cost, salvage, life, period)', "Sum-of-years' digits depreciation.", 4, [undefined, undefined, undefined, undefined], (c, s, l, p) => {
   if (l <= 0 || p <= 0 || p > l) return NUM();
   return ((c - s) * (l - p + 1) * 2) / (l * (l + 1));
 }, { hint: 'currency' });
-nfn(F, 'DDB', 'DDB(cost, salvage, life, period, [factor])', 'Double-declining balance depreciation.', 4, [undefined, undefined, undefined, undefined, 2], (c, s, l, p, f) => {
+numeric(F, 'DDB', 'DDB(cost, salvage, life, period, [factor])', 'Double-declining balance depreciation.', 4, [undefined, undefined, undefined, undefined, 2], (c, s, l, p, f) => {
   if (c < 0 || s < 0 || l <= 0 || p <= 0 || p > l || f <= 0) return NUM();
   let book = c;
   let dep = 0;
@@ -348,12 +325,12 @@ nfn(F, 'DDB', 'DDB(cost, salvage, life, period, [factor])', 'Double-declining ba
   }
   return dep;
 }, { hint: 'currency' });
-nfn(F, 'EFFECT', 'EFFECT(nominal_rate, periods_per_year)', 'Effective annual interest rate.', 2, [undefined, undefined], (n, p) => {
+numeric(F, 'EFFECT', 'EFFECT(nominal_rate, periods_per_year)', 'Effective annual interest rate.', 2, [undefined, undefined], (n, p) => {
   const pp = Math.trunc(p);
   if (n <= 0 || pp < 1) return NUM();
   return Math.pow(1 + n / pp, pp) - 1;
 }, { hint: 'percent' });
-nfn(F, 'NOMINAL', 'NOMINAL(effective_rate, periods_per_year)', 'Nominal annual interest rate.', 2, [undefined, undefined], (e, p) => {
+numeric(F, 'NOMINAL', 'NOMINAL(effective_rate, periods_per_year)', 'Nominal annual interest rate.', 2, [undefined, undefined], (e, p) => {
   const pp = Math.trunc(p);
   if (e <= 0 || pp < 1) return NUM();
   return pp * (Math.pow(1 + e, 1 / pp) - 1);

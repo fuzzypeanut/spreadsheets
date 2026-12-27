@@ -120,8 +120,8 @@ export function hostedServices(request: Request, actor: string, organization:str
     const retry=pending.get(id);
     const delta=retry?.delta??workbookDelta(previous,doc);
     if (emptyDelta(delta)) return;
-    if (!retry && (delta.cells.reduce((count,sheet)=>count+sheet.entries.length,0)>10_000 ||
-        new Blob([JSON.stringify(delta)]).size>512*1024)) {
+    if (!retry && (delta.cells.reduce((count,sheet)=>count+sheet.entries.length,0)>50_000 ||
+        new Blob([JSON.stringify(delta)]).size>2*1024*1024)) {
       await snapshot(id,doc);
       return;
     }

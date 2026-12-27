@@ -19,7 +19,7 @@ treat them as orders of magnitude.
 | Insert a row above all data (rewrites 150,000 formulas, full rebuild) | ~1.7 s |
 | Undo that insert | ~1.8 s |
 | XLSX export (2.7 MB) | ~3.4 s (in a Web Worker in the browser) |
-| XLSX import: parse / load + calculate | ~2.1 s / ~1.3 s (parse in a Web Worker) |
+| XLSX import: parse / load + calculate | ~2.1 s / ~1.3 s (parse in a Web Worker). Since PRD 0050 the parse step also calculates the workbook once, to compare it with the results stored in the file. That doubles it: 6.5 s instead of 3.3 s, measured on a busy machine on 2026-12-27. |
 
 ## Browser (Chromium, `e2e/perf.spec.ts`)
 

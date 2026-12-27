@@ -11,6 +11,8 @@ export interface EvalHost {
   usedBounds(sheetId: string): { rows: number; cols: number };
   resolveName(name: string, sheetId: string): Value | undefined;
   now(): Date;
+  /** The cells filled by the formula in a cell, if it has one. */
+  spillArea?(sheetId: string, row: number, col: number): RefValue | undefined;
   /** Optional fast bulk read of a rectangle. */
   readRect?(sheetId: string, r1: number, c1: number, r2: number, c2: number): Matrix;
 }
@@ -196,6 +198,40 @@ export function numResult(n: number): Scalar {
   return Number.isFinite(n) ? n : err('#NUM!', 'The result is not a finite number.');
 }
 
+function nums(a: Scalar[], defaults: (number | undefined)[]): number[] | Scalar {
+  const out: number[] = [];
+  for (let i = 0; i < defaults.length; i++) {
+    const v = a[i];
+    if (v === undefined || (v === null && defaults[i] !== undefined)) {
+      out.push(defaults[i] ?? 0);
+      continue;
+    }
+    const n = toNumber(v);
+    if (isError(n)) return n;
+    out.push(n);
+  }
+  return out;
+}
+
+/** Scalar function with numeric args; `defaults[i] === undefined` means required. */
+export function numeric(cat: string, name: string, syntax: string, desc: string, min: number, defaults: (number | undefined)[], fn: (...a: number[]) => Scalar, extra: Partial<Pick<FnDef, 'volatile' | 'hint'>> = {}) {
+  def(cat, name, syntax, desc, min, defaults.length, 'scalar', (args) => {
+    const ns = nums(args as Scalar[], defaults);
+    if (!Array.isArray(ns)) return ns;
+    const r = fn(...ns);
+    return typeof r === 'number' ? numResult(r) : r;
+  }, extra);
+}
+
+/** Cells of a reference without subtotals of their own, which would count twice. */
+export function withoutSubtotals(v: Value, ctx: FnCtx, dropErrors = false): Value {
+  const nested = v instanceof RefValue;
+  return toMatrix(v, ctx).map((row, i) => row.map((x, j) => {
+    if (x === null || (dropErrors && isError(x))) return null;
+    const f = nested ? ctx.host.getCellFormula(v.sheetId, v.r1 + i, v.c1 + j) : undefined;
+    return f !== undefined && /\b(SUBTOTAL|AGGREGATE)\s*\(/i.test(f) ? null : x;
+  }));
+}
 // ---------------------------------------------------------------- comparison
 
 /** Type rank for ordering: numbers < text < booleans. */
