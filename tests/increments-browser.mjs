@@ -161,6 +161,7 @@ try {
     await peer.getByRole('link',{name:title,exact:false}).waitFor();
     assert.equal((await request(peer,path)).data.role,'viewer');
     assert.equal((await request(peer,path+'&operation=draft-key')).status,403);
+    assert.equal((await request(owner,path+'&operation=draft-key')).status,200);
     await peer.getByRole('button',{name:'Grid',exact:true}).click();
     await peer.locator('.preview').first().waitFor();
     const theme=peer.locator('header.fp-topbar select');
