@@ -50,7 +50,7 @@ const MAX_TEXT = 32_768; // bytes
 /** Longer than Excel allows. Such a formula is not even read. */
 const MAX_SOURCE = 16_384;
 const MAX_NAME_DEPTH = 64;
-/** Characters that named formulas may add to all formulas of a file. */
+/** Characters that named formulas and the copies of shared formulas may add to all formulas of a file. */
 const MAX_EXPANSION = 16_000_000;
 
 class FormulaTooLong extends Error {}
@@ -91,7 +91,7 @@ export async function importXLSX(data: ArrayBuffer, title: string): Promise<{ do
   if (macEpoch) notes.add('Converted calendar dates from the 1904 date system to the 1900 system. Raw numbers and numeric constants in formulas are unchanged. Check formulas that use date serial numbers.');
   const sheets = x.worksheets.map((ws) => new Sheet(newId('s'), ws.name));
   const idByName = new Map(sheets.map((s) => [s.name.toLowerCase(), s.id]));
-  const { names, convert, isRange, rangeOf } = formulaReader(parts, idByName, lost, notes);
+  const { names, convert, grow, isRange, rangeOf } = formulaReader(parts, idByName, lost, notes);
   /** Results stored in the file, to compare with this engine. */
   const stored: { s: Sheet; r: number; c: number; v: CellValue }[] = [];
   let cellCount = 0;
@@ -108,6 +108,8 @@ export async function importXLSX(data: ArrayBuffer, title: string): Promise<{ do
     if (ws.rowCount>250_000 || ws.columnCount>16_384) throw new Error('Worksheet dimensions exceed supported bounds.');
     /** Cells filled by an array formula in another cell. */
     const spilled = new Set<number>();
+    /** Converted shared formulas by the address of their first cell. Undefined when too long. */
+    const shared = new Map<string, string | undefined>();
     ws.eachRow({ includeEmpty: true }, (row, rn) => {
       const r = rn - 1;
       if (row.height && Math.abs(row.height * (4 / 3) - DEFAULT_ROW_HEIGHT) > 1) s.meta.rowSizes.push([r, Math.round(row.height * (4 / 3))]);
@@ -131,14 +133,20 @@ export async function importXLSX(data: ArrayBuffer, title: string): Promise<{ do
           // The master's own text is moved here, because ExcelJS also changes text inside quotes.
           const source = (master.value as { formula?: string } | null)?.formula ?? '';
           const array = f.shareType === 'array';
-          let text: string | undefined;
-          try {
-            text = convert(source, ws.name, Number(master.row) - 1);
-            if (f.sharedFormula) text = shiftFormula(text, r - (Number(master.row) - 1), c - (Number(master.col) - 1));
-            if (!array) text = intersect(text, isRange);
-          } catch (e) {
-            if (!(e instanceof FormulaTooLong)) throw e;
+          let text = f.sharedFormula ? shared.get(master.address) : undefined;
+          if (!f.sharedFormula || !shared.has(master.address)) {
+            try {
+              text = convert(source, ws.name, Number(master.row) - 1);
+            } catch (e) {
+              if (!(e instanceof FormulaTooLong)) throw e;
+            }
+            if (f.sharedFormula) shared.set(master.address, text);
           }
+          if (text !== undefined && f.sharedFormula) {
+            grow(text.length);
+            text = shiftFormula(text, r - (Number(master.row) - 1), c - (Number(master.col) - 1));
+          }
+          if (text !== undefined && !array) text = intersect(text, isRange);
           const result = number(cell.result);
           if (text === undefined || exceeds(text, MAX_FORMULA)) {
             lost.add(`Formulas longer than ${MAX_FORMULA} characters were replaced by their last results.`);
@@ -308,6 +316,9 @@ function formulaReader(parts: PackageParts, idByName: Map<string, string>, lost:
     return broken && depth > 0 ? undefined : text;
   };
   let added = 0;
+  const grow = (length: number) => {
+    if ((added += length) > MAX_EXPANSION) throw new Error('The named and shared formulas in this file are too large to write out. The file was not imported.');
+  };
   const convert = (f: string, sheet: string, row: number): string => {
     if (f.length > MAX_SOURCE) throw new FormulaTooLong();
     const own = plain(f, sheet, row);
@@ -315,7 +326,7 @@ function formulaReader(parts: PackageParts, idByName: Map<string, string>, lost:
     if (!global.size && !local.size) return own;
     const text = expand(own, sheet, 0);
     if (text === undefined) throw new FormulaTooLong();
-    if ((added += Math.max(0, text.length - own.length)) > MAX_EXPANSION) throw new Error('The named formulas in this file are too large to write out. The file was not imported.');
+    grow(Math.max(0, text.length - own.length));
     return text;
   };
   const used = new Set(parts.names.filter((n) => n.sheet === undefined).map((n) => n.name.toUpperCase()));
@@ -354,6 +365,7 @@ function formulaReader(parts: PackageParts, idByName: Map<string, string>, lost:
   return {
     names,
     convert,
+    grow,
     isRange: (name: string) => wide.has(name.toUpperCase()),
     /** The text itself if it is a range, or the range behind a name. */
     rangeOf: (f: string) => {
