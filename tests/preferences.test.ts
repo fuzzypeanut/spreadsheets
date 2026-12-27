@@ -45,6 +45,14 @@ describe('hosted preferences', () => {
     expect(writes).toEqual([{ [key]: 'dark' }, { [key]: 'system' }]);
   });
 
+  it('does not store the default as a personal choice', async () => {
+    const { open, writes } = server();
+    const preferences = open();
+    await preferences.load();
+    await preferences.save({ theme: 'system' });
+    expect(writes).toEqual([]);
+  });
+
   it('never imports an invalid browser value', async () => {
     localStorage.setItem('fp-sheets:theme', 'purple');
     const { open, writes } = server();
