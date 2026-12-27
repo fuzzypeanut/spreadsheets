@@ -157,9 +157,10 @@ export interface Services {
   /** True when a failed save may succeed unchanged later, so the editor retries it. */
   transient?(error: unknown): boolean;
   discussions?: DiscussionsService;
-  localDraft?(id:string,onError:()=>void):{
+  localDraft?(id:string,onError:(failed:boolean)=>void):{
     remember(snapshot:()=>WorkbookJSON):void;
     confirmed():void;
+    close():void;
     recovery():Promise<(WorkbookDraft & {discard():Promise<void>}) | undefined>;
     revision():number|undefined;
   };

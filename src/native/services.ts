@@ -308,6 +308,7 @@ export function hostedServices(request: Request, actor: string, organization:str
           if (revision!==undefined) journal.remember(()=>({revision,content:snapshot()}));
         },
         confirmed:()=>journal.confirmed(),
+        close:()=>journal.close(),
         recovery:()=>journal.recovery(),
         revision:()=>revisions.get(id),
       };

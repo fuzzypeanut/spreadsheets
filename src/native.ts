@@ -2,6 +2,7 @@ import {Preferences} from './preferences';
 import {mount as mountComponent, unmount} from 'svelte';
 import App from './ui/App.svelte';
 import Library from './native/Library.svelte';
+import {draftsWritten} from './native/drafts';
 import {hostedServices,type Request} from './native/services';
 import type {ThemeChoice} from './services/types';
 import './styles/tokens.css';
@@ -67,7 +68,8 @@ export async function mount(target:HTMLElement,context:Context) {
         },
       }}})
       : mountComponent(Library,{target:root,props:{request,navigate,base}});
-    return {async unmount(){try {await unmount(component);} finally {dispose();}}};
+    // The Shell waits for this before it reloads the page.
+    return {async unmount(){try {await unmount(component);} finally {dispose();await draftsWritten();}}};
   } catch(error) {
     dispose();
     throw error;

@@ -48,6 +48,7 @@
       ready = true;
     })();
     const beforeUnload = (e: BeforeUnloadEvent) => {
+      if (app.editor) app.commitEdit('none');
       if (app.saving !== 'saved') {
         app.flushSave();
         e.preventDefault();
