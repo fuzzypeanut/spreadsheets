@@ -117,9 +117,10 @@ export function buildMenus(app: App): { label: string; items: () => MenuItem[] }
         { label: 'Show formulas', shortcut: `${MOD}\``, checked: app.showFormulas, action: () => (app.showFormulas = !app.showFormulas) },
         sep,
         { label: 'Zoom', submenu: [50, 75, 90, 100, 125, 150, 200].map((z) => ({ label: `${z}%`, checked: Math.round(app.zoom * 100) === z, action: () => app.setZoom(z / 100) })) },
-        ...(!app.services.native ? [{ label: 'Theme', submenu: [
-          { label: 'Light', checked: app.theme === 'light', action: () => app.setTheme('light') },
-          { label: 'Dark', checked: app.theme === 'dark', action: () => app.setTheme('dark') },
+        ...(!app.services.native || app.services.theme ? [{ label: 'Theme', submenu: [
+          ...(app.services.theme ? [{ label: 'Match workspace', checked: app.themeChoice === 'system', action: () => app.setTheme('system') }] : []),
+          { label: 'Light', checked: app.themeChoice === 'light', action: () => app.setTheme('light') },
+          { label: 'Dark', checked: app.themeChoice === 'dark', action: () => app.setTheme('dark') },
         ] }] : []),
       ],
     },

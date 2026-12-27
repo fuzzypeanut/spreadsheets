@@ -6,7 +6,7 @@ type Snapshot = {revision: number; values: Record<string, MapValue>};
 type Applied = Record<string, {value: Value; source: string; locked?: boolean} | null>;
 const prefix = 'org.fuzzypeanut.spreadsheets.';
 const fields: Record<string, string> = {"theme": "theme"};
-const choices: Record<string, string[]> = {"theme": ["light", "dark"]};
+const choices: Record<string, string[]> = {"theme": ["system", "light", "dark"]};
 const numbers: Record<string, [number,number]> = {};
 const flags = new Set<string>([]);
 
@@ -34,7 +34,8 @@ export class Preferences {
     this.warning = host.ownerDocument.createElement('p');
     this.warning.setAttribute('role', 'status');
     this.warning.hidden = true;
-    host.append(this.warning);
+    // Above the editor, which fills the rest of the window.
+    host.prepend(this.warning);
   }
 
   private warn(message: string) {
@@ -92,6 +93,11 @@ export class Preferences {
       }
     } catch {
       this.snapshot = undefined;
+      // Until it is imported, this browser's earlier choice is the last known value.
+      const earlier = storage('fp-sheets:theme');
+      if (valid('theme', earlier) && !this.values[prefix + 'theme']) {
+        this.values = {...this.values, [prefix + 'theme']: {source:'personal', value:earlier}};
+      }
       this.warn('Settings could not be loaded. Using the last available preferences.');
     }
   }
