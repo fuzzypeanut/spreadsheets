@@ -1,6 +1,7 @@
 import {readFileSync} from 'node:fs';
 import {defineConfig} from 'vite';
 import {svelte} from '@sveltejs/vite-plugin-svelte';
+import {notices} from './notices.mjs';
 
 export default defineConfig({
   base:'./',
@@ -28,7 +29,7 @@ export default defineConfig({
         delete bundle[name];
       }
     },
-  }],
+  },notices()],
   build:{
     outDir:'dist-native',
     target:'es2022',

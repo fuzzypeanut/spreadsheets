@@ -1,6 +1,8 @@
 import {defineConfig} from 'vite';
+import {notices} from './notices.mjs';
 
 export default defineConfig({
+  plugins:[notices()],
   build:{
     outDir:'dist-native-worker',
     target:'es2022',
