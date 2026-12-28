@@ -26,6 +26,7 @@ export function chartData(wb: Workbook, sheetId: string, chart: Chart): ChartDat
   const used = wb.engine.usedBounds(sid);
   const r = { ...ref.rect, r2: Math.min(ref.rect.r2, Math.max(ref.rect.r1, used.rows - 1)), c2: Math.min(ref.rect.c2, Math.max(ref.rect.c1, used.cols - 1)) };
   if (r.r2 - r.r1 > 20_000) r.r2 = r.r1 + 20_000;
+  if (wb.engine.uncalculated(sid, r)) return empty('Some formulas in the data range were not calculated, because the workbook reads too many cells.');
   const v = (row: number, col: number) => wb.value(sid, row, col);
   const text = (row: number, col: number) => wb.displayText(sid, row, col);
   const dataR1 = r.r1 + (chart.headers ? 1 : 0);

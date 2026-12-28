@@ -154,7 +154,7 @@ export class App {
   get limitedNotice(): string {
     void this.version;
     const n = this.wb.engine.limitedCount;
-    return n ? `${n === 1 ? '1 formula was' : `${n.toLocaleString('en-US')} formulas were`} not calculated because the workbook reads too many cells. ${n === 1 ? 'It shows' : 'They show'} #NUM!, and so can formulas that use ${n === 1 ? 'it' : 'them'}. Shorter ranges help.` : '';
+    return n ? `${n === 1 ? '1 formula was' : `${n.toLocaleString('en-US')} formulas were`} not calculated because the workbook reads too many cells. ${n === 1 ? 'It shows' : 'They show'} #NUM!. Shorter ranges help.` : '';
   }
 
   notify(text: string, kind: 'error' | 'info' = 'info') {
@@ -1163,15 +1163,23 @@ export class App {
     const s = this.sheet;
     const used = this.wb.engine.usedBounds(s.id);
     const rect = { r1: s.meta.frozen.rows, c1: 0, r2: Math.max(used.rows - 1, 0), c2: Math.max(used.cols - 1, 0) };
-    this.apply(sortOps(this.wb, s.id, rect, [{ col: this.sel.active.col, asc }]), asc ? 'Sort sheet A to Z' : 'Sort sheet Z to A');
+    this.sortBy(rect, [{ col: this.sel.active.col, asc }], false, asc ? 'Sort sheet A to Z' : 'Sort sheet Z to A');
   }
 
   sortRange(rect: Rect, keys: SortKey[], header: boolean) {
-    this.apply(sortOps(this.wb, this.sheetId, rect, keys, header), 'Sort range');
+    this.sortBy(rect, keys, header, 'Sort range');
+  }
+  private sortBy(rect: Rect, keys: SortKey[], header: boolean, label: string) {
+    const from = rect.r1 + (header ? 1 : 0);
+    if (keys.some(({ col }) => hasUncalculated(this.wb, this.sheetId, { r1: from, c1: col, r2: rect.r2, c2: col })))
+      return this.notify('This column has formulas that were not calculated, so it cannot be sorted by it.', 'error');
+    this.apply(sortOps(this.wb, this.sheetId, rect, keys, header), label);
   }
 
   removeDuplicates(header: boolean) {
-    const { ops, removed } = removeDuplicatesOps(this.wb, this.sheetId, this.currentRegion(), header);
+    const region = this.currentRegion();
+    if (hasUncalculated(this.wb, this.sheetId, region)) return this.notify('These cells have formulas that were not calculated, so duplicates cannot be found.', 'error');
+    const { ops, removed } = removeDuplicatesOps(this.wb, this.sheetId, region, header);
     this.apply(ops, 'Remove duplicates');
     this.dialog = { kind: 'message', title: 'Remove duplicates', message: `${removed} duplicate row${removed === 1 ? '' : 's'} removed.` };
   }
@@ -1198,7 +1206,7 @@ export class App {
 
   sortFilter(col: number, asc: boolean) {
     const f = this.sheet.meta.filter;
-    if (f) this.apply(sortOps(this.wb, this.sheetId, f.rect, [{ col, asc }], true), 'Sort');
+    if (f) this.sortBy(f.rect, [{ col, asc }], true, 'Sort');
   }
 
   // ------------------------------------------------------------ names

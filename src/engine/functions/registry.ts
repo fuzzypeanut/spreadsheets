@@ -18,6 +18,8 @@ export interface EvalHost {
   readRect?(sheetId: string, r1: number, c1: number, r2: number, c2: number, whole?: RefValue): Matrix;
   /** Notes that the result of the formula depends on where the used cells of a sheet end. */
   readsEnd?(sheetId: string): void;
+  /** Notes a range that was read through lists, so that cells without a result count. */
+  noteRead?(ref: RefValue): void;
   /** Lists that formulas share: the values of columns, running totals, sorted numbers and the rows of each value. */
   lists?(sheetId: string): SheetRanges;
   /** Whether enough formulas read ranges with the same start to sort or index them. */
@@ -182,6 +184,7 @@ export function collectNumbers(args: Value[], ctx: FnCtx, opts: { countBoolsInRa
       ctx.host.chargeRange!(a);
       const { r2, c2 } = lists.used(a);
       const columns = r2 < a.r1 ? [] : lists.columnsOf(a.r1, r2, a.c1, c2);
+      ctx.host.noteRead!(a);
       for (let r = a.r1; r <= r2; r++)
         for (let j = 0; j < columns.length; j++) {
           const s = columns[j][r];
@@ -220,14 +223,20 @@ export function totalsOf(v: Value, ctx: FnCtx): Totals | undefined {
   if (!(v instanceof RefValue) || !ctx.host.shares?.(v)) return undefined;
   const lists = ctx.host.lists!(v.sheetId);
   ctx.host.chargeRange!(v, 1, true);
-  return lists.total(v);
+  const totals = lists.total(v);
+  ctx.host.noteRead!(v);
+  return totals;
 }
 
 /** The numbers of a range in ascending order, or its first error. */
 export function ordered(v: Value, ctx: FnCtx): Order | FormulaError {
   if (v instanceof RefValue) {
     ctx.host.chargeRange?.(v, LIST_WORK, true);
-    if (ctx.host.shares?.(v)) return ctx.host.lists!(v.sheetId).order(v);
+    if (ctx.host.shares?.(v)) {
+      const order = ctx.host.lists!(v.sheetId).order(v);
+      ctx.host.noteRead!(v);
+      return order;
+    }
   }
   const ns = collectNumbers([v], ctx);
   if (isError(ns)) return ns;

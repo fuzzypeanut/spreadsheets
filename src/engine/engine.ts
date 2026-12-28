@@ -5,9 +5,9 @@
 // dependency graph. A range hangs on blocks of cells: rectangles whose sides are powers of two and that lie inside
 // it. A cell then leads to the few blocks around it, and not to every formula that reads it.
 import { parseFormula, ParseError, type Node, type RefInfo } from './parser';
-import { evaluate, collectDeps, inferHint, resolveRef } from './evaluator';
-import { err, FormulaError, isError, LimitError, RefValue, MAX_COLS, type Scalar, type Value, type Rect, type Matrix } from './types';
-import { RangePool, SheetRanges, SHARED_FROM } from './ranges';
+import { canFill, evaluate, collectDeps, inferHint, resolveRef } from './evaluator';
+import { err, FormulaError, isError, LimitError, RefValue, UNCALCULATED, MAX_COLS, MAX_ROWS, rectsIntersect, type Scalar, type Value, type Rect, type Matrix } from './types';
+import { MarkedRows, RangePool, SheetRanges, SHARED_FROM } from './ranges';
 import { toMatrix, type EvalHost, type FormatHint } from './functions/registry';
 import { isDateFormat } from './format';
 
@@ -76,6 +76,8 @@ interface SheetState {
   lists: SheetRanges;
   /** Formulas with SUBTOTAL or AGGREGATE. Other subtotals leave them out. */
   subtotals: Map<number, Set<number>>; // column → rows
+  /** Formulas without a result because of the limit: those that it stopped, and those that read one. */
+  marks: Map<number, MarkedRows>; // column → rows
   /** Per column: pending formula count and a version bumped when values change. */
   pcols: Map<number, number>;
   cver: Map<number, number>;
@@ -101,6 +103,8 @@ interface Compiled extends GraphNode {
   allowed?: boolean;
   /** Its value is the error for too much work. */
   limited: boolean;
+  /** It has no result because of the limit, its own or that of a cell that it reads. */
+  marked: boolean;
   /** One of its ranges is too large, whatever the rest of the workbook does. */
   tooLarge: boolean;
   volatile: boolean;
@@ -327,6 +331,13 @@ export class Engine implements EvalHost {
   private reads = 0;
   /** Formulas that are not calculated, because the workbook is too expensive. */
   private limited = new Set<Compiled>();
+  /** How many formulas have no result because of the limit. */
+  private marks = 0;
+  /** Set when the formula that is being calculated reads one of them. */
+  private missed = false;
+  /** Those that could fill more cells than their own, and the cells that are empty only because of that. */
+  private readonly fillers = new Set<Compiled>();
+  private areas: { st: SheetState; rect: Rect }[] = [];
   /** Which formulas are calculated has to be decided again. */
   private unsettled = false;
   private settling = false;
@@ -353,7 +364,7 @@ export class Engine implements EvalHost {
   private st(sheetId: string): SheetState {
     let s = this.sheets.get(sheetId);
     if (!s) {
-      s = { id: sheetId, formulas: new Map(), values: new Map(), deps: new Map(), spillOwner: new Map(), hints: new Map(), index: new RangeIndex(), subtotals: new Map(), pcols: new Map(), cver: new Map() } as unknown as SheetState;
+      s = { id: sheetId, formulas: new Map(), values: new Map(), deps: new Map(), spillOwner: new Map(), hints: new Map(), index: new RangeIndex(), subtotals: new Map(), marks: new Map(), pcols: new Map(), cver: new Map() } as unknown as SheetState;
       const state = s;
       s.lists = new SheetRanges({
         read: (row, col) => this.read(state, this.src.sheetCells(sheetId), row * MAX_COLS + col),
@@ -389,7 +400,47 @@ export class Engine implements EvalHost {
   }
 
   getCellValue(sheetId: string, row: number, col: number): Scalar {
-    return this.read(this.st(sheetId), this.src.sheetCells(sheetId), row * MAX_COLS + col);
+    const v = this.read(this.st(sheetId), this.src.sheetCells(sheetId), row * MAX_COLS + col);
+    if (this.marks && !this.missed) this.missed = v instanceof LimitError ? !!v.owner : v === null && this.inArea(sheetId, { r1: row, c1: col, r2: row, c2: col });
+    return v;
+  }
+
+  private inArea(sheetId: string, rect: Rect): boolean {
+    return this.areas.some((a) => a.st.id === sheetId && rectsIntersect(a.rect, rect));
+  }
+  /** Whether the limit kept a cell of a rectangle from its result, or perhaps from being filled by an array. */
+  uncalculated(sheetId: string, rect: Rect): boolean {
+    if (!this.marks) return false;
+    const marks = this.st(sheetId).marks;
+    if (marks.size <= rect.c2 - rect.c1) {
+      for (const [col, rows] of marks) if (col >= rect.c1 && col <= rect.c2 && rows.any(rect.r1, rect.r2)) return true;
+    } else for (let col = rect.c1; col <= rect.c2; col++) if (marks.get(col)?.any(rect.r1, rect.r2)) return true;
+    return this.inArea(sheetId, rect);
+  }
+  noteRead(ref: RefValue) {
+    if (this.marks && !this.missed) this.missed = this.uncalculated(ref.sheetId, ref);
+  }
+  /** Calculates something outside of the cells. The result is an error when it reads a formula without one. */
+  watch<T>(calculate: () => T): T | LimitError {
+    const outer = this.missed;
+    this.missed = false;
+    try {
+      const v = calculate();
+      return this.missed ? UNCALCULATED : v;
+    } finally {
+      this.missed = outer;
+    }
+  }
+  private mark(c: Compiled, on: boolean) {
+    if (c.marked === on) return;
+    c.marked = on;
+    this.marks += on ? 1 : -1;
+    let rows = c.st.marks.get(c.col);
+    if (!rows) c.st.marks.set(c.col, (rows = new MarkedRows()));
+    rows.set(c.row, on);
+    if (!rows.size) c.st.marks.delete(c.col);
+    if (!on) this.fillers.delete(c);
+    else if (c.ast && canFill(c.ast, (name) => this.src.getName(name)?.rect)) this.fillers.add(c);
   }
 
   /**
@@ -404,6 +455,11 @@ export class Engine implements EvalHost {
     }
     if (whole) this.chargeRange(whole, MATRIX_WORK);
     else this.charge(requested * MATRIX_WORK);
+    const out = this.matrix(sheetId, r1, c1, r2, c2);
+    this.noteRead(new RefValue(sheetId, r1, c1, r2, c2));
+    return out;
+  }
+  private matrix(sheetId: string, r1: number, c1: number, r2: number, c2: number): Matrix {
     const s = this.st(sheetId);
     let key = '';
     if ((r2 - r1 + 1) * (c2 - c1 + 1) >= 2048 && c2 - c1 < 16) {
@@ -512,9 +568,9 @@ export class Engine implements EvalHost {
     if (c.allowed === false || this.reads + c.cost > (this.settling ? this.budget : this.budget / 4)) throw new LimitError();
   }
 
-  /** Number of formulas that are not calculated, because they or the workbook are too expensive. */
+  /** Number of formulas without a result, because they, the workbook or a formula that they read are too expensive. */
   get limitedCount(): number {
-    return this.limited.size;
+    return this.marks;
   }
 
   hasSubtotals(ref: RefValue): boolean {
@@ -571,6 +627,8 @@ export class Engine implements EvalHost {
   }
   readsEnd(sheetId: string) {
     if (!this.current) return;
+    // An array without a result could reach further than the used cells.
+    if (this.areas.some(({ st, rect }) => st.id === sheetId && (rect.r2 === MAX_ROWS - 1 || rect.c2 === MAX_COLS - 1))) this.missed = true;
     const { rows, cols } = this.usedBounds(sheetId), end = `${rows},${cols}`;
     if (this.ends.get(sheetId) !== end) {
       this.ends.set(sheetId, end);
@@ -680,6 +738,7 @@ export class Engine implements EvalHost {
       s.index.clear();
       s.lists.clear();
       s.subtotals.clear();
+      s.marks.clear();
       s.pcols.clear();
       s.cver.clear();
     }
@@ -697,6 +756,9 @@ export class Engine implements EvalHost {
     this.costly.clear();
     this.reads = 0;
     this.limited.clear();
+    this.marks = 0;
+    this.fillers.clear();
+    this.areas = [];
     this.unsettled = false;
     this.spillBounds.clear();
     this.volatile.clear();
@@ -749,7 +811,7 @@ export class Engine implements EvalHost {
     const st = this.st(sheetId);
     const k = row * MAX_COLS + col;
     const id = this.freeIds.length ? this.freeIds.pop()! : this.byId.length;
-    const c = { id, k, st, row, col, ast: undefined, refs: [], links: [], ranges: new Map(), linked: true, cost: 0, priced: [], limited: false, tooLarge: false, kind: FORMULA, volatile: false, state: CLEAN, pass: 0, pos: 0 } as unknown as Compiled;
+    const c = { id, k, st, row, col, ast: undefined, refs: [], links: [], ranges: new Map(), linked: true, cost: 0, priced: [], limited: false, marked: false, tooLarge: false, kind: FORMULA, volatile: false, state: CLEAN, pass: 0, pos: 0 } as unknown as Compiled;
     c.to = c;
     this.byId[id] = c;
     try {
@@ -854,6 +916,7 @@ export class Engine implements EvalHost {
       if (this.limited.size) this.unsettled = true;
     }
     this.limited.delete(c);
+    this.mark(c, false);
     this.volatile.delete(c.id);
     this.endReaders.delete(c);
     this.dynamic.delete(c);
@@ -988,6 +1051,7 @@ export class Engine implements EvalHost {
         this.blocked.delete(c.id);
         c.priced = [];
         this.account(c, 0, false);
+        this.mark(c, false);
         this.bump(c.st, c.row, c.col);
       }
       for (const i of cyclic) finish(i);
@@ -1058,7 +1122,7 @@ export class Engine implements EvalHost {
     if (budget !== this.settledBudget && this.limited.size) this.unsettled = true;
     this.settledBudget = budget;
     this.followDynamic();
-    if (!this.unsettled && (this.limited.size || this.reads <= this.budget)) return stats;
+    if (!this.unsettled && !this.fillers.size && !this.areas.length && (this.limited.size || this.reads <= this.budget)) return stats;
     const t0 = performance.now();
     const place = new Map(this.src.sheetIds().map((id, i) => [id, i]));
     const inOrder = (formulas: Iterable<Compiled>) => [...formulas].sort((a, b) => place.get(a.st.id)! - place.get(b.st.id)! || a.k - b.k);
@@ -1129,10 +1193,72 @@ export class Engine implements EvalHost {
     this.followed = true;
     this.spent = 0;
     this.followDynamic();
+    if (this.fillers.size || this.areas.length) {
+      this.spent = 0;
+      this.findAreas();
+    }
     for (const c of this.costly) c.allowed = undefined;
     this.settling = false;
     this.unsettled = false;
     return { evaluated: this.evalCount, ms: stats.ms + performance.now() - t0 };
+  }
+
+  /** Formulas that could read or fill cells of these areas. */
+  private near(areas: { st: SheetState; rect: Rect }[]): Seed[] {
+    const out: Seed[] = [];
+    const meets = (st: SheetState, r: Rect) => areas.some((a) => a.st === st && rectsIntersect(a.rect, r));
+    for (const st of this.sheets.values())
+      for (const c of st.formulas.values()) {
+        const own = c.spill ?? c.blocked, ends = this.endReaders.get(c);
+        // An array can have lost its result only to one of the areas, perhaps its own.
+        const lost = c.marked && !c.limited && this.fillers.has(c);
+        if (lost || this.dynamic.has(c) || c.refs.some((x) => meets(x.st, x.rect)) || (own && meets(st, own)) || (ends && areas.some((a) => ends.has(a.st.id)))) out.push({ st, k: c.k });
+      }
+    return out;
+  }
+
+  /**
+   * Finds the cells that are empty only because the formula that could fill them has no result, and calculates what reads
+   * them again. That can leave more formulas without a result.
+   */
+  private findAreas() {
+    const change = (next: { st: SheetState; rect: Rect }[]) => {
+      const both = [...this.areas, ...next];
+      this.areas = next;
+      this.recalc(this.near(both), 1);
+    };
+    // It starts without any, or two formulas could keep each other from their results.
+    if (this.areas.length) change([]);
+    const name = (areas: { st: SheetState; rect: Rect }[]) => areas.map(({ st, rect: r }) => `${st.id},${r.r1},${r.c1},${r.r2},${r.c2}`).join(';');
+    for (let round = 0; round < 16; round++) {
+      const next = this.openAreas();
+      if (name(next) === name(this.areas)) return;
+      change(next);
+    }
+    change([...this.sheets.values()].map((st) => ({ st, rect: { r1: 0, c1: 0, r2: MAX_ROWS - 1, c2: MAX_COLS - 1 } })));
+  }
+  private openAreas(): { st: SheetState; rect: Rect }[] {
+    const out: { st: SheetState; rect: Rect }[] = [];
+    for (const st of this.sheets.values()) {
+      const cells = this.src.sheetCells(st.id);
+      const filled = (k: number) => {
+        const x = cells?.get(k);
+        return !!x && (x.f !== undefined || (x.v !== undefined && x.v !== null));
+      };
+      let areas: Rect[] = [];
+      for (const c of [...this.fillers].filter((x) => x.st === st).sort((a, b) => a.col - b.col || a.row - b.row)) {
+        // Only the neighbours are looked at. An array cannot pass them.
+        const r2 = c.row + 1 >= MAX_ROWS || filled(c.k + MAX_COLS) ? c.row : MAX_ROWS - 1;
+        const c2 = c.col + 1 >= MAX_COLS || filled(c.k + 1) ? c.col : MAX_COLS - 1;
+        if (r2 === c.row && c2 === c.col) continue;
+        const last = areas[areas.length - 1];
+        if (last && last.c1 === c.col && last.c2 === c2 && last.r2 >= c.row - 1) last.r2 = Math.max(last.r2, r2);
+        else areas.push({ r1: c.row, c1: c.col, r2, c2 });
+      }
+      if (areas.length > 32) areas = [areas.reduce((a, b) => ({ r1: Math.min(a.r1, b.r1), c1: Math.min(a.c1, b.c1), r2: Math.max(a.r2, b.r2), c2: Math.max(a.c2, b.c2) }))];
+      out.push(...areas.map((rect) => ({ st, rect })));
+    }
+    return out;
   }
 
   /**
@@ -1225,7 +1351,9 @@ export class Engine implements EvalHost {
     c.state = COMPUTING;
     this.evalCount++;
     const ctx = { host: this, sheetId: c.st.id, row: c.row, col: c.col };
-    const outer = this.current;
+    const outer = this.current, outerMissed = this.missed;
+    let missed = false;
+    this.missed = false;
     const { cost, limited } = c;
     if (this.costly.delete(c)) this.reads -= cost;
     c.cost = 0;
@@ -1251,17 +1379,21 @@ export class Engine implements EvalHost {
         throw e;
       }
       stopped ||= e instanceof LimitError;
+      if (e instanceof LimitError && e.fixed) c.tooLarge = true;
       result = isError(e) ? e : err('#ERROR!', `Calculation failed: ${(e as Error).message}`);
     } finally {
       this.nested--;
       this.current = outer;
+      missed = this.missed;
+      this.missed = outerMissed;
     }
-    if (result instanceof LimitError && !result.owner) {
-      // Some functions return the error for their own size limits.
-      if (!stopped) c.tooLarge = true;
-      stopped = true;
-      result.owner = c;
-    }
+    // Whatever the function made of the missing value, it is not the result.
+    if (missed && !(result instanceof LimitError && !result.owner)) result = UNCALCULATED;
+    // An array that needs cells which another one could fill may not fit.
+    else if (this.areas.length && Array.isArray(result) && (result.length > 1 || result[0]?.length > 1)
+      && this.inArea(c.st.id, { r1: c.row, c1: c.col, r2: c.row + result.length - 1, c2: c.col + result[0].length - 1 })) result = UNCALCULATED;
+    this.mark(c, result instanceof LimitError);
+    if (result instanceof LimitError && !result.owner) result.owner = c;
     // While the limit is shared out, a formula that was stopped keeps what it read when it was not.
     this.account(c, stopped && this.settling ? Math.max(cost, c.cost) : c.cost, stopped);
     if (stopped && c.linked && !c.tooLarge) this.unsettled = true;
@@ -1356,12 +1488,14 @@ export class Engine implements EvalHost {
 /** Evaluate a stand-alone formula (conditional formatting, validation) at a position. */
 export function evaluateAt(engine: Engine, ast: Node, sheetId: string, row: number, col: number, dr = 0, dc = 0): Scalar {
   try {
-    let v = evaluate(ast, { host: engine, sheetId, row, col, dr, dc });
-    if (v instanceof RefValue) v = v.isSingle ? engine.getCellValue(v.sheetId, v.r1, v.c1) : err('#VALUE!');
-    if (Array.isArray(v)) v = v[0]?.[0] ?? null;
-    return v as Scalar;
-  } catch {
-    return err('#ERROR!');
+    return engine.watch(() => {
+      let v = evaluate(ast, { host: engine, sheetId, row, col, dr, dc });
+      if (v instanceof RefValue) v = v.isSingle ? engine.getCellValue(v.sheetId, v.r1, v.c1) : err('#VALUE!');
+      if (Array.isArray(v)) v = v[0]?.[0] ?? null;
+      return v as Scalar;
+    });
+  } catch (e) {
+    return e instanceof LimitError ? e : err('#ERROR!');
   }
 }
 

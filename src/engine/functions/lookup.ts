@@ -57,6 +57,7 @@ function columnVector(range: RefValue, ctx: FnCtx): Vector | null {
   const lists = ctx.host.lists(r.sheetId);
   const { r2 } = lists.used(r);
   const values = r2 < r.r1 ? [] : lists.column(r.c1, r.r1, r2);
+  ctx.host.noteRead!(new RefValue(r.sheetId, r.r1, r.c1, r.r2, r.c1));
   const at = (i: number) => (r.r1 + i > r2 ? null : values[r.r1 + i]);
   const ref = new RefValue(r.sheetId, r.r1, r.c1, r.r2, r.c1);
   const vector: Vector = { length: r.rows, vertical: true, at, ref, charge: () => ctx.host.chargeRange!(ref, SEARCH_WORK), readsEnd: () => dependsOnEnd(range, ctx) };
@@ -527,7 +528,7 @@ for (const name of ['CHOOSECOLS','CHOOSEROWS'] as const) {
         const n=Math.trunc(number);
         if (!n || Math.abs(n)>limit) return err('#VALUE!', 'Index outside array.');
         if ((indices.length+1)*(columns ? matrix.length : matrix[0]?.length??0)>1_000_000)
-          return new LimitError('Selected array exceeds the calculation limit.');
+          throw new LimitError('Selected array exceeds the calculation limit.');
         indices.push(n<0 ? limit+n : n-1);
       }
     }
