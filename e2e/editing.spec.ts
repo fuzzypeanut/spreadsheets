@@ -49,6 +49,12 @@ test.describe('cell editing and formulas', () => {
     await page.keyboard.press('Escape');
     await page.keyboard.press('Tab');
     await expect(page.getByRole('button', { name: 'Add sheet' })).toBeFocused();
+    // A click in the grid after Escape means that the member stays there.
+    await cell.focus();
+    await page.keyboard.press('Escape');
+    await page.getByTestId('grid').click({ position: { x: 200, y: 100 } });
+    await page.keyboard.press('Tab');
+    await expect(cell).toBeFocused();
 
     await page.getByTestId('menu-file').click();
     await page.getByRole('menuitem', { name: 'Rename' }).click();
