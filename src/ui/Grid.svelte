@@ -268,7 +268,6 @@
 
   function onPointerDown(e: PointerEvent) {
     if (e.button !== 0) return;
-    leaving = false;
     const { x, y } = local(e);
     const hit = geo.hit(x, y);
     app.selectedChart = null;

@@ -14,7 +14,8 @@
   });
 
   $effect(() => {
-    const first = box?.querySelector<HTMLElement>('input, textarea, select, button.primary');
+    // A dialog that only shows something has no field, so its Close button takes the focus.
+    const first = box?.querySelector<HTMLElement>('input, textarea, select, button.primary') ?? box?.querySelector<HTMLElement>('.x');
     first?.focus();
   });
 
