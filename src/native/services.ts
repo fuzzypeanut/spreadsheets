@@ -21,8 +21,20 @@ const CATCH_UP_REQUESTS=60;
 const busy=()=>Object.assign(new Error('Other members are changing this workbook. Your edits are kept and will be saved.'),{status:429});
 interface WorkbookChunk extends Summary {offset:number; nextOffset:number|null; contentChunk:string}
 
+const lists=['merges','condFormats','validations','charts','comments','rowSizes','colSizes','hiddenRows','hiddenCols'] as const;
+/** The service stores only workbooks of this form. The editor would show another one in part, or as a blank workbook. */
+function readable(saved:Saved):Saved {
+  const sheets:unknown=saved.content?.sheets;
+  if (!Array.isArray(sheets) || !sheets.length || !sheets.every(({meta,cells})=>
+    lists.every(list=>meta[list]===undefined || Array.isArray(meta[list])) && meta.dims!==null && meta.frozen!==null &&
+    Array.isArray(cells) && cells.every(cell=>Array.isArray(cell) && !!cell[2] && typeof cell[2]==='object'))) {
+    throw new Error('The stored workbook cannot be read.');
+  }
+  return saved;
+}
+
 async function loadWorkbook(request:Request,path:string):Promise<Saved> {
-  try { return await request<Saved>(path); }
+  try { return readable(await request<Saved>(path)); }
   catch(error) {
     if ((error as {status?:number})?.status!==413) throw error;
   }
@@ -36,7 +48,7 @@ async function loadWorkbook(request:Request,path:string):Promise<Saved> {
     const data=Uint8Array.from(atob(base64),letter=>letter.charCodeAt(0));
     fragments.push(decoder.decode(data,{stream:current.nextOffset!==null}));
     if (current.nextOffset===null) {
-      return {...first,role:current.role,content:JSON.parse(fragments.join('')) as WorkbookJSON};
+      return readable({...first,role:current.role,content:JSON.parse(fragments.join('')) as WorkbookJSON});
     }
     const offset=current.nextOffset;
     if (offset!==current.offset+data.length || data.length!==512*1024) break;
@@ -109,16 +121,32 @@ export function hostedServices(request: Request, actor: string, organization:str
   const roles = new Map<string,AccessLevel>();
   const savedWorkbooks = new Map<string,WorkbookJSON>();
   const open = new Map<string,CollaborationHandlers>();
-  const pending = new Map<string,{key:string;revision:number;delta:ReturnType<typeof workbookDelta>;content:WorkbookJSON}>();
+  /** Saves without a known result. Without a delta, the whole workbook is sent. The same key applies one at most once. */
+  interface Operation {key:string;revision:number;delta?:WorkbookDelta;content:WorkbookJSON}
+  const pending = new Map<string,Operation>();
   const path = (id: string) => api+'?id='+encodeURIComponent(id);
-  const snapshot = async (id: string, doc: WorkbookJSON) => {
-    const expected = revisions.get(id);
-    if (expected === undefined) throw new Error('Open the workbook before saving.');
+  const send = async (id:string,operation:Operation) => {
+    const {key,revision,delta,content}=operation;
+    pending.set(id,operation);
     try {
-      const saved = await change<Summary>(request,path(id),'PUT',{title:doc.title,content:doc},expected);
+      const saved=delta
+        ? await change<Summary>(request,path(id)+'&operation=edit','PUT',delta,revision,key)
+        : await change<Summary>(request,path(id),'PUT',{title:content.title,content},revision,key);
       revisions.set(id,saved.revision);
-      savedWorkbooks.set(id,doc);
+      pending.delete(id);
+      savedWorkbooks.set(id,content);
       return saved;
+    } catch(error) {
+      // Without a readable answer the save may be stored. It is then sent again unchanged.
+      if ((error as {status?:number})?.status && !transient(error)) pending.delete(id);
+      throw error;
+    }
+  };
+  const snapshot = async (id: string, doc: WorkbookJSON) => {
+    const revision = revisions.get(id);
+    if (revision === undefined) throw new Error('Open the workbook before saving.');
+    try {
+      return await send(id,{key:crypto.randomUUID(),revision,content:doc});
     } catch (error) {
       if ((error as {status?:number})?.status===412) throw new SaveConflict('This workbook changed in another window.');
       throw error;
@@ -156,27 +184,25 @@ export function hostedServices(request: Request, actor: string, organization:str
     const revision=revisions.get(id);
     if (!previous || revision===undefined) throw new Error('Open the workbook before saving.');
     const retry=pending.get(id);
-    const delta=retry?.delta??workbookDelta(previous,doc);
+    if (retry) {
+      try { await send(id,retry); }
+      catch(error) {
+        // A refused edit was never saved: its cells are still part of doc.
+        if ((error as {status?:number})?.status!==412) throw error;
+      }
+      return save(id,doc,budget);
+    }
+    const delta=workbookDelta(previous,doc);
     if (emptyDelta(delta)) return;
-    if (!retry && (delta.cells.reduce((count,sheet)=>count+sheet.entries.length,0)>50_000 ||
-        new Blob([JSON.stringify(delta)]).size>2*1024*1024)) {
+    if (delta.cells.reduce((count,sheet)=>count+sheet.entries.length,0)>50_000 ||
+        new Blob([JSON.stringify(delta)]).size>2*1024*1024) {
       await snapshot(id,doc);
       return;
     }
-    const operation=retry??{key:crypto.randomUUID(),revision,delta,content:doc};
-    pending.set(id,operation);
     try {
-      const saved=await change<Summary>(request,path(id)+'&operation=edit','PUT',operation.delta,operation.revision,operation.key);
-      revisions.set(id,saved.revision);
-      pending.delete(id);
-      savedWorkbooks.set(id,operation.content);
-      if (retry) await save(id,doc);
+      await send(id,{key:crypto.randomUUID(),revision,delta,content:doc});
     } catch(error) {
-      const status=(error as {status?:number})?.status;
-      if (status && status<500) pending.delete(id);
-      if (status!==412) throw error;
-      // The edit held for a retry was never saved: its cells are still part of doc.
-      if (retry) return save(id,doc,budget);
+      if ((error as {status?:number})?.status!==412) throw error;
       if (await catchUp(id,delta,budget)) return save(id,withCells(savedWorkbooks.get(id)!,delta),budget);
       throw new SaveConflict('This workbook changed in another window. Download a recovery copy before reopening it.');
     }

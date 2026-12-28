@@ -5,7 +5,7 @@ RUN commit="$(node -p "require('/tmp/suite.json').platform.commit")" && \
     git init -q /tmp/platform && \
     git -C /tmp/platform fetch -q --depth 1 https://github.com/fuzzypeanut/fuzzypeanut "$commit" && \
     test "$(git -C /tmp/platform rev-parse FETCH_HEAD)" = "$commit" && \
-    git -C /tmp/platform archive FETCH_HEAD components/design-system/src | tar -x -C /work && \
+    git -C /tmp/platform archive FETCH_HEAD components/design-system/src components/sdk-typescript/src | tar -x -C /work && \
     rm -rf /tmp/platform
 COPY package.json package-lock.json ./
 RUN npm ci && ln -s spreadsheets/node_modules ../node_modules
