@@ -29,8 +29,16 @@ are left out of this comparison.
 
 Files with more than 64 sheets, 450,000 cells (notes included) or 4,096 named
 ranges are refused with the limit in the message. Beyond 20,000 rules, merges or
-resized or hidden rows and columns per sheet, the rest is dropped and reported. Text
-is cut at 32,768 bytes and reported. The server checks every limit again when the
+resized or hidden rows and columns per sheet, the rest is dropped and reported.
+
+A small file can describe a very large area. A file is also refused when a sheet has
+more than 250,000 rows or 16,384 columns, when all merged areas together or all array
+formulas together cover more than 1,000,000 cells, or when its cells are so far apart
+that the rows, each counted up to its last cell, hold more than 50,000,000 positions.
+Styles on whole rows or columns, and rules, names and links for a whole sheet, have
+no such limit.
+
+Text is cut at 32,768 bytes and reported. The server checks every limit again when the
 workbook is saved, including the size of the whole document.
 
 Named formulas are written out within fixed limits. A name that refers to itself or
