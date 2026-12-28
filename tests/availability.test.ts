@@ -17,6 +17,17 @@ describe('opening a file while the service is away', () => {
     expect(attempt).toHaveBeenCalledTimes(3);
   });
 
+  it('says that it is waiting, and tries again at once when asked', async () => {
+    vi.useFakeTimers();
+    const attempt = vi.fn().mockRejectedValueOnce(failure(503)).mockRejectedValueOnce(failure(503)).mockResolvedValue('file');
+    let tryNow: (() => void) | undefined;
+    const opened = untilAvailable(attempt, () => true, now => { tryNow = now; });
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(attempt).toHaveBeenCalledTimes(2);
+    tryNow!();
+    await expect(opened).resolves.toBe('file');
+  });
+
   it('does not repeat an answer that our own code fails to read', async () => {
     const unreadable = vi.fn().mockRejectedValue(new TypeError('Cannot read properties of null'));
     await expect(untilAvailable(unreadable, () => true)).rejects.toThrow('Cannot read');
