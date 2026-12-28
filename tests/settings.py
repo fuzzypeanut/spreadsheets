@@ -115,7 +115,11 @@ def settings():
     key = "org.fuzzypeanut.spreadsheets.theme"
     assert ready() == {"revision":0,"values":{}}
     update = dict(requestId=str(uuid4()),revision=0,values={key:"dark"})
+    started = time.monotonic()
     saved = request(fields=update)
+    assert request("settings/effective")["values"][key] == dict(value="dark",source="personal")
+    assert time.monotonic() - started <= 5
+    print("PASS a saved setting applies to the next request within five seconds")
     assert saved == {"revision":1,"values":{key:"dark"}}
     assert request(fields=update) == saved
     assert request(fields={**update,"requestId":str(uuid4())},expected=409)["code"] == "STALE_REVISION"

@@ -212,6 +212,8 @@
     color: var(--color-text-muted);
     cursor: pointer;
     padding: 0;
+    min-width: 24px;
+    min-height: 24px;
   }
   .sep {
     width: 1px;

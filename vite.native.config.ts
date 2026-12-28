@@ -2,6 +2,7 @@ import {readFileSync} from 'node:fs';
 import {defineConfig} from 'vite';
 import {exceljs} from './vite.exceljs';
 import {svelte} from '@sveltejs/vite-plugin-svelte';
+import {notices} from './notices.mjs';
 
 export default defineConfig({
   base:'./',
@@ -29,7 +30,7 @@ export default defineConfig({
         delete bundle[name];
       }
     },
-  }],
+  },notices()],
   worker:{plugins:()=>[exceljs()]},
   build:{
     outDir:'dist-native',
