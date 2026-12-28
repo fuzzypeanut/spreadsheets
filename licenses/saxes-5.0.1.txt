@@ -1,3 +1,9 @@
+Reviewed notices of the code inside saxes 5.0.1. The npm package has no license file.
+A section starts with a rule and a line "name version (license)". Another version of saxes 5.0.1 needs a new review.
+------------------------------------------------------------------------------
+saxes 5.0.1 (ISC)
+Source: LICENSE of https://github.com/lddubeau/saxes, tag v5.0.1
+
 The ISC License
 
 Copyright (c) Contributors

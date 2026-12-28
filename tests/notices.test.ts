@@ -1,26 +1,73 @@
+import { it } from 'vitest';
+import assert from 'node:assert/strict';
 import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { expect, it } from 'vitest';
 // @ts-expect-error plain JavaScript, used by the Vite configurations
-import { notices } from '../notices.mjs';
+import { bundled, notices } from '../notices.mjs';
 
-function bundled(files: Record<string, string>) {
-  const directory = path.join(mkdtempSync(path.join(tmpdir(), 'notices-')), 'node_modules/example');
-  mkdirSync(directory, { recursive: true });
-  writeFileSync(path.join(directory, 'package.json'), '{"name":"example","version":"1.0.0","license":"MIT"}');
-  for (const [name, text] of Object.entries(files)) writeFileSync(path.join(directory, name), text);
-  const chunk = { type: 'chunk', code: 'run();', modules: { [directory + '/index.js']: { renderedLength: 1 } } };
-  notices().generateBundle.call({ getModuleInfo: () => null }, {}, { 'main.js': chunk });
-  return chunk.code;
+// `a` is pre-built. It declares `b`, which the application also imports itself, and contains `vendored`, which nothing
+// declares.
+function fixture(changes: Record<string, string | null> = {}) {
+  const root = mkdtempSync(path.join(tmpdir(), 'notices-'));
+  const files: Record<string, string | null> = {
+    'package-lock.json': JSON.stringify({ packages: { 'node_modules/a': { dependencies: { b: '^1.0.0' } },
+      'node_modules/b': {}, 'node_modules/c': {} } }),
+    'node_modules/a/package.json': '{"name":"a","version":"1.0.0","license":"MIT"}',
+    'node_modules/a/LICENSE': 'Text of a */',
+    'node_modules/a/index.js': '/*! (c) Vendor */run();',
+    'node_modules/a/index.js.map': JSON.stringify({ sources: ['../src/a.js', '../node_modules/vendored/index.js', '../node_modules/b/index.js'],
+      sourcesContent: ['', '// Copyright Hidden\nrun()', ''] }),
+    'node_modules/b/package.json': '{"name":"b","version":"1.0.2","license":"MIT"}',
+    'node_modules/b/LICENSE': 'Text of b',
+    'node_modules/b/index.js': 'b();',
+    'node_modules/c/package.json': '{"name":"c","version":"1.0.0","license":"ISC"}',
+    'node_modules/c/LICENSE': 'Text of c',
+    'licenses/a-1.0.0.txt': `Reviewed\n${'-'.repeat(78)}\nvendored 3.0.0 (MIT)\nText of vendored\n${'-'.repeat(78)}\nb 1.0.1 (MIT)\nText of b\n`,
+    ...changes,
+  };
+  for (const [name, text] of Object.entries(files)) {
+    if (text === null) continue;
+    mkdirSync(path.dirname(path.join(root, name)), { recursive: true });
+    writeFileSync(path.join(root, name), text);
+  }
+  const id = (name: string) => path.join(root, 'node_modules', name, 'index.js');
+  const chunk = { type: 'chunk', code: 'run();', modules: { [id('a')]: { renderedLength: 1 }, [id('b')]: { renderedLength: 1 } } };
+  return { root, chunk, licenses: [path.join(root, 'licenses')] };
 }
+const packages = (changes?: Record<string, string | null>) => {
+  const { root, chunk, licenses } = fixture(changes);
+  return bundled(chunk, () => [], licenses, root);
+};
+const names = (found: { name: string; version: string }[]) => found.map(entry => `${entry.name} ${entry.version}`);
 
-it('puts the license text of a bundled package in the module', () => {
-  const code = bundled({ LICENSE: 'Copyright Example */' });
-  expect(code).toMatch(/^run\(\);\n\/\*! @license\n/);
-  expect(code).toContain('example 1.0.0 (MIT)\n\nCopyright Example * /\n*/');
+it('lists what a pre-built package contains, in the version it contains', () => {
+  const found = packages();
+  assert.deepEqual(names(found), ['a 1.0.0', 'vendored 3.0.0', 'b 1.0.1', 'b 1.0.2']);
+  assert.deepEqual(found[0].comments, ['/*! (c) Vendor */', '// Copyright Hidden']);
 });
 
-it('refuses a bundled package without a license text', () => {
-  expect(() => bundled({ 'README.md': '# Example\n\n## License\n\nMIT\n' })).toThrow('No license text for bundled example 1.0.0 (MIT)');
+it('refuses vendored code that its source map names and no reviewed file covers', () => {
+  assert.throws(() => packages({ 'licenses/a-1.0.0.txt': null }), /a 1\.0\.0 contains b, vendored\./);
+  assert.throws(() => packages({ 'node_modules/a/package.json': '{"name":"a","version":"1.1.0","license":"MIT"}' }), /a 1\.1\.0 contains b, vendored\./);
+});
+
+it('takes the declared dependencies of a pre-built package without a source map, also when the application imports one', () => {
+  assert.deepEqual(names(packages({ 'licenses/a-1.0.0.txt': null, 'node_modules/a/index.js.map': null })), ['a 1.0.0', 'b 1.0.2']);
+  const lock = JSON.stringify({ packages: { 'node_modules/a': { dependencies: { b: '^1.0.0', c: '^1.0.0' } }, 'node_modules/b': {}, 'node_modules/c': {} } });
+  assert.deepEqual(names(packages({ 'licenses/a-1.0.0.txt': null, 'node_modules/a/index.js.map': null, 'package-lock.json': lock })),
+    ['a 1.0.0', 'b 1.0.2', 'c 1.0.0']);
+});
+
+it('puts the texts in the module and refuses a package without one', () => {
+  const run = (changes?: Record<string, string | null>) => {
+    const { root, chunk, licenses } = fixture(changes);
+    notices(licenses, root).generateBundle.call({ getModuleInfo: () => null }, {}, { 'main.js': chunk });
+    return chunk.code;
+  };
+  const code = run();
+  assert.match(code, /^run\(\);\n\/\*! @license\n/);
+  assert.equal(code.indexOf('*/'), code.length - 3);
+  for (const text of ['a 1.0.0 (MIT)\n\nText of a * /', 'Text of vendored', '// Copyright Hidden']) assert.ok(code.includes(text), text);
+  assert.throws(() => run({ 'node_modules/b/LICENSE': null, 'node_modules/b/README.md': '# b\n\n## License\n\nMIT\n' }), /No license text for bundled b 1\.0\.2 \(MIT\)/);
 });
