@@ -13,6 +13,7 @@ import { needsArray, withIntersection, withoutIntersection } from '../engine/arr
 import { absRangeText, parseA1, parseRangeRef, rangeText } from '../model/a1';
 import { fromExcelFormula, inlineNames, readsExternalData, resolveTables, toExcelFormula, unknownFunctions, type Table } from './formulas';
 import { readParts, type PackageParts, type RawValidation } from './parts';
+import { checkModel, type ReadModel } from './limits';
 import { readTheme, resolveColor, type OfficeColor } from './colors';
 import type { FidelityReport } from '../services/types';
 
@@ -49,6 +50,10 @@ const MAX_FORMULA = 4096;
 const MAX_TEXT = 32_768; // bytes
 /** Longer than Excel allows. Such a formula is not even read. */
 const MAX_SOURCE = 16_384;
+/** Cells of all array formulas in a file. */
+const MAX_ARRAY = 1_000_000;
+/** Characters in all cells of a file. Many cells can point to one long text or share one long formula. */
+const MAX_CHARACTERS = 50_000_000;
 const MAX_NAME_DEPTH = 64;
 /** Characters that named formulas and the copies of shared formulas may add to all formulas of a file. */
 const MAX_EXPANSION = 16_000_000;
@@ -77,6 +82,11 @@ export async function importXLSX(data: ArrayBuffer, title: string): Promise<{ do
   // ExcelJS stores names and validation rules cell by cell, so one rule on a whole column takes a million entries.
   // It also fails on absolute links to tables, drawings and notes, which openpyxl writes. parts.ts reads all of these.
   Object.defineProperty(x.definedNames, 'model', { get: () => [], set: () => {} });
+  // ExcelJS gives the workbook everything it has read at once. Only then does it build the sheets.
+  Object.defineProperty(x, 'model', { set: (model: ReadModel) => {
+    checkModel(model);
+    Reflect.set(Object.getPrototypeOf(x), 'model', model, x);
+  } });
   const loader = x.xlsx as unknown as { _processWorksheetRelsEntry(stream: unknown, model: { worksheetRels: Record<string, { Type: string }[]> }, sheetNo: string): Promise<void> };
   const readRels = loader._processWorksheetRelsEntry.bind(loader);
   loader._processWorksheetRelsEntry = async (stream, model, sheetNo) => {
@@ -95,6 +105,22 @@ export async function importXLSX(data: ArrayBuffer, title: string): Promise<{ do
   /** Results stored in the file, to compare with this engine. */
   const stored: { s: Sheet; r: number; c: number; v: CellValue }[] = [];
   let cellCount = 0;
+  let arrayCells = 0;
+  let characters = 0;
+  // Cells with the same text share it, so that each text is put together and measured only once.
+  const joined = new Map<object, string>();
+  const join = (runs: { text: string }[]) => {
+    let text = joined.get(runs);
+    if (text === undefined) joined.set(runs, (text = runs.map((t) => t.text).join('')));
+    return text;
+  };
+  const fitted = new Map<string, string>();
+  const fit = (text: string) => {
+    if (text.length < 1000) return fitText(text, lost);
+    let short = fitted.get(text);
+    if (short === undefined) fitted.set(text, (short = fitText(text, lost)));
+    return short;
+  };
   const countCell = () => {
     if (++cellCount > MAX_CELLS) throw new Error(`The file has more than ${MAX_CELLS.toLocaleString('en-US')} used cells. The file was not imported.`);
   };
@@ -105,7 +131,6 @@ export async function importXLSX(data: ArrayBuffer, title: string): Promise<{ do
     if (ws.autoFilter) lost.add('Filters were not imported. Rows they had hidden stay hidden.');
     if (ws.state && ws.state !== 'visible') notes.add(`Hidden sheet "${ws.name}" was imported as a visible sheet.`);
     let maxR = 0, maxC = 0;
-    if (ws.rowCount>250_000 || ws.columnCount>16_384) throw new Error('Worksheet dimensions exceed supported bounds.');
     /** Cells filled by an array formula in another cell. */
     const spilled = new Set<number>();
     /** Converted shared formulas by the address of their first cell. Undefined when too long. */
@@ -160,7 +185,7 @@ export async function importXLSX(data: ArrayBuffer, title: string): Promise<{ do
             else if (result !== null) stored.push({ s, r, c, v: result });
           }
           const area = array && f.ref ? parseA1(f.ref) : null;
-          if (area && (area.r2 - area.r1 + 1) * (area.c2 - area.c1 + 1) > 1_000_000) throw new Error('An array formula covers too many cells.');
+          if (area && (arrayCells += (area.r2 - area.r1 + 1) * (area.c2 - area.c1 + 1)) > MAX_ARRAY) throw new Error(`The array formulas in this file cover more than ${MAX_ARRAY.toLocaleString('en-US')} cells. The file was not imported.`);
           if (area) for (let i = area.r1; i <= area.r2; i++) for (let j = area.c1; j <= area.c2; j++) if (i !== r || j !== c) spilled.add(cellKey(i, j));
         } else if (f.shareType) {
           const result = number(cell.result);
@@ -173,10 +198,10 @@ export async function importXLSX(data: ArrayBuffer, title: string): Promise<{ do
         else if (typeof v === 'object') {
           const o = v as { richText?: { text: string }[]; text?: string | { richText?: { text: string }[] }; hyperlink?: string; error?: string };
           if (o.hyperlink !== undefined) {
-            out.v = typeof o.text === 'string' ? o.text : o.text?.richText?.map((t) => t.text).join('') ?? String(o.hyperlink);
+            out.v = typeof o.text === 'string' ? o.text : (o.text?.richText ? join(o.text.richText) : String(o.hyperlink));
             lost.add('Hyperlinks were imported as plain text.');
           } else if (o.richText) {
-            out.v = o.richText.map((t) => t.text).join('');
+            out.v = join(o.richText);
             notes.add('Rich text inside cells was flattened to plain text.');
           } else if (o.error) out.f = o.error;
         }
@@ -185,7 +210,9 @@ export async function importXLSX(data: ArrayBuffer, title: string): Promise<{ do
           if (out.v !== undefined) stored.push({ s, r, c, v: out.v });
           delete out.v;
         }
-        if (typeof out.v === 'string') out.v = fitText(out.v, lost);
+        if (typeof out.v === 'string') out.v = fit(out.v);
+        characters += (out.f?.length ?? 0) + (typeof out.v === 'string' ? out.v.length : 0);
+        if (characters > MAX_CHARACTERS) throw new Error(`The cells in this file hold more than ${MAX_CHARACTERS.toLocaleString('en-US')} characters. The file was not imported.`);
         const st = importStyle(cell, lost, theme);
         if (st) out.s = st;
         if (out.v !== undefined || out.f !== undefined || out.s) {
