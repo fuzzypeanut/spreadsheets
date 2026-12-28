@@ -23,6 +23,7 @@ crc32-stream	4.0.3	MIT
 dayjs	1.11.23	MIT
 duplexer2	0.1.4	BSD-3-Clause
 end-of-stream	1.4.5	MIT
+events	3.3.0	MIT
 exceljs	4.4.0	MIT
 fast-csv	4.3.6	MIT
 fs-constants	1.0.0	MIT

@@ -1,6 +1,8 @@
 import {defineConfig} from 'vite';
+import {exceljs} from './vite.exceljs';
 
 export default defineConfig({
+  plugins:[exceljs()],
   build:{
     outDir:'dist-native-worker',
     target:'es2022',
