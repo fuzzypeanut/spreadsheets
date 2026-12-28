@@ -182,7 +182,9 @@ export function evaluate(node: Node, ctx: EvalCtx): Value {
         if (isError(b)) return b;
         if (!(a instanceof RefValue) || !(b instanceof RefValue) || a.sheetId !== b.sheetId)
           return err('#VALUE!', 'Range operator expects references on the same sheet.');
-        return new RefValue(a.sheetId, Math.min(a.r1, b.r1), Math.min(a.c1, b.c1), Math.max(a.r2, b.r2), Math.max(a.c2, b.c2));
+        const all = new RefValue(a.sheetId, Math.min(a.r1, b.r1), Math.min(a.c1, b.c1), Math.max(a.r2, b.r2), Math.max(a.c2, b.c2));
+        ctx.host.readsBeyond?.(all);
+        return all;
       }
       const a = deref(evaluate(node.a, ctx), ctx);
       const b = deref(evaluate(node.b, ctx), ctx);
@@ -357,11 +359,15 @@ export interface Deps {
   refs: RefInfo[];
   names: string[];
   volatile: boolean;
+  /** Ranges that a function reads in the shape of another one, from their first cell: SUMIF(A1:A9,1,B1) reads B1:B9. */
+  shaped: { target: RefInfo | string; like: RefInfo | string }[];
   hint?: FormatHint;
 }
+/** The arguments of functions that give a range the shape of another one: the range, then the other. */
+const SHAPED: Record<string, [number, number]> = { SUMIF: [2, 0], AVERAGEIF: [2, 0], SUMIFS: [0, 1], AVERAGEIFS: [0, 1], MAXIFS: [0, 1], MINIFS: [0, 1] };
 
 export function collectDeps(node: Node): Deps {
-  const d: Deps = { refs: [], names: [], volatile: false };
+  const d: Deps = { refs: [], names: [], volatile: false, shaped: [] };
   // Names bound by LET and LAMBDA are not named ranges.
   let bound = new Set<string>();
   const walk = (n: Node) => {
@@ -374,6 +380,14 @@ export function collectDeps(node: Node): Deps {
       case 'fn': {
         const def = FUNCTIONS.get(n.name);
         if (def?.volatile) d.volatile = true;
+        const shape = SHAPED[n.name];
+        if (shape) {
+          const [target, like] = shape.map((i) => {
+            const a = n.args[i];
+            return a?.t === 'ref' ? a.ref : a?.t === 'name' && !bound.has(a.name.toUpperCase()) ? a.name : undefined;
+          });
+          if (target && like) d.shaped.push({ target, like });
+        }
         const outer = bound;
         if (n.name === 'LET' || n.name === 'LAMBDA') {
           bound = new Set(bound);
