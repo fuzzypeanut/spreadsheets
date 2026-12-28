@@ -125,7 +125,7 @@ BroadcastChannel between tabs, in-memory) for development and tests.
 
 ## Files and Mail
 
-Spreadsheets requires Files 1.0.0-dev.16 or later 1.x. The Registry refuses to install it with `DEPENDENCY_MISSING` until a compatible Files is active, and Files can't be removed while Spreadsheets is installed. The signed manifest contributes `open-editor` to the `org.fuzzypeanut.files.office-editors` extension point, so Files offers Spreadsheets to members who may use it (platform [PRD 0043](https://github.com/fuzzypeanut/fuzzypeanut/blob/main/prds/Todo/0043-office-editors-require-files.md)). Content, versions and grants stay in Spreadsheets. Files stores only references.
+Spreadsheets requires Files 1.0.0-dev.16 or later 1.x. The Registry refuses to install it with `DEPENDENCY_MISSING` until a compatible Files is active, and Files can't be removed while Spreadsheets is installed. The signed manifest contributes `open-editor` to the `org.fuzzypeanut.files.office-editors` extension point, so Files offers Spreadsheets to members who may use it (platform [PRD 0043](https://github.com/fuzzypeanut/fuzzypeanut/blob/main/prds/Done/0043-office-editors-require-files.md)). Content, versions and grants stay in Spreadsheets. Files stores only references.
 
 Spreadsheets provides the `org.fuzzypeanut.spreadsheets.resources` 1.0.0 capability ([contract](https://github.com/fuzzypeanut/fuzzypeanut/blob/main/contracts/capabilities/office-resources.openapi.json)). In the same organization:
 
