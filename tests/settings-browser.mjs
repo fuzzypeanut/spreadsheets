@@ -154,6 +154,30 @@ async function draftOnClose(page) {
   for (const cell of [/"v":42/, /"v":77/]) assert.match(draft, cell);
   console.log('PASS an edit made just before the editor closes is in the local draft, with the text of an open cell editor');
 }
+// A stored workbook that cannot be read ends with a message. No blank workbook takes its place, and nothing is written.
+async function malformed() {
+  for (const content of [null, {format:'fuzzypeanut-sheets', version:1, title:'Existing', names:[], sheets:null}]) {
+    const page = await open();
+    await page.evaluate(async content => {
+      const {mount} = await import('/main.js');
+      const id = crypto.randomUUID();
+      window.writes = [];
+      window.instance = await mount(document.querySelector('main'), {
+        organization:'example', location:'/workbook/' + id, user:{actorId:'one'}, navigate:()=>true,
+        async request(path, options) {
+          if (path.startsWith('/settings/')) return {revision:0, values:{}};
+          if (options?.method && options.method !== 'GET') window.writes.push(options.method + ' ' + path);
+          return {id, revision:1, title:'Existing', content, role:'owner', items:[], entries:[]};
+        },
+      });
+    }, content);
+    await page.getByRole('alert').getByText('This workbook could not be read. The stored workbook was not changed.').waitFor({timeout:5000});
+    assert.equal(await page.getByTestId('grid-canvas').count(), 0);
+    await page.waitForTimeout(1500);
+    assert.deepEqual(await page.evaluate(() => window.writes), []);
+  }
+  console.log('PASS a stored workbook that cannot be read ends with a message and is not written');
+}
 const read = page => page.locator(".fp-sheets").getAttribute("data-theme", {timeout:5000});
 try {
   const first = await open();
@@ -173,5 +197,6 @@ try {
   await mount(second, true, 'two');
   assert.notEqual(await read(second), "dark");
   await editor();
+  await malformed();
   console.log('PASS migration once, cross-browser preferences, offline warning and cache isolation');
 } finally { await browser.close(); }
