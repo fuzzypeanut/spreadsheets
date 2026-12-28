@@ -454,6 +454,41 @@ describe('files made to exhaust the importer', () => {
     expect(() => readParts(parts(sheets(2, () => 'r')), 64)).toThrow(/same part/);
   });
 
+  it('does not count chart sheets as worksheets', async () => {
+    const x = new ExcelJS.Workbook();
+    for (let i = 0; i < 40; i++) x.addWorksheet('S' + i).getCell('A1').value = i;
+    const { default: JSZip } = await import('jszip');
+    const zip = await JSZip.loadAsync((await x.xlsx.writeBuffer()) as ArrayBuffer);
+    const edit = async (path: string, change: (xml: string) => string) => zip.file(path, change(await zip.file(path)!.async('string')));
+    const each = (f: (i: number) => string) => Array.from({ length: 30 }, (_, i) => f(i + 1)).join('');
+    await edit('xl/workbook.xml', (xml) => xml.replace('</sheets>', each((i) => `<sheet name="Chart${i}" sheetId="${100 + i}" r:id="c${i}"/>`) + '</sheets>'));
+    await edit('xl/_rels/workbook.xml.rels', (xml) => xml.replace('</Relationships>', each((i) => `<Relationship Id="c${i}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/chartsheet" Target="chartsheets/sheet${i}.xml"/>`) + '</Relationships>'));
+    await edit('[Content_Types].xml', (xml) => xml.replace('</Types>', each((i) => `<Override PartName="/xl/chartsheets/sheet${i}.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.chartsheet+xml"/>`) + '</Types>'));
+    for (let i = 1; i <= 30; i++) zip.file(`xl/chartsheets/sheet${i}.xml`, '<chartsheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"/>');
+    const { doc } = await importXLSX(await zip.generateAsync({ type: 'arraybuffer' }), 'charts');
+    expect(doc.sheets.map((s) => s.name)).toEqual(Array.from({ length: 40 }, (_, i) => 'S' + i));
+  });
+
+  it('limits the total text of shared formulas', async () => {
+    const file = async (cells: number, formula: string) => {
+      const x = new ExcelJS.Workbook();
+      const ws = x.addWorksheet('S');
+      ws.getCell('B1').value = { formula, result: 1 };
+      for (let r = 2; r <= cells; r++) ws.getCell(r, 2).value = { sharedFormula: 'B1', result: 1 } as ExcelJS.CellSharedFormulaValue;
+      return (await x.xlsx.writeBuffer()) as ArrayBuffer;
+    };
+    const long = 'A1' + '+1'.repeat(2000);
+    const { doc } = await importXLSX(await file(3, long), 'shared');
+    expect(Workbook.fromJSON(doc).sheets[0].get(2, 1)!.f).toBe('A3' + '+1'.repeat(2000));
+    await expect(importXLSX(await file(4100, long), 'shared')).rejects.toThrow(/shared formulas in this file are too large/);
+    // A formula that is too long is converted once, not for every cell.
+    const tooLong = await file(20_000, 'A1' + '+1'.repeat(3000));
+    const start = performance.now();
+    const { report } = await importXLSX(tooLong, 'long');
+    expect(report.lost.join(' ')).toContain('replaced by their last results');
+    expect(performance.now() - start).toBeLessThan(10_000);
+  });
+
   it('refuses more names than a workbook can hold, and shortens long text to the size the server accepts', async () => {
     const names = Object.fromEntries(Array.from({ length: 4097 }, (_, i) => ['Area_' + i, 'S!$A$1:$B$2']));
     await expect(importXLSX(await withNames(names), 'names')).rejects.toThrow(/4,096 named ranges/);

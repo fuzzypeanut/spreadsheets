@@ -124,13 +124,13 @@ export function readParts(read: (name: string) => string | undefined, maxSheets:
   if (calc?.attrs.refMode === 'R1C1') out.lost.add('R1C1 reference style is unsupported. References are shown in A1 style.');
   for (const p of walk(workbook, 'workbookProtection')) if (yes(p.attrs.lockStructure) || yes(p.attrs.lockWindows)) out.lost.add('Workbook protection was not imported; its sheets can be changed.');
 
-  const paths = new Map(relations('xl/workbook.xml').map((r) => [r.id, r.path]));
-  const sheets = [...walk(workbook, 'sheet')];
-  if (sheets.length > maxSheets) throw new Error(`The file has more than ${maxSheets} worksheets.`);
-  for (const sheet of sheets) {
+  const targets = new Map(relations('xl/workbook.xml').map((r) => [r.id, r]));
+  const sheets = [...walk(workbook, 'sheet')].map((sheet) => ({ sheet, target: targets.get(Object.entries(sheet.attrs).find(([k]) => /(^|:)id$/.test(k))?.[1] ?? '') }));
+  // Chart sheets are listed here too, but they are not imported.
+  if (sheets.filter((s) => s.target?.type.endsWith('/worksheet')).length > maxSheets) throw new Error(`The file has more than ${maxSheets} worksheets.`);
+  for (const { sheet, target: { path } = { path: undefined } } of sheets) {
     const name = sheet.attrs.name ?? '';
     out.sheetNames.push(name);
-    const path = paths.get(Object.entries(sheet.attrs).find(([k]) => /(^|:)id$/.test(k))?.[1] ?? '');
     if (path && used.has(path)) throw new Error('Two worksheets use the same part of the XLSX package.');
     const xml = path && once(path);
     if (!xml) continue;

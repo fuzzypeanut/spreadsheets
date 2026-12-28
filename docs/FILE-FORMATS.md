@@ -34,8 +34,10 @@ is cut at 32,768 bytes and reported. The server checks every limit again when th
 workbook is saved, including the size of the whole document.
 
 Named formulas are written out within fixed limits. A name that refers to itself or
-gets longer than 4,096 characters stays in the formula, which shows `#NAME?`. In the
-browser, an import or export that takes longer than two minutes is stopped.
+gets longer than 4,096 characters stays in the formula, which shows `#NAME?`. Names,
+including named constants, and the copies of shared formulas may together add up to
+16 million characters to the formulas of a file. A file that needs more is refused. In
+the browser, an import or export that takes longer than two minutes is stopped.
 
 Calendar dates in 1904 workbooks are converted to the 1900 system. Times and
 elapsed durations keep their fractional-day representation. Numeric constants

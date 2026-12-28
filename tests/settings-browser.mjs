@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import {readFile} from 'node:fs/promises';
 import {chromium} from 'playwright-core';
 
 // Exercise the real native bundle in independent contexts, with settings transport simulated.
@@ -67,13 +68,14 @@ async function editor() {
         async request(path, options) {
           const last = window.writes.at(-1)?.values[key];
           if (path.startsWith('/settings/') && offline) throw new Error('offline');
+          if (window.down) throw Object.assign(new Error('unavailable'), {status:503});
+          if (path.includes('operation=draft-key')) return {key:'A'.repeat(43)};
           if (path === '/settings/effective') return {values:{[key]:last ? {value:last, source:'personal'} : null}};
           if (path === '/settings/personal') {
             if (options?.body) window.writes.push(JSON.parse(options.body));
             const saved = window.writes.at(-1)?.values ?? {};
             return {revision:window.writes.length, values:saved};
           }
-          if (path.startsWith('/draft-key/')) return {key:'A'.repeat(43)};
           if (path.startsWith('/workbooks?')) return {id, revision:1, title:'Existing', content, role:'owner',
             starred:false, preview:[], updatedAt:'2026-01-01T00:00:00Z', items:[], entries:[]};
           return {items:[], entries:[]};
@@ -113,7 +115,44 @@ async function editor() {
   const notice = await page.getByText(/Settings could not be loaded/).boundingBox();
   assert.ok(notice && notice.y >= 0 && notice.y + notice.height <= 800, 'The warning is outside the window: ' + JSON.stringify(notice));
   if (process.env.FP_TEST_SCREENSHOT) await page.screenshot({path:process.env.FP_TEST_SCREENSHOT});
+  await draftOnClose(page);
   console.log('PASS workspace theme, saved choice, return to the workspace theme and a visible offline warning in the editor');
+}
+// The Shell unmounts the editor before it reloads the page. The newest edit must be in the draft when that is done,
+// however slow the browser is.
+const slowDrafts = page => page.evaluate(() => {
+  const encrypt = crypto.subtle.encrypt.bind(crypto.subtle);
+  crypto.subtle.encrypt = async (...args) => {
+    await new Promise(resolve => setTimeout(resolve, 300));
+    return encrypt(...args);
+  };
+});
+const closeEditor = page => page.evaluate(async () => {
+  await window.instance.unmount();
+  const db = await new Promise((resolve, reject) => {
+    const request = indexedDB.open('fp.spreadsheets.encrypted-drafts', 1);
+    request.onsuccess = () => resolve(request.result);
+    request.onerror = () => reject(request.error);
+  });
+  const all = db.transaction('drafts').objectStore('drafts').getAll();
+  await new Promise(resolve => { all.onsuccess = resolve; });
+  db.close();
+  return all.result.length;
+});
+async function draftOnClose(page) {
+  await page.evaluate(() => { window.down = true; });
+  await slowDrafts(page);
+  const grid = await page.getByTestId('grid-canvas').boundingBox();
+  await page.mouse.click(grid.x + 96, grid.y + 34);
+  await page.keyboard.type('42');
+  await page.keyboard.press('Enter');
+  await page.keyboard.type('77'); // The cell editor stays open.
+  assert.equal(await closeEditor(page), 1, 'the editor closed before its draft was written');
+  await page.evaluate(() => { window.down = false; return window.start(false); });
+  const [download] = await Promise.all([page.waitForEvent('download'), page.getByRole('button', {name:'Download draft'}).click()]);
+  const draft = await readFile(await download.path(), 'utf8');
+  for (const cell of [/"v":42/, /"v":77/]) assert.match(draft, cell);
+  console.log('PASS an edit made just before the editor closes is in the local draft, with the text of an open cell editor');
 }
 const read = page => page.locator(".fp-sheets").getAttribute("data-theme", {timeout:5000});
 try {

@@ -67,6 +67,8 @@ export interface Menu {
 export const REF_COLORS = ['#1a73e8', '#d93025', '#7e3794', '#188038', '#e8710a', '#12b5cb', '#c5221f', '#9334e6'];
 
 const AUTOSAVE_MS = 800;
+const RETRY_MS = 2000;
+const MAX_RETRY_MS = 15_000;
 type Sel = Selection & { focus: { row: number; col: number } };
 const ORIGIN: Sel = { ranges: [{ r1: 0, c1: 0, r2: 0, c2: 0 }], active: { row: 0, col: 0 }, focus: { row: 0, col: 0 } };
 
@@ -112,6 +114,7 @@ export class App {
   private sessionRevision = false;
   private saveJob: Promise<void> | null = null;
   private editGeneration = 0;
+  private retryDelay = RETRY_MS;
 
   constructor(services: Services) {
     this.services = services;
@@ -216,10 +219,12 @@ export class App {
       onAccess: (role)=>{
         if (role) {
           this.access=role;
-          if (this.readOnly) {this.localDraft=undefined;this.recoveredDraft=undefined;}
+          if (this.readOnly) {this.localDraft?.close();this.localDraft=undefined;this.recoveredDraft=undefined;}
+          else if (!this.localDraft) this.startDraft(id);
           return;
         }
         this.docId='';
+        this.localDraft?.close();
         this.localDraft=undefined;
         this.recoveredDraft=undefined;
         this.peers=[];
@@ -230,7 +235,9 @@ export class App {
       },
       onSnapshot: snapshot=>this.setWorkbook(Workbook.fromJSON(snapshot)),
       rebaseCells: (ops,base)=>{
-        if (this.editor) return false;
+        // An open cell editor keeps its own text. An update to that very cell is refused, and the editor shows the conflict.
+        const editing=this.editor;
+        if (editing && ops.some(op=>op.t==='cell' && op.s===editing.sheetId && op.r===editing.row && op.c===editing.col)) return false;
         const sheets=new Map(base.sheets.map(sheet=>[sheet.id,new Map(sheet.cells.map(([r,c,cell])=>[r*16384+c,cell]))]));
         for (const op of ops) {
           if (!this.wb.hasSheet(op.s) ||
@@ -242,19 +249,20 @@ export class App {
         return true;
       },
     }) ?? null;
-    this.localDraft=this.readOnly ? undefined : this.services.localDraft?.(id,()=>{
-      this.draftNotice='Local draft recovery is unavailable. Download a recovery copy if the workbook cannot save.';
-    });
-    if (this.localDraft) {
-      const journal=this.localDraft;
-      void journal.recovery().then(draft=>{
-        if (this.docId===id && this.localDraft===journal && !this.readOnly) this.recoveredDraft=draft;
-      }).catch(()=>{
-        if (this.docId===id && this.localDraft===journal) this.draftNotice='Local draft recovery is unavailable.';
-      });
-    }
+    this.localDraft?.close();
+    this.localDraft=undefined;
+    if (!this.readOnly) this.startDraft(id);
     this.sessionRevision = false;
     if (!this.services.native) setDocHash(id);
+  }
+
+  private startDraft(id:string) {
+    const unavailable='Local draft recovery is unavailable. Download a recovery copy if the workbook cannot save.';
+    this.localDraft=this.services.localDraft?.(id,failed=>{
+      if (failed) this.draftNotice=unavailable;
+      else if (this.draftNotice===unavailable) this.draftNotice='';
+    });
+    void this.nextDraft();
   }
 
   setWorkbook(wb: Workbook) {
@@ -291,7 +299,9 @@ export class App {
   private scheduleSave() {
     this.editGeneration++;
     this.saving = 'unsaved';
-    this.localDraft?.remember(()=>this.wb.toJSON());
+    // Later, `this.wb` can be another workbook, or a blank one when access has ended.
+    const wb=this.wb;
+    this.localDraft?.remember(()=>wb.toJSON());
     if (this.saveTimer) clearTimeout(this.saveTimer);
     this.saveTimer = setTimeout(() => this.flushSave(), AUTOSAVE_MS);
   }
@@ -320,10 +330,18 @@ export class App {
         if (generation === this.editGeneration) break;
       } while (this.docId === docId);
       this.saving = 'saved';
+      this.retryDelay = RETRY_MS;
       this.localDraft?.confirmed();
       if (!this.services.native) setTitle(this.wb.title);
     } catch (error) {
       this.saving = 'error';
+      if (this.services.transient?.(error)) {
+        // The service is unreachable or restarting. Keep trying, so the last edit before a disconnection is not left unsaved.
+        if (!this.saveTimer) this.saveTimer = setTimeout(() => this.flushSave(), this.retryDelay);
+        const repeated = this.retryDelay > RETRY_MS;
+        this.retryDelay = Math.min(MAX_RETRY_MS, this.retryDelay * 2);
+        if (repeated) return;
+      }
       if (this.services.native) this.notify(error instanceof Error ? error.message : 'Could not save the workbook.', 'error');
     }
   }
@@ -335,9 +353,21 @@ export class App {
     if (this.saving === 'saved') this.services.returnToLibrary();
   }
 
+  /** Offers the newest local draft that was not offered yet. */
+  private async nextDraft() {
+    const journal=this.localDraft;
+    try {
+      const draft=await journal?.recovery();
+      if (this.localDraft===journal && !this.readOnly) this.recoveredDraft=draft;
+    } catch {
+      if (this.localDraft===journal) this.draftNotice='Local draft recovery is unavailable.';
+    }
+  }
+
   async discardDraft() {
     await this.recoveredDraft?.discard();
     this.recoveredDraft=undefined;
+    await this.nextDraft();
   }
 
   async recoverDraft() {
@@ -363,6 +393,9 @@ export class App {
   }
 
   dispose() {
+    // Text in an open cell editor reaches the local draft here. Autosave no longer runs.
+    if (this.editor) this.commitEdit('none');
+    this.localDraft?.close();
     if (this.saveTimer) clearTimeout(this.saveTimer);
     if (this.toastTimer) clearTimeout(this.toastTimer);
     this.collab?.leave();
