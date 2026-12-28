@@ -40,10 +40,6 @@ or share one long formula, so a file is refused as well when its cells together 
 than 50,000,000 characters. Styles on whole rows or columns, and rules, names and links
 for a whole sheet, have no such limit.
 
-When formulas read more than 50,000,000 other formula cells in all, the workbook opens but
-is not calculated. Every formula then shows `#NUM!` until a change brings it below that
-number. This holds for every workbook, not only for imported ones.
-
 Text is cut at 32,768 bytes and reported. The server checks every limit again when the
 workbook is saved, including the size of the whole document.
 

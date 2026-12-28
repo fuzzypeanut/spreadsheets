@@ -67,9 +67,6 @@ interface RangeEntry extends Rect {
 }
 
 const WIDE = 64;
-/** Links from formula cells to the formulas that read them, in one calculation. Each one takes memory. */
-const MAX_LINKS = 50_000_000;
-const OVERLOAD = new Error('Too many links between formulas.');
 
 /** Spatial index of formulas that depend on rectangular ranges of one sheet. */
 class RangeIndex {
@@ -143,8 +140,6 @@ export class Engine implements EvalHost {
   private evalCount = 0;
   private rangeCache = new Map<string, Matrix>();
   private rangeCacheCells = 0;
-  /** The formulas have too many links and were not calculated. The next change calculates all of them again. */
-  private overloaded = false;
   /** Override the clock (tests). */
   clock: () => Date = () => new Date();
 
@@ -317,7 +312,7 @@ export class Engine implements EvalHost {
     const out = new Set<string>();
     for (const id of seen) {
       const c = this.byId[id];
-      if (!c || this.overloaded) continue;
+      if (!c) continue;
       const area = c.spill ?? { r1: c.row, c1: c.col, r2: c.row, c2: c.col };
       for (let r = area.r1; r <= area.r2; r++)
         for (let cc = area.c1; cc <= area.c2; cc++) {
@@ -356,7 +351,6 @@ export class Engine implements EvalHost {
     this.blocked.clear();
     this.rangeCache.clear();
     this.rangeCacheCells = 0;
-    this.overloaded = false;
     const seeds: Seed[] = [];
     this.src.forEachFormula((sheetId, row, col, f) => {
       const c = this.compile(sheetId, row, col, f);
@@ -367,7 +361,6 @@ export class Engine implements EvalHost {
 
   /** Incrementally update after the given cells changed in the source. */
   update(cells: { sheetId: string; row: number; col: number }[]): RecalcStats {
-    if (this.overloaded) return this.rebuild();
     const seeds: Seed[] = [];
     for (const { sheetId, row, col } of cells) {
       const s = this.st(sheetId);
@@ -394,7 +387,7 @@ export class Engine implements EvalHost {
 
   /** Recompute volatile functions (NOW, RAND, ...). */
   recalcVolatile(): RecalcStats {
-    return this.overloaded ? { evaluated: 0, ms: 0 } : this.recalc([]);
+    return this.recalc([]);
   }
 
   // ------------------------------------------------------------ compile
@@ -518,31 +511,23 @@ export class Engine implements EvalHost {
 
     // Breadth-first walk collecting edges between dirty formulas.
     const succ: number[][] = [];
-    let links = 0;
-    try {
-      for (let qi = 0; qi < queue.length; qi++) {
-        const id = queue[qi];
-        const c = this.byId[id]!;
-        const edges: number[] = [];
-        const link = (d: number) => {
-          if (++links > MAX_LINKS) throw OVERLOAD;
-          edges.push(d);
-          add(d);
-        };
-        this.cellDependents(c.st, c.k, link);
-        if (c.spill) {
-          for (let r = c.spill.r1; r <= c.spill.r2; r++)
-            for (let cc = c.spill.c1; cc <= c.spill.c2; cc++) {
-              const k = r * MAX_COLS + cc;
-              if (k !== c.k) this.cellDependents(c.st, k, link);
-            }
-        }
-        succ[qi] = edges;
+    for (let qi = 0; qi < queue.length; qi++) {
+      const id = queue[qi];
+      const c = this.byId[id]!;
+      const edges: number[] = [];
+      const link = (d: number) => {
+        edges.push(d);
+        add(d);
+      };
+      this.cellDependents(c.st, c.k, link);
+      if (c.spill) {
+        for (let r = c.spill.r1; r <= c.spill.r2; r++)
+          for (let cc = c.spill.c1; cc <= c.spill.c2; cc++) {
+            const k = r * MAX_COLS + cc;
+            if (k !== c.k) this.cellDependents(c.st, k, link);
+          }
       }
-    } catch (e) {
-      if (e !== OVERLOAD) throw e;
-      this.overload();
-      return { evaluated: this.evalCount, ms: performance.now() - t0 };
+      succ[qi] = edges;
     }
     // Map ids to queue positions for Kahn's algorithm.
     const pos = new Map<number, number>();
@@ -605,27 +590,6 @@ export class Engine implements EvalHost {
       this.recalc(next, depth + 1);
     } else this.spillChanged = [];
     return { evaluated: this.evalCount, ms: performance.now() - t0 };
-  }
-
-  /** Shows an error in every formula, because it is not known which of them depend on the ones that have too many links. */
-  private overload() {
-    this.overloaded = true;
-    const error = err('#NUM!', 'The formulas in this workbook refer to too many other formulas to be calculated.');
-    for (const s of this.sheets.values()) {
-      s.values.clear();
-      s.spillOwner.clear();
-      s.pcols.clear();
-      for (const [k, c] of s.formulas) {
-        c.state = CLEAN;
-        c.spill = c.blocked = undefined;
-        s.values.set(k, error);
-      }
-    }
-    this.spilled.clear();
-    this.blocked.clear();
-    this.spillChanged = [];
-    this.rangeCache.clear();
-    this.rangeCacheCells = 0;
   }
 
   /** Tarjan's SCC (iterative) over queue positions; returns positions on cycles. */

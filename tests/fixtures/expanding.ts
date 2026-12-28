@@ -34,9 +34,6 @@ const merged = (...refs: string[]) => `<mergeCells>${refs.map((ref) => `<mergeCe
 const rows = (n: number, row: (r: number) => string) => data(Array.from({ length: n }, (_, i) => row(i + 1)).join(''));
 
 const cells = (n: number, cols: number, cell: (ref: string) => string) => rows(n, (r) => `<row r="${r}">` + Array.from({ length: cols }, (_, c) => cell(String.fromCharCode(65 + c) + r)).join('') + '</row>');
-/** A1 is 1. All other cells share a formula that adds up `area`, which holds them too. */
-const sums = (n: number, cols: number, area: string) => cells(n, cols, (ref) => ref === 'A1' ? '<c r="A1"><v>1</v></c>'
-  : `<c r="${ref}"><f t="shared" si="0"${ref === 'B1' ? ` ref="A1:Z${n}">SUM(${area})</f>` : '/>'}<v>0</v></c>`);
 /** Every cell points to the same text. */
 const texts = (n: number, cols: number) => cells(n, cols, (ref) => `<c r="${ref}" t="s"><v>0</v></c>`);
 const runs = (n: number) => '<si>' + '<r><rPr><b/></rPr><t>a</t></r><r><t>b</t></r>'.repeat(n / 2) + '</si>';
@@ -77,8 +74,6 @@ export const OPENED: Record<string, () => Parts> = {
   'a sheet with a very large number': () => ({ sheets: [data(value), data(value)], ids: [2_000_000_000, 7] }),
   'merged areas just within the limit': () => ({ sheets: [data(value) + merged('A1:Z38400')] }),
   'far cells just within the limit': () => ({ sheets: [rows(3000, (r) => `<row r="${r}"><c r="${r === 1 ? 'A1' : 'XFD' + r}"><v>1</v></c></row>`)] }),
-  'very many formulas that add up the whole sheet': () => ({ sheets: [sums(5000, 20, ALL.replace(/[A-Z]+|\d+/g, '$$$&'))] }),
-  'formulas that read each other within the limit': () => ({ sheets: [sums(500, 10, '$A$1:$J$500')] }),
   'texts just within the limit': () => ({ sheets: [cells(1500, 1, (ref) => ref === 'A1' ? '<c r="A1"><v>1</v></c>' : `<c r="${ref}" t="s"><v>0</v></c>`)], strings: `<si><t>${'a'.repeat(32_768)}</t></si>` }),
   'one cell far down on many sheets': () => ({ sheets: Array(64).fill(data('<row r="250000"><c r="A250000"><v>1</v></c></row>')) }),
   'one cell far to the right on many sheets': () => ({ sheets: Array(64).fill(data('<row r="1"><c r="A1"><v>1</v></c><c r="XFD1"><v>1</v></c></row>')) }),

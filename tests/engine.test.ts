@@ -1,8 +1,6 @@
 // Calculation correctness fixtures. Expected values come from documented
 // spreadsheet behaviour (function reference examples), not from this engine.
 import { describe, expect, it } from 'vitest';
-import { Workbook } from '../src/model/workbook';
-import type { Cell } from '../src/model/types';
 import { book, set, v, val, show, loc } from './helpers';
 
 const DATA: Record<string, string | number | boolean> = {
@@ -346,19 +344,3 @@ it('has densities at the start of a distribution and averages deviations in line
   expect(v(book({ A1: '=AVEDEV(SEQUENCE(200000))' }), 'A1')).toBe(50_000);
   expect(performance.now() - start).toBeLessThan(2000);
 });
-
-it('gives up on formulas that all read each other, and calculates again after they are gone', () => {
-  const blank = Workbook.blank().toJSON();
-  const size = 7200; // squared, this is more than 50,000,000 links
-  const formulas = Array.from({ length: size }, (_, r) => [r, 1, { f: `INDEX($B$1:$B$${size},1)` }] as [number, number, Cell]);
-  const wb = Workbook.fromJSON({ ...blank, sheets: [{ ...blank.sheets[0], cells: [[0, 0, { v: 2 }], [1, 0, { f: 'A1*2' }], [2, 0, { f: 'SEQUENCE(2)' }], ...formulas] }] });
-  expect(['A1', 'A2', 'A3', 'A4', 'B1', 'B7200'].map((a) => v(wb, a))).toEqual([2, '#NUM!', '#NUM!', null, '#NUM!', '#NUM!']);
-  set(wb, 'A1', 3);
-  expect(v(wb, 'A2')).toBe('#NUM!');
-  wb.apply(formulas.map(([r, c]) => ({ t: 'cell', s: wb.sheets[0].id, r, c, cell: null })));
-  expect(['A1', 'A2', 'A3', 'A4', 'B1'].map((a) => v(wb, a))).toEqual([3, 6, 1, 2, null]);
-  set(wb, 'A1', 4);
-  expect(v(wb, 'A2')).toBe(8);
-  wb.undo(); wb.undo();
-  expect(v(wb, 'A2')).toBe('#NUM!');
-}, 60_000);
