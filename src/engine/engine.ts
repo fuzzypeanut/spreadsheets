@@ -1142,7 +1142,9 @@ export class Engine implements EvalHost {
   private followDynamic() {
     for (let i = 0; i < 4 && this.followed && this.dynamic.size; i++) {
       this.followed = false;
-      this.recalc([...this.dynamic].map(({ st, k }) => ({ st, k })), 1);
+      // The limit has already stopped the formulas that are not allowed.
+      const seeds = [...this.dynamic].filter((c) => c.allowed !== false).map(({ st, k }) => ({ st, k }));
+      if (seeds.length) this.recalc(seeds, 1);
     }
     this.followed = false;
   }

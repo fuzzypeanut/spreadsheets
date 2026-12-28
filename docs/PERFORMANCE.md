@@ -70,5 +70,11 @@ The status bar shows the cell count and time of the most recent recalculation.
   `src/engine/engine.ts`). In the order of sheets, rows and columns, the formulas
   over the limit show `#NUM!` and everything else is calculated. The editor and
   the export reports say so, and "Paste values only" does not replace such
-  formulas. Files with 440,000 formulas that were made to be slow open in about 6
-  to 10 seconds on a 2023 laptop processor, and 440,000 simple ones in 3.
+  formulas.
+  Files with 440,000 formulas that were made to be slow opened in 6 to 13
+  seconds on a 2023 laptop processor that other work kept busy, and 440,000
+  simple formulas in 3 to 4.
+- A whole-column reference ends at the last used row, and arrays that spill count
+  as used. An array does not count its own cells, or it would grow with every
+  calculation. Arrays that make each other longer depend on the order of the
+  calculation.
