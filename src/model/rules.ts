@@ -158,6 +158,19 @@ function cmp(op: Validation['op'], v: number, a: number, b: number): boolean {
 
 /** Is a value valid under a rule? Empty values are always valid. */
 export function isValid(wb: Workbook, sheet: Sheet, rule: Validation, row: number, col: number, value: Scalar, text: string): boolean {
+  return whyInvalid(wb, sheet, rule, row, col, value, text) === undefined;
+}
+
+/** What to tell about a value that a rule does not accept, or undefined when it does. */
+export function whyInvalid(wb: Workbook, sheet: Sheet, rule: Validation, row: number, col: number, value: Scalar, text: string): string | undefined {
+  const ok = accepts(wb, sheet, rule, row, col, value, text);
+  if (ok === true) return undefined;
+  if (ok === false) return rule.help || describeRule(rule);
+  return `This rule could not be checked: ${describeRule(rule)}. ${ok.message}`;
+}
+
+/** Whether a rule accepts a value, or the error when the limit of the calculation kept it from being checked. */
+function accepts(wb: Workbook, sheet: Sheet, rule: Validation, row: number, col: number, value: Scalar, text: string): boolean | LimitError {
   if (value === null || value === '') return true;
   switch (rule.type) {
     case 'list':
@@ -184,7 +197,7 @@ export function isValid(wb: Workbook, sheet: Sheet, rule: Validation, row: numbe
       if (!ast) return true;
       const a = anchorOf(rule.ranges);
       const r = evaluateAt(wb.engine, ast, sheet.id, row, col, row - a.r, col - a.c);
-      return r === true || (typeof r === 'number' && r !== 0);
+      return r instanceof LimitError ? r : r === true || (typeof r === 'number' && r !== 0);
     }
   }
   return true;

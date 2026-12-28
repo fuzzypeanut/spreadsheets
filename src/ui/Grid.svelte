@@ -3,7 +3,7 @@
   import type { App } from './state.svelte';
   import { Geometry } from '../render/geometry';
   import { GridRenderer, readTheme, fontFor, type Theme } from '../render/renderer';
-  import { CondFormatter, validationAt, isValid, describeRule } from '../model/rules';
+  import { CondFormatter, validationAt, whyInvalid } from '../model/rules';
   import { isError, normRect, type Rect } from '../engine/types';
   import { chartData } from '../model/chartdata';
   import ChartView from './ChartView.svelte';
@@ -445,7 +445,8 @@
     else if (isError(v) && v.message && !app.editor) tip = { ...at, title: 'Error', text: v.message };
     else {
       const rule = s.meta.validations.length && cell ? validationAt(s, hit.row, hit.col) : undefined;
-      if (rule && !isValid(app.wb, s, rule, hit.row, hit.col, v, app.wb.displayText(s.id, hit.row, hit.col))) tip = { ...at, title: 'Invalid', text: rule.help || describeRule(rule) };
+      const why = rule && whyInvalid(app.wb, s, rule, hit.row, hit.col, v, app.wb.displayText(s.id, hit.row, hit.col));
+      if (why !== undefined) tip = { ...at, title: 'Invalid', text: why };
       else tip = null;
     }
   }

@@ -58,6 +58,11 @@ README should be treated as unsupported until a test says otherwise.
   `SUMIFS`, `AVERAGEIFS` and `MAXIFS` when the sizes differ. To repair such a
   formula, move it to a column that it does not read, or shorten the criteria
   range so that it ends above the formula.
+- **Some inverse functions are slow**: `BETA.INV`, `T.INV`, `F.INV` and `RATE` search
+  for their result, and one call takes about as long as reading 1,000 cells. The
+  limit above does not count that. `=BETA.INV($D$1:$D$700,3,$D50)` filled down 700
+  rows makes 490,000 calls and stopped the page for 8.7 seconds on a busy 2023
+  laptop.
 - Row heights grow automatically for wrapped text when it is entered or wrapped;
   they do not shrink automatically.
 - Number formats: fraction formats (`# ?/?`) and literal text in the middle of

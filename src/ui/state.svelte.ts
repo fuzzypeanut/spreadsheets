@@ -11,7 +11,7 @@ import {
   fillInputOps, adjustDecimals, removeDuplicatesOps, selectionStats, findAll, replaceOps, forEachExisting,
   type ClipData, type ClearWhat, type BorderMode, type PasteMode, type SortKey, type FindOptions, type FindMatch,
 } from '../model/commands';
-import { isValid, validationAt, listItems, describeRule } from '../model/rules';
+import { whyInvalid, validationAt, listItems } from '../model/rules';
 import { parseRangeRef, validName, rangeText } from '../model/a1';
 import { measureCell, measureWrappedHeight } from '../render/renderer';
 import type { Selection } from '../render/renderer';
@@ -694,8 +694,9 @@ export class App {
     if (rule && rule.strict && !text.startsWith('=') && text !== '') {
       const probe = inputOps(this.wb, sid, ed.row, ed.col, text)[0] as Extract<Op, { t: 'cell' }>;
       const v = probe.cell?.v ?? null;
-      if (!isValid(this.wb, s, rule, ed.row, ed.col, v, typeof v === 'string' ? v : text)) {
-        this.dialog = { kind: 'message', title: 'Invalid input', message: rule.help || describeRule(rule) };
+      const why = whyInvalid(this.wb, s, rule, ed.row, ed.col, v, typeof v === 'string' ? v : text);
+      if (why !== undefined) {
+        this.dialog = { kind: 'message', title: 'Invalid input', message: why };
         return false;
       }
     }

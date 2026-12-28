@@ -1,15 +1,16 @@
 // Formulas that read the same or growing ranges share their work. The results must not show it.
 import { afterEach, describe, expect, it } from 'vitest';
-import { LIMITS } from '../src/engine/engine';
+import { evaluateAt, LIMITS } from '../src/engine/engine';
 import { canFill, evaluate } from '../src/engine/evaluator';
-import { parseFormula, shiftFormula } from '../src/engine/parser';
+import { parseFormula, shiftFormula, type Node } from '../src/engine/parser';
 import { FUNCTIONS, toMatrix, type EvalHost } from '../src/engine/functions/registry';
 import { isError, LimitError, RefValue, type Scalar } from '../src/engine/types';
 import { exportXLSX } from '../src/io/xlsx';
 import { files } from '../src/io/files';
 import { chartData } from '../src/model/chartdata';
 import { copyData, pasteOps, removeDuplicatesOps, selectionStats, sortOps } from '../src/model/commands';
-import type { Cell, Chart, Op } from '../src/model/types';
+import type { Cell, Chart, Op, Validation } from '../src/model/types';
+import { whyInvalid } from '../src/model/rules';
 import { Workbook } from '../src/model/workbook';
 import { book, set, v, val } from './helpers';
 
@@ -409,6 +410,66 @@ describe('a workbook that is too expensive', () => {
     expect(missing(wb)).toEqual(keys.map(() => true));
   });
 
+  const missing = (w: Workbook, ...keys: string[]) => keys.filter((k) => val(w, k) instanceof LimitError);
+
+  it('calculates what reads only filled cells beside an array without a result', () => {
+    const wide = book({ A1: '=SEQUENCE(2000,2000)', C1: 5, C2: 6, E1: '=SUM(C1:C2)', E2: '=SUM(B1:C2)', E3: '=SUM(C:C)', E4: '=SUM(A5:A9)', E5: '=COUNT(1:1)' });
+    expect([missing(wide, 'A1', 'E1', 'E2', 'E3', 'E4', 'E5'), v(wide, 'E1')]).toEqual([['A1', 'E2', 'E4', 'E5'], 11]);
+    Object.assign(LIMITS, { reads: 300, formula: 0 });
+    const one = book({ C1: '=LET(x,SUMPRODUCT((A1:A400=1)*1),x+1)', E1: 1, E2: 2, E3: 3, E4: 4, G1: '=SUM(E1:E4)', G2: '=SUM(E1:E9)', G3: '=C1+1' });
+    expect([missing(one, 'C1', 'G1', 'G2', 'G3'), v(one, 'G1'), v(one, 'G2')]).toEqual([['C1', 'G3'], 10, 10]);
+  });
+
+  it('calculates the totals beside a column of names without results', () => {
+    Object.assign(LIMITS, { reads: 40_000, formula: 0 });
+    // A table right beside them, with one blank cell, and with an empty column between.
+    for (const [between, blank] of [[true], [true, 500], [false], [false, 500]] as [boolean, number?][]) {
+      const n = 1000, cells: Record<string, string | number> = {};
+      for (let r = 1; r <= n; r++) {
+        Object.assign(cells, { ['A' + r]: r % 7, ['B' + r]: r % 50, ['C' + r]: `=LET(x,SUMIF(A$1:A$${n},"<"&A${r}*B${r},B$1:B$${n}),IF(x>5,x,0))`, ['F' + r]: `=SUM(E$1:E${r})` });
+        if (r !== blank) Object.assign(cells, between ? { ['D' + r]: 1 } : {}, { ['E' + r]: 2 });
+      }
+      const wb = book(cells), rows = Array.from({ length: n }, (_, i) => i + 1);
+      expect(missing(wb, ...rows.map((r) => 'C' + r)).length).toBeGreaterThan(100);
+      expect(rows.filter((r) => v(wb, 'F' + r) !== 2 * (blank && r >= blank ? r - 1 : r))).toEqual([]);
+      expect(wb.engine.uncalculated(wb.sheets[0].id, { r1: 0, c1: 3, r2: n - 1, c2: 4 })).toBe(false);
+    }
+  });
+
+  it('follows the empty cells that an array could fill', () => {
+    Object.assign(LIMITS, { reads: 300, formula: 0 });
+    // An array could fill B1:C1 and what is below them.
+    const wb = book({ A1: '=SUMPRODUCT((F1:F400=1)*1)+{1,2,3}', B1: 1, B2: 2, B3: 3, D1: '=SUM(B1:B3)', D2: '=SUM(B1:C1)', D3: '=SUM(A2:A3)' });
+    expect(missing(wb, 'D1', 'D2', 'D3')).toEqual(['D3']);
+    set(wb, 'B1', null);
+    expect(missing(wb, 'D1', 'D2', 'D3')).toEqual(['D1', 'D2', 'D3']);
+    set(wb, 'B1', 4);
+    expect([missing(wb, 'D1', 'D2', 'D3'), v(wb, 'D1'), v(wb, 'D2')]).toEqual([['D3'], 9, 4]);
+    set(wb, 'A2', 7);
+    expect([missing(wb, 'D1', 'D2', 'D3'), v(wb, 'D3')]).toEqual([[], 7]);
+    set(wb, 'A2', null);
+    expect(missing(Workbook.fromJSON(wb.toJSON()), 'D1', 'D2', 'D3')).toEqual(['D3']);
+    expect(missing(wb, 'D1', 'D2', 'D3')).toEqual(['D3']);
+  });
+
+  it('knows from the row whether INDEX could give a whole column', () => {
+    Object.assign(LIMITS, { reads: 300, formula: 0 });
+    const wb = book({ A1: '=INDEX(F1:F400*1,H1,1)', H1: 2, F1: 5, F2: 6, C1: '=SUM(A2:A9)' });
+    expect(missing(wb, 'A1', 'C1')).toEqual(['A1']);
+    set(wb, 'H1', 0);
+    expect(missing(wb, 'A1', 'C1')).toEqual(['A1', 'C1']);
+    set(wb, 'H1', 3);
+    expect(missing(wb, 'A1', 'C1')).toEqual(['A1']);
+  });
+
+  it('says why a rule could not be checked', () => {
+    Object.assign(LIMITS, { reads: 300, formula: 0 });
+    const wb = book({ A1: '=SUMPRODUCT((F1:F400=1)*1)', B1: 3 }), sheet = wb.sheets[0];
+    const why = (f: string, help?: string) => whyInvalid(wb, sheet, { id: 'r', type: 'formula', values: [f], ranges: [{ r1: 0, c1: 1, r2: 0, c2: 1 }], strict: true, help } as Validation, 0, 1, 3, '3');
+    expect(why('B1>A1', 'Use a larger number')).toMatch(/could not be checked.*was not calculated/);
+    expect([why('B1>5', 'Use a larger number'), why('B1>5'), why('B1>1')]).toEqual(['Use a larger number', 'Custom formula =B1>5 must be true', undefined]);
+  });
+
   it('does not sort, format, chart or add up cells without a result', () => {
     Object.assign(LIMITS, { reads: 2_000_000, formula: 0 });
     const wb = heavy(800), s = wb.sheets[0].id, all = { r1: 0, c1: 0, r2: 799, c2: 1 };
@@ -465,9 +526,11 @@ describe('a workbook that is too expensive', () => {
     const wb = book({ A1: 1, A2: 'a', A3: 3, A4: true, A5: 5, B1: 2, B2: 4, B3: 'b', B5: 1, C1: 3, C2: 1 }), wrong = new Set<string>(), r = random(7);
     const pick = <T,>(a: T[]) => a[Math.floor(r() * a.length)];
     for (const d of FUNCTIONS.values())
-      for (let i = 0; i < 150; i++) {
+      for (let i = 0; i < 450; i++) {
         const args = Array.from({ length: Math.min(d.max, d.min + Math.floor(r() * 3)) }, () => pick(['A1:A5', 'A1:B5', 'A2:C2', 'B1:B5', '{1,2;3,4}', '1', '2', '3', '"a"', '"a,b"', '"A1:B2"', 'A1', 'A3', '">1"', 'TRUE', '0', '-1', 'FALSE']));
-        const f = `${d.name}(${args.join(',')})`;
+        // The same with names for the arguments, and as a row of INDEX.
+        const names = args.map((_, n) => 'arg_' + n), form = i % 3, call = `${d.name}(${(form ? names : args).join(',')})`;
+        const f = !form ? call : `LET(${args.map((a, n) => `${names[n]},${a},`).join('')}${form === 1 ? call : `z,${call},INDEX(${pick(['A1:A5', 'A1:B5', '{1,2;3,4}'])},z${pick(['', '+1', '*1', ',1', ',z'])})`})`;
         let x: unknown;
         try {
           x = evaluate(parseFormula(f), { host: wb.engine, sheetId: wb.sheets[0].id, row: 30, col: 9 });
@@ -475,9 +538,14 @@ describe('a workbook that is too expensive', () => {
           continue;
         }
         const several = (x instanceof RefValue && !x.isSingle) || (Array.isArray(x) && (x.length > 1 || x[0]?.length > 1));
-        if (several && !canFill(parseFormula(f), () => undefined)) wrong.add(f);
+        const value = (n: Node) => evaluateAt(wb.engine, n, wb.sheets[0].id, 30, 9);
+        if (several && !(canFill(parseFormula(f), () => undefined) && canFill(parseFormula(f), () => undefined, value))) wrong.add(f);
       }
     expect([...wrong].slice(0, 20)).toEqual([]);
+    const fills = (f: string) => canFill(parseFormula(f), () => undefined);
+    expect(['LET(x,SUMIF(A1:A5,1),x+1)', 'LET(x,A1:A5,y,SUM(x),IF(y>5,y,0))', 'LET(i,MATCH(1,A1:A5,0),INDEX(B1:B5,i+1))', 'INDEX(A1:B5,ROW()+1,COLUMN())', 'LET(x,A1:A5,INDEX(x,COUNTA(x)+1))', 'LET(x,1,LET(x,x+1,x))'].filter(fills)).toEqual([]);
+    const several = ['LET(x,A1:A5,x)', 'LET(x,1,x+A1:A5)', 'LET(f,LAMBDA(A1:A5),f())', 'LET(sum,LAMBDA(x,A1:A5),sum(1))', 'LET(x,A1,LET(x,A1:A5,x))', 'INDEX(A1:A5,C1)', 'INDEX(A1:A5,MATCH(1,A1:A5,0)-1)', 'INDEX(A1:A5,COUNT(A1:A5))', 'LET(x,A1:B5,INDEX(x,2))', 'LET(x,SEQUENCE(3),y,x,y*2)', 'LET(match,LAMBDA(x,0),INDEX(A1:A5,match(1)))'];
+    expect(several.filter((f) => !fills(f))).toEqual([]);
   }, 60_000);
 
   it('still pastes other errors as values', () => {
