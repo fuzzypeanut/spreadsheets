@@ -18,6 +18,8 @@
   const app = new App(services);
   let ready = $state(false);
   let problem = $state('Could not open this workbook.');
+  /** Set after a failed attempt to load. The editor keeps trying by itself. */
+  let tryNow = $state<(() => void) | undefined>();
 
   $effect(() => {
     if (!services.native) document.documentElement.dataset.theme = app.theme;
@@ -34,7 +36,7 @@
     (async () => {
       try {
         // The page may have been reloaded because the service is away. Keep loading until it is back.
-        if (initialId) await untilAvailable(() => app.openDocument(initialId), () => mounted);
+        if (initialId) await untilAvailable(() => app.openDocument(initialId), () => mounted, now => { tryNow = now; });
         else if (example) await app.openExample(example);
         else if (m) await app.openDocument(m[1]);
         else {
@@ -72,7 +74,8 @@
 </script>
 
 {#if services.native && !ready}
-  <p role="status">Loading workbook…</p>
+  <p role="status">{tryNow ? 'The workbook could not be loaded yet. Spreadsheets keeps trying.' : 'Loading workbook…'}</p>
+  {#if tryNow}<button onclick={tryNow}>Try again</button>{/if}
 {:else if services.native && !app.docId}
   <p role="alert">{problem}</p><button onclick={()=>services.returnToLibrary?.()}>Return to Spreadsheets</button>
 {:else}

@@ -178,6 +178,34 @@ async function malformed() {
   }
   console.log('PASS a stored workbook that cannot be read ends with a message and is not written');
 }
+// While the service is away the page says so, and the member does not have to wait for the next attempt.
+async function unavailable() {
+  const page = await open();
+  await page.evaluate(async () => {
+    const {mount} = await import('/main.js');
+    const id = crypto.randomUUID();
+    window.down = true;
+    window.instance = await mount(document.querySelector('main'), {
+      organization:'example', location:'/workbook/' + id, user:{actorId:'one'}, navigate:()=>true,
+      async request(path) {
+        if (path.startsWith('/settings/')) return {revision:0, values:{}};
+        if (window.down) throw Object.assign(new Error('unavailable'), {status:503});
+        const content = {format:'fuzzypeanut-sheets', version:1, title:'Existing', names:[], sheets:[{id:'sheet', name:'Ledger', cells:[],
+          meta:{merges:[], condFormats:[], validations:[], charts:[], comments:[], rowSizes:[], colSizes:[], hiddenRows:[], hiddenCols:[],
+            gridlines:true, dims:{rows:100, cols:10}, frozen:{rows:0, cols:0}}}]};
+        return {id, revision:1, title:'Existing', content, role:'owner', key:'A'.repeat(43), items:[], entries:[], peers:[], edits:[]};
+      },
+    });
+  });
+  await page.getByRole('status').getByText('The workbook could not be loaded yet.').waitFor({timeout:5000});
+  // Three attempts later the next one would start by itself only after eight seconds.
+  await page.waitForTimeout(8000);
+  await page.evaluate(() => { window.down = false; });
+  await page.getByRole('button', {name:'Try again'}).click();
+  await page.getByTestId('grid-canvas').waitFor({timeout:2000});
+  assert.equal(await page.getByRole('button', {name:'Try again'}).count(), 0);
+  console.log('PASS a workbook that does not load says so and can be tried again at once');
+}
 const read = page => page.locator(".fp-sheets").getAttribute("data-theme", {timeout:5000});
 try {
   const first = await open();
@@ -198,5 +226,6 @@ try {
   assert.notEqual(await read(second), "dark");
   await editor();
   await malformed();
+  await unavailable();
   console.log('PASS migration once, cross-browser preferences, offline warning and cache isolation');
 } finally { await browser.close(); }

@@ -98,6 +98,24 @@ it('repeats a save of the whole workbook with the same identifier', async () => 
   expect([value(service.content), service.revision]).toEqual(['b', 3]);
 });
 
+it('keeps a later change of a member when a named version is confirmed after it', async () => {
+  const service = new Service();
+  const app = new App(services());
+  await app.openDocument('book');
+  service.lose = { stored: true, answer: page };
+  await expect(app.saveRevision('Draft')).rejects.toMatchObject({ code: 'OPERATION_OUTCOME_UNKNOWN' });
+  service.content = withCells(service.content, { cells: [{ sheet: app.sheetId, entries: [[5, 0, { v: 'Ben' }]] }] });
+  service.revision++;
+  await vi.advanceTimersByTimeAsync(5000);
+  expect(app.wb.value(app.sheetId, 5, 0)).toBe('Ben');
+  app.wb.applyCollaborativeCells([{ t: 'cell', s: app.sheetId, r: 0, c: 0, cell: { v: 'Ana' } }]);
+  (app as unknown as { scheduleSave(): void }).scheduleSave();
+  await vi.advanceTimersByTimeAsync(20_000);
+  expect([app.saving, value(service.content), service.revision]).toEqual(['saved', 'Ana', 4]);
+  expect(service.content.sheets[0].cells.find(([row]: [number]) => row === 5)?.[2].v).toBe('Ben');
+  app.dispose();
+});
+
 it('waits while a proxy answers for the service as a workbook opens', async () => {
   const service = new Service();
   service.reads = [page, page];

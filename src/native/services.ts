@@ -132,9 +132,12 @@ export function hostedServices(request: Request, actor: string, organization:str
       const saved=delta
         ? await change<Summary>(request,path(id)+'&operation=edit','PUT',delta,revision,key)
         : await change<Summary>(request,path(id),'PUT',{title:content.title,content},revision,key);
-      revisions.set(id,saved.revision);
       pending.delete(id);
-      savedWorkbooks.set(id,content);
+      // The workbook may have been read again, with later changes of others, before this answer came. Never go back.
+      if (saved.revision>(revisions.get(id)??0)) {
+        revisions.set(id,saved.revision);
+        savedWorkbooks.set(id,content);
+      }
       return saved;
     } catch(error) {
       // Without a readable answer the save may be stored. It is then sent again unchanged.
