@@ -32,7 +32,6 @@
   function commitTitle() {
     editingTitle = false;
     app.rename(title);
-    app.focusGrid();
   }
 
   const saveLabel = $derived(
@@ -61,16 +60,16 @@
         onkeydown={(e) => {
           if (e.key === 'Enter') {
             e.preventDefault();
-            (e.currentTarget as HTMLInputElement).blur();
+            app.focusGrid();
           }
           if (e.key === 'Escape') {
             title = app.wb.title;
-            (e.currentTarget as HTMLInputElement).blur();
+            app.focusGrid();
           }
         }}
         size={Math.max(8, title.length + 1)}
       />
-      <span class="save" title={saveLabel} aria-label={saveLabel} data-testid="save-status">
+      <span class="save" role="img" title={saveLabel} aria-label={saveLabel} data-testid="save-status">
         <Icon path={app.saving === 'saved' ? cloudDone : app.saving === 'error' ? cloudAlert : cloudSync} size={18} />
       </span>
       {#if app.readOnly}

@@ -1,13 +1,21 @@
 <script lang="ts">
-  import type { Snippet } from 'svelte';
+  import { onMount, type Snippet } from 'svelte';
   import Icon from './Icon.svelte';
   import { close } from './icons';
 
   let { title, onclose, children, actions, width = 480, modal = true }: { title: string; onclose: () => void; children: Snippet; actions?: Snippet; width?: number; modal?: boolean } = $props();
   let box: HTMLDivElement | undefined = $state();
 
+  const opener = document.activeElement as HTMLElement | null;
+
+  onMount(() => () => {
+    // The caller may have moved the focus on purpose, usually to the grid.
+    if (document.activeElement === document.body && opener?.isConnected) opener.focus({ preventScroll: true });
+  });
+
   $effect(() => {
-    const first = box?.querySelector<HTMLElement>('input, textarea, select, button.primary');
+    // A dialog that only shows something has no field, so its Close button takes the focus.
+    const first = box?.querySelector<HTMLElement>('input, textarea, select, button.primary') ?? box?.querySelector<HTMLElement>('.x');
     first?.focus();
   });
 
@@ -15,6 +23,15 @@
     if (e.key === 'Escape') {
       e.stopPropagation();
       onclose();
+    }
+    if (e.key === 'Tab' && modal && box) {
+      const stops = [...box.querySelectorAll<HTMLElement>('button, input, select, textarea, a[href], [tabindex="0"]')]
+        .filter((x) => !x.matches(':disabled') && x.getClientRects().length > 0);
+      const [from, to] = e.shiftKey ? [stops[0], stops.at(-1)] : [stops.at(-1), stops[0]];
+      if (to && (document.activeElement === from || document.activeElement === box)) {
+        e.preventDefault();
+        to.focus();
+      }
     }
   }
 </script>

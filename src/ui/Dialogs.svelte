@@ -38,6 +38,7 @@
     ['New line in cell', 'Alt+Enter'],
     ['Toggle absolute reference', 'F4'],
     ['Cancel editing', 'Esc'],
+    ['Leave the grid', 'Esc, then Tab'],
     ['Copy / Cut / Paste', `${MOD}C / ${MOD}X / ${MOD}V`],
     ['Paste values only', `${MOD}Shift+V`],
     ['Undo / Redo', `${MOD}Z / ${MOD}Y`],
