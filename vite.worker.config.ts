@@ -1,8 +1,9 @@
 import {defineConfig} from 'vite';
+import {exceljs} from './vite.exceljs';
 import {notices} from './notices.mjs';
 
 export default defineConfig({
-  plugins:[notices()],
+  plugins:[exceljs(),notices()],
   build:{
     outDir:'dist-native-worker',
     target:'es2022',

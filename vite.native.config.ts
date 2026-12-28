@@ -1,12 +1,13 @@
 import {readFileSync} from 'node:fs';
 import {defineConfig} from 'vite';
+import {exceljs} from './vite.exceljs';
 import {svelte} from '@sveltejs/vite-plugin-svelte';
 import {notices} from './notices.mjs';
 
 export default defineConfig({
   base:'./',
   define:{__FP_NATIVE__:'true'},
-  plugins:[svelte(),{
+  plugins:[svelte(),exceljs(),{
     name:'signed-spreadsheets-styles',
     enforce:'post',
     generateBundle(_options,bundle){
@@ -30,6 +31,7 @@ export default defineConfig({
       }
     },
   },notices()],
+  worker:{plugins:()=>[exceljs()]},
   build:{
     outDir:'dist-native',
     target:'es2022',
