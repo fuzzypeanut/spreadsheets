@@ -35,6 +35,23 @@ README should be treated as unsupported until a test says otherwise.
 - `FILTER` with no matches and no `if_empty` value returns `#N/A` (Google) rather than `#CALC!` (Excel).
 - Whole-column references (`A:A`) are evaluated over the used area, so
   `COUNTBLANK(A:A)` counts blanks only up to the last used row.
+- **Large sheets can block the page.** The calculation runs in the page and cannot
+  be cancelled. On a busy 2023 laptop, opening a sheet with 150,000 formulas, or
+  inserting a row in it, stopped the page for about 2 seconds. With 440,000 simple
+  formulas it was 3 to 4 seconds, and with 440,000 slow ones mostly 6 to 13 and at
+  most 20 seconds.
+- **Some formulas are slow on every row of a long table**, because each one reads
+  its whole range: `SUMIF` with `>` or `<`, `SUMPRODUCT` with a comparison, and
+  `STDEV` over a growing range. With 20,000 of them the page can stop for 4 to 7
+  seconds. Beyond a fixed amount of work the remaining formulas show `#NUM!`, and
+  a notice above the sheet says so. With 20,000 rows, `SUMPRODUCT` with a
+  comparison reaches this after about 900 formulas and `SUMIF` with `>` after
+  about 4,600. Shorter ranges help, and so does `SUMIF` with a value instead of
+  `SUMPRODUCT`.
+- `SUMIF`, `AVERAGEIF` and the functions ending in `IFS` read as many cells as
+  their first criteria range has, starting at the first cell of the range to add
+  up, as Excel does for `SUMIF`. A formula inside those cells is a circular
+  reference.
 - Row heights grow automatically for wrapped text when it is entered or wrapped;
   they do not shrink automatically.
 - Number formats: fraction formats (`# ?/?`) and literal text in the middle of

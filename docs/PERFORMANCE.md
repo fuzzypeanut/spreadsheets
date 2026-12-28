@@ -64,6 +64,8 @@ The status bar shows the cell count and time of the most recent recalculation.
 - Some formulas read their whole range by themselves, for example `SUMPRODUCT`
   with a comparison, `SUMIF` with `>` or `<`, and `STDEV`. On every row of a
   long table that work grows with the square of the rows.
+  This stays a known limit. An index could sort the rows by the compared value,
+  but adding them up in that order changes the last digits of a sum.
 - The calculation blocks the page. All formulas together may therefore read about
   240 million cells by themselves, less in workbooks with very many formulas, and
   the number of different ranges is limited too (`LIMITS` in
