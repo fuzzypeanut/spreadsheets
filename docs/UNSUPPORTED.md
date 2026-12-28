@@ -67,7 +67,19 @@ README should be treated as unsupported until a test says otherwise.
   they do not shrink automatically.
 - Number formats: fraction formats (`# ?/?`) and literal text in the middle of
   digit placeholders (phone-number style) are approximated.
-- `#SPILL!` is used for blocked dynamic arrays (Excel behaviour).
+- `#SPILL!` is used for blocked dynamic arrays (Excel behaviour). When two arrays
+  want the same cells, the order of the edits decides which one is shown, and the
+  other shows `#SPILL!`. Reopening the sheet can swap them.
+- `#SPILL!` can stay after the array that was in the way is gone or has become
+  shorter. Enter the formula again or reopen the sheet to calculate it.
+- **Beside an array formula over the limit, more cells than necessary can show
+  `#NUM!`.** A range counts as not calculated when it has an empty cell that the
+  array could still fill. This includes formulas that give one value but could
+  give several as far as the sheet can tell, such as `INDEX(FILTER(...),1)`
+  beside a table with blank cells. With more than 32 such areas on a sheet,
+  neighbouring areas are treated as one, so empty cells between them count too.
+  Filling the blank cells or using shorter ranges helps. With 20,000 rows of such
+  formulas, an edit takes 0.1 to 0.8 seconds, also in cells they do not read.
 
 ## Integration adapters (development only)
 
