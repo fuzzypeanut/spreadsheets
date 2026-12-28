@@ -48,10 +48,13 @@ README should be treated as unsupported until a test says otherwise.
   comparison reaches this after about 900 formulas and `SUMIF` with `>` after
   about 4,600. Shorter ranges help, and so does `SUMIF` with a value instead of
   `SUMPRODUCT`.
-- `SUMIF`, `AVERAGEIF` and the functions ending in `IFS` read as many cells as
-  their first criteria range has, starting at the first cell of the range to add
-  up, as Excel does for `SUMIF`. A formula inside those cells is a circular
-  reference.
+- `SUMIF`, `AVERAGEIF`, `SUMIFS`, `AVERAGEIFS`, `MAXIFS` and `MINIFS` accept a
+  range to calculate that is smaller than the first criteria range. They then read
+  as many cells as that criteria range has, from the first cell on. A formula that
+  stands in those cells itself shows `#REF!` as a circular reference, as with the
+  whole range written out. LibreOffice still calculates `SUMIF` there when the
+  criterion does not select the formula's own cell, and shows `#VALUE!` for
+  `SUMIFS`, `AVERAGEIFS` and `MAXIFS` when the sizes differ.
 - Row heights grow automatically for wrapped text when it is entered or wrapped;
   they do not shrink automatically.
 - Number formats: fraction formats (`# ?/?`) and literal text in the middle of
