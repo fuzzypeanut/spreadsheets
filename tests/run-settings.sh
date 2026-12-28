@@ -11,7 +11,7 @@ authorization=${FP_TEST_AUTHORIZATION_IMAGE:-fuzzypeanut-authorization:controlle
 spreadsheets=${FP_TEST_SPREADSHEETS_IMAGE:-fuzzypeanut-spreadsheets:implementation}
 compose() { docker compose -p "$project" -f components/deploy/compose.yaml -f components/deploy/tests/compose.test.yaml "$@"; }
 cleanup() {
-    docker rm -f "$project-spreadsheets" "$project-authorization" >/dev/null 2>&1 || true
+    docker rm -f "$project-spreadsheets" "$project-second" "$project-authorization" >/dev/null 2>&1 || true
     compose down --volumes >/dev/null 2>&1 || true
     docker run --rm --network none -v "$root:/fixture" --entrypoint sh "$postgres" -ec 'find /fixture -mindepth 1 -delete'
     rmdir "$root"
@@ -19,8 +19,9 @@ cleanup() {
 trap cleanup EXIT
 docker run --rm --network none -v "$root:/fixtures" -v "$PWD/components/deploy/tests:/tests:ro" \
     --entrypoint sh "$postgres" /tests/make-fixtures.sh
+target=()
 fixture() {
-    docker run --rm --network "${project}_postgres" --user 999:999 -v "$root/client:/fixture" \
+    docker run --rm --network "${project}_postgres" --user 999:999 "${target[@]}" -v "$root/client:/fixture" \
         -v "$tests:/tests:ro" "$python" python -B /tests/settings.py "$@"
 }
 compose up -d --wait postgres
@@ -64,6 +65,17 @@ SELECT has_table_privilege(runtime, 'editor_setting_audit', 'UPDATE, DELETE, TRU
 FROM (SELECT rolname AS runtime FROM pg_roles WHERE rolname IN ('fp_spreadsheets_r', 'fp_spreadsheets_runtime')) roles;
 SQL
 echo "PASS the application cannot change its settings receipts or audit rows"
+
+# A second deployment for another organization, on the same database. The fixture reaches it under the certificate's name.
+docker run -d --name "$project-second" --network "${project}_postgres" \
+    --read-only --cap-drop ALL --security-opt no-new-privileges -v "$root/client:/run/fp/workload:ro" \
+    -v "$root/client/application-second.json:/run/fp/workload/application.json:ro" -v "$root/client:/fixture:ro" "$spreadsheets" >/dev/null
+second=$(docker inspect --format "{{(index .NetworkSettings.Networks \"${project}_postgres\").IPAddress}}" "$project-second")
+fixture two-organizations first
+target=(--add-host "client:$second")
+fixture two-organizations second || { docker logs "$project-second"; exit 1; }
+target=()
+fixture two-organizations after
 
 # Validate only the synthetic settings transcript. Keep service keys out of this container.
 docker run --rm -i -v "$tests/manifest-requirements.lock:/requirements.lock:ro" \

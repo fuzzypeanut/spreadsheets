@@ -56,6 +56,7 @@ def prepare():
     write("application.json", dict(databaseUrl=(root/"spreadsheets-runtime").read_text(),
             authorizationOrigin="https://fp-client:8443", workloadIdentity=workload, organization="org-first",
             audit=dict(issuer=workload,origin="https://fp-client:8443",key=encoded((root/"readiness.pk8").read_bytes()))))
+    write("application-second.json", {**json.loads((root/"application.json").read_text()), "organization":"org-second"})
     return
 
 def encoded(value):
@@ -163,5 +164,38 @@ def persisted():
     assert request(fields=dict(revision=1,requestId=str(uuid4()),values={"org.fuzzypeanut.spreadsheets.theme":None}))["values"] == {}
     print("PASS settings persistence and reset")
 
+def two_organizations(step):
+    """PRD 0066 S-11: one account in two organizations, each served by its own deployment on the same database."""
+    key = "org.fuzzypeanut.spreadsheets.theme"
+    home, foreign = ("org-second", "org-first") if step == "second" else ("org-first", "org-second")
+    for attempt in range(30):
+        try:
+            stored = request(org=home)
+            break
+        except URLError:
+            if attempt == 29:
+                raise
+            time.sleep(1)
+    def save(value):
+        return request(org=home, fields=dict(requestId=str(uuid4()), revision=stored["revision"], values={key:value}))
+    def effective():
+        return request("settings/effective", org=home)["values"][key]
+    # Each deployment refuses the other organization, whose policy grants this account the same permissions.
+    request(org=foreign, expected=403)
+    request("settings/diagnosis/" + actor, admin=True, org=foreign, expected=403)
+    if step == "first":
+        assert save("dark")["values"] == {key:"dark"}
+    elif step == "second":
+        assert stored == {"revision":0,"values":{}}
+        assert save("light") == {"revision":1,"values":{key:"light"}}
+        assert effective() == dict(value="light", source="personal")
+        report = request("settings/diagnosis/" + actor, admin=True, org=home)
+        assert report["values"][key] == dict(value="light", source="personal")
+    else:
+        assert stored["values"] == {key:"dark"} and effective() == dict(value="dark", source="personal")
+        assert save(None)["values"] == {}
+        print("PASS one account keeps separate settings and diagnoses in two organizations on one database")
+
 if __name__ == "__main__":
-    {"prepare":prepare,"crud":settings,"persisted":persisted}[sys.argv[1]]()
+    {"prepare":prepare,"crud":settings,"persisted":persisted,
+     "two-organizations":lambda: two_organizations(sys.argv[2])}[sys.argv[1]]()
