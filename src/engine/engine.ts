@@ -254,14 +254,14 @@ type Seed = { st: SheetState; k: number };
 /** What the formulas of a workbook can use together. Tests lower the numbers. */
 export const LIMITS = {
   /** Links between ranges and blocks of cells. They take memory, and each formula of a hostile file can need hundreds. */
-  links: 2_000_000,
+  links: 750_000,
   /**
    * Cells that formulas may read by themselves, without a list that they share. Other work counts as a number of cells,
    * and so does every formula. The calculation blocks the page, so this many have to end within about ten seconds.
    */
   reads: 240_000_000,
   /** What every formula counts, for parsing it and for its place in the graph. */
-  formula: 480,
+  formula: 520,
   /** Cells of all ranges with shared lists. */
   shared: 4_000_000,
 };
@@ -271,7 +271,7 @@ const FREE_READS = 1000;
 const MATRIX_WORK = 2;
 /** Formulas with volatile functions are calculated again with every edit, so what they read counts more. */
 const VOLATILE_WORK = 8;
-const FREE_LINKS = 8;
+const FREE_LINKS = 4;
 const TOO_MANY_RANGES = 'The formulas of this workbook refer to too many different ranges. This one was not calculated.';
 
 /** Cells that wait for each other through OFFSET, INDIRECT or arrays before the calculation goes on without nesting. */
@@ -452,7 +452,7 @@ export class Engine implements EvalHost {
 
   /** Cells that all formulas together may read. */
   private get budget(): number {
-    return Math.max(LIMITS.reads / 10, LIMITS.reads - this.formulaCount() * LIMITS.formula);
+    return Math.max(LIMITS.reads / 24, LIMITS.reads - this.formulaCount() * LIMITS.formula);
   }
 
   private price({ st, ref, weight, shared }: PricedRange): number {
