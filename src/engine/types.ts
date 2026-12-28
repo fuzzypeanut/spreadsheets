@@ -24,6 +24,15 @@ export class FormulaError {
   }
 }
 
+/** The error of a formula that is not calculated because the workbook is too expensive. It spreads like any error. */
+export class LimitError extends FormulaError {
+  /** The formula that reached the limit. */
+  owner?: object;
+  constructor(message = 'The formulas of this workbook read too many cells. This one was not calculated.') {
+    super('#NUM!', message);
+  }
+}
+
 export const err = (code: ErrorCode, message?: string) => new FormulaError(code, message);
 export const isError = (v: unknown): v is FormulaError => v instanceof FormulaError;
 

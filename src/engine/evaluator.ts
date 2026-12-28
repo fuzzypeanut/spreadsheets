@@ -1,6 +1,6 @@
 // Expression evaluator: turns an AST into a Value.
 import type { Node, RefInfo } from './parser';
-import { err, FormulaError, isError, RefValue, MAX_COLS, MAX_ROWS, type Matrix, type Scalar, type Value } from './types';
+import { err, FormulaError, isError, LimitError, RefValue, MAX_COLS, MAX_ROWS, type Matrix, type Scalar, type Value } from './types';
 import { FUNCTIONS, toMatrix, toNumber, toText, compareScalars, round15, type FnCtx, type FnImpl, type LazyImpl, type FormatHint } from './functions/registry';
 import './functions/math';
 import './functions/text';
@@ -101,8 +101,13 @@ function arith(op: string, a: Scalar, b: Scalar): Scalar {
   return op === '+' || op === '-' ? round15(r) : r;
 }
 
+/** Work for each value of an array, each call of a function for one, and each call of a LAMBDA, compared with reading a cell. */
+const ARRAY_WORK = 4;
+const LIFT_WORK = 8;
+const CALL_WORK = 60;
+
 /** Element-wise application with broadcasting of single rows/columns. */
-function lift2(a: Scalar | Matrix, b: Scalar | Matrix, f: (x: Scalar, y: Scalar) => Scalar): Scalar | Matrix {
+function lift2(a: Scalar | Matrix, b: Scalar | Matrix, ctx: EvalCtx, f: (x: Scalar, y: Scalar) => Scalar): Scalar | Matrix {
   if (!Array.isArray(a) && !Array.isArray(b)) return f(a, b);
   const A = Array.isArray(a) ? a : [[a]];
   const B = Array.isArray(b) ? b : [[b]];
@@ -114,7 +119,8 @@ function lift2(a: Scalar | Matrix, b: Scalar | Matrix, f: (x: Scalar, y: Scalar)
     if (mi >= M.length || mj >= (M[0]?.length ?? 0)) return err('#N/A', 'Array sizes do not match.');
     return M[mi][mj];
   };
-  if (h * w > 1_000_000) return err('#NUM!', 'Array result exceeds the calculation limit.');
+  if (h * w > 1_000_000) return new LimitError('Array result exceeds the calculation limit.');
+  ctx.host.charge?.(h * w * ARRAY_WORK);
   const out: Matrix = [];
   for (let i = 0; i < h; i++) {
     const row: Scalar[] = [];
@@ -124,7 +130,8 @@ function lift2(a: Scalar | Matrix, b: Scalar | Matrix, f: (x: Scalar, y: Scalar)
   return out;
 }
 
-function lift1(a: Scalar | Matrix, f: (x: Scalar) => Scalar): Scalar | Matrix {
+function lift1(a: Scalar | Matrix, ctx: EvalCtx, f: (x: Scalar) => Scalar): Scalar | Matrix {
+  if (Array.isArray(a)) ctx.host.charge?.(a.length * (a[0]?.length ?? 0) * ARRAY_WORK);
   return Array.isArray(a) ? a.map((r) => r.map(f)) : f(a);
 }
 
@@ -153,7 +160,7 @@ export function evaluate(node: Node, ctx: EvalCtx): Value {
     case 'un': {
       const v = deref(evaluate(node.a, ctx), ctx);
       if (node.op === '+') return v;
-      return lift1(v, (x) => {
+      return lift1(v, ctx, (x) => {
         if (isError(x)) return x;
         const n = toNumber(x);
         return isError(n) ? n : n === 0 ? 0 : -n;
@@ -161,7 +168,7 @@ export function evaluate(node: Node, ctx: EvalCtx): Value {
     }
     case 'pct': {
       const v = deref(evaluate(node.a, ctx), ctx);
-      return lift1(v, (x) => {
+      return lift1(v, ctx, (x) => {
         if (isError(x)) return x;
         const n = toNumber(x);
         return isError(n) ? n : n / 100;
@@ -179,7 +186,7 @@ export function evaluate(node: Node, ctx: EvalCtx): Value {
       }
       const a = deref(evaluate(node.a, ctx), ctx);
       const b = deref(evaluate(node.b, ctx), ctx);
-      return lift2(a, b, (x, y) => arith(node.op, x, y));
+      return lift2(a, b, ctx, (x, y) => arith(node.op, x, y));
     }
     case 'at': {
       const v = evaluate(node.a, ctx);
@@ -213,7 +220,8 @@ function call(f: Value, args: (() => Value)[]): Value {
   if (!(f instanceof Lambda)) return isError(f) ? f : err('#VALUE!', 'A LAMBDA is expected.');
   if (args.length !== f.params.length) return err('#VALUE!', `The LAMBDA expects ${f.params.length} arguments, but got ${args.length}.`);
   const budget = f.ctx.budget!;
-  if (--budget.calls < 0) return err('#NUM!', 'The formula exceeds the calculation limit.');
+  if (--budget.calls < 0) return new LimitError('The formula exceeds the calculation limit.');
+  f.ctx.host.charge?.(CALL_WORK);
   const scope = new Map(f.ctx.scope);
   f.params.forEach((name, i) => scope.set(name, args[i]()));
   return evaluate(f.body, { ...f.ctx, scope });
@@ -287,7 +295,8 @@ const SPECIAL: Record<string, (args: Node[], ctx: EvalCtx) => Value> = {
     if (bad) return bad;
     const [h, w] = (size as number[]).map(Math.trunc);
     if (!(h >= 1 && w >= 1)) return err('#VALUE!', 'The size must be positive.');
-    if (h * w > MAX_CALLS) return err('#NUM!', 'Array result exceeds the calculation limit.');
+    if (h * w > MAX_CALLS) return new LimitError('Array result exceeds the calculation limit.');
+    ctx.host.charge?.(h * w * CALL_WORK);
     const f = evaluate(args[2], ctx);
     return Array.from({ length: h }, (_, i) => Array.from({ length: w }, (_x, j) => callOne(f, [i + 1, j + 1], ctx)));
   },
@@ -320,7 +329,8 @@ function callFunction(name: string, argNodes: Node[], ctx: EvalCtx): Value {
   }
   const h = Math.max(...ds.map((d) => (Array.isArray(d) ? d.length : 1)));
   const w = Math.max(...ds.map((d) => (Array.isArray(d) ? d[0]?.length ?? 1 : 1)));
-  if (h * w > 1_000_000) return err('#NUM!', 'Array result exceeds the calculation limit.');
+  if (h * w > 1_000_000) return new LimitError('Array result exceeds the calculation limit.');
+  ctx.host.charge?.(h * w * LIFT_WORK);
   const out: Matrix = [];
   for (let i = 0; i < h; i++) {
     const row: Scalar[] = [];

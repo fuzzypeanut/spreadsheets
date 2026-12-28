@@ -1,13 +1,13 @@
 // Functions that reshape arrays. LET, LAMBDA and their helpers are listed here and evaluated in evaluator.ts.
 import {
-  def, compareScalars, err, isError, toBool, toMatrix, toNumber, toScalar, type FnCtx, type Matrix, type Scalar, type Value,
+  def, compareScalars, err, isError, LimitError, toBool, toMatrix, toNumber, toScalar, type FnCtx, type Matrix, type Scalar, type Value,
 } from './registry';
 
 const C = 'Lookup';
 const LIMIT = 1_000_000;
 const VALUE = (m: string) => err('#VALUE!', m);
 const NA = () => err('#N/A', 'The arrays have different sizes.');
-const tooLarge = () => err('#NUM!', 'Array result exceeds the calculation limit.');
+const tooLarge = () => new LimitError('Array result exceeds the calculation limit.');
 const width = (m: Matrix) => m[0]?.length ?? 0;
 const transpose = (m: Matrix): Matrix => (m.length ? m[0].map((_, j) => m.map((row) => row[j])) : m);
 
@@ -61,6 +61,7 @@ def(C, 'EXPAND', 'EXPAND(array, rows, [columns], [pad_with])', 'Pads an array to
   if (isError(w)) return w;
   if (h < m.length || w < width(m)) return VALUE('The new size is smaller than the array.');
   if (h * w > LIMIT) return tooLarge();
+  ctx.host.charge?.(h * w * 2);
   const pad = args[3] === undefined ? NA() : toScalar(args[3], ctx);
   return Array.from({ length: h }, (_, i) => Array.from({ length: w }, (_x, j): Scalar => (m[i] && j < width(m) ? m[i][j] : pad)));
 });

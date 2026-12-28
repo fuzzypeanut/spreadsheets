@@ -7,7 +7,7 @@ import type { Cell, CellStyle, Chart, ChartType, Op, SheetJSON, WorkbookJSON, Co
 import { normRect, rectName, MAX_ROWS, type Rect } from '../engine/types';
 import { formulaRefs } from '../engine/parser';
 import {
-  inputOps, clearOps, styleOps, borderOps, mergeOps, copyData, pasteOps, pasteTextOps, parseTSV, parseHTMLTable, fillOps, sortOps,
+  inputOps, clearOps, styleOps, borderOps, mergeOps, copyData, hasUncalculated, pasteOps, pasteTextOps, parseTSV, parseHTMLTable, fillOps, sortOps,
   fillInputOps, adjustDecimals, removeDuplicatesOps, selectionStats, findAll, replaceOps, forEachExisting,
   type ClipData, type ClearWhat, type BorderMode, type PasteMode, type SortKey, type FindOptions, type FindMatch,
 } from '../model/commands';
@@ -148,6 +148,13 @@ export class App {
         this.scheduleSave();
       }
     });
+  }
+
+  /** Shown while some formulas are not calculated because the workbook reads too many cells. */
+  get limitedNotice(): string {
+    void this.version;
+    const n = this.wb.engine.limitedCount;
+    return n ? `${n === 1 ? '1 formula was' : `${n.toLocaleString('en-US')} formulas were`} not calculated because the workbook reads too many cells. ${n === 1 ? 'It shows' : 'They show'} #NUM!, and so can formulas that use ${n === 1 ? 'it' : 'them'}. Shorter ranges help.` : '';
   }
 
   notify(text: string, kind: 'error' | 'info' = 'info') {
@@ -880,6 +887,8 @@ export class App {
     const clip = this.clip;
     if (clip && norm(text) === norm(clip.text)) {
       if (clip.cut && !this.wb.hasSheet(clip.sheetId)) return;
+      if (mode === 'values' && hasUncalculated(this.wb, clip.sheetId, clip.rect))
+        return this.notify('These cells have formulas that were not calculated. Pasting their values would replace the formulas by an error.', 'error');
       const h = clip.cells.length, w = clip.cells[0]?.length ?? 1;
       if (this.apply(pasteOps(this.wb, this.sheetId, target, clip, mode), clip.cut ? 'Move' : 'Paste')) {
         const th = target.r2 - target.r1 + 1, tw = target.c2 - target.c1 + 1;

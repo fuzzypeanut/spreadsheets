@@ -79,6 +79,7 @@
 <div class="app" data-ready={ready}>
   <Header {app} />
   {#if app.draftNotice}<p role="status">{app.draftNotice}</p>{/if}
+  <p class="limited" role="status" hidden={!app.limitedNotice}>{app.limitedNotice}</p>
   {#if app.recoveredDraft && !app.readOnly}
     <div role="status">Unsaved workbook draft found.
       <button onclick={()=>app.recoverDraft()}>Restore draft</button>
@@ -108,6 +109,7 @@
 {/if}
 
 <style>
+  .limited {margin:0;padding:6px 12px;background:var(--selected);}
   .app {
     display: flex;
     flex-direction: column;

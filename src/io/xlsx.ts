@@ -678,6 +678,7 @@ export async function exportXLSX(wb: Workbook): Promise<{ data: ArrayBuffer; rep
     if (s.meta.comments.length) lost.add('Comment threads are not exported to XLSX; cell notes are.');
     if (s.meta.filter) notes.add('Filter views are exported without the filter criteria; all rows are visible in Excel.');
   }
+  if (wb.engine.limitedCount) lost.add('Some formulas were not calculated because the workbook reads too many cells. They are exported with the result #NUM! until another program calculates them.');
   for (const n of wb.names.values()) {
     const sn = wb.sheetNameById(n.sheetId);
     if (!sn) continue;

@@ -3,7 +3,7 @@
 import { parseInput, formatValue, MONTHS, DAYS, isDateFormat } from '../engine/format';
 import { rewriteRefs, shiftFormula, type RefInfo } from '../engine/parser';
 import { compareScalars } from '../engine/functions/registry';
-import { cellKey, keyCol, keyRow, rectContains, type Rect, type Scalar } from '../engine/types';
+import { cellKey, keyCol, keyRow, LimitError, rectContains, type Rect, type Scalar } from '../engine/types';
 import type { Workbook } from './workbook';
 import type { Sheet } from './sheet';
 import type { Border, Cell, CellStyle, Op } from './types';
@@ -347,12 +347,23 @@ export function cssColorToHex(c: string): string {
 
 export type PasteMode = 'all' | 'values' | 'formats' | 'formulas';
 
+/** Whether a cell shows the error of a formula that was not calculated because the workbook is too expensive. */
+export function hasUncalculated(wb: Workbook, sheetId: string, rect: Rect): boolean {
+  if (!wb.hasSheet(sheetId) || !wb.engine.limitedCount) return false;
+  const b = wb.engine.usedBounds(sheetId);
+  for (let r = rect.r1; r <= Math.min(rect.r2, b.rows - 1); r++)
+    for (let c = rect.c1; c <= Math.min(rect.c2, b.cols - 1); c++) if (wb.value(sheetId, r, c) instanceof LimitError) return true;
+  return false;
+}
+
 /** Ops to paste internal clip data with its top-left at (row, col). */
 export function pasteOps(wb: Workbook, sheetId: string, target: Rect, clip: ClipData, mode: PasteMode = 'all'): Op[] {
   const s = wb.sheet(sheetId);
   const h = clip.cells.length;
   const w = clip.cells[0]?.length ?? 0;
   if (!h || !w) return [];
+  // The error is not a result. Pasting it would lose the formula.
+  if (mode === 'values' && hasUncalculated(wb, clip.sheetId, clip.rect)) return [];
   // Tile when the target is an exact multiple of the clip.
   const th = target.r2 - target.r1 + 1;
   const tw = target.c2 - target.c1 + 1;

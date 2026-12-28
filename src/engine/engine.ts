@@ -1,11 +1,13 @@
 // Calculation engine: compiles formulas, tracks dependencies and recalculates
 // incrementally (topological order, cycle detection, dynamic-array spilling).
 //
-// Cells use per-sheet local keys (row * 16384 + col). Each compiled formula gets a
-// compact integer id so the dependency graph works on small integers.
+// Cells use per-sheet local keys (row * 16384 + col). Formulas that read the same range share one node of the
+// dependency graph. A range hangs on blocks of cells: rectangles whose sides are powers of two and that lie inside
+// it. A cell then leads to the few blocks around it, and not to every formula that reads it.
 import { parseFormula, ParseError, type Node, type RefInfo } from './parser';
 import { evaluate, collectDeps, inferHint, resolveRef } from './evaluator';
-import { err, FormulaError, isError, RefValue, MAX_COLS, type Scalar, type Value, type Rect, type Matrix } from './types';
+import { err, FormulaError, isError, LimitError, RefValue, MAX_COLS, type Scalar, type Value, type Rect, type Matrix } from './types';
+import { RangePool, SheetRanges, SHARED_FROM } from './ranges';
 import { toMatrix, type EvalHost, type FormatHint } from './functions/registry';
 import { isDateFormat } from './format';
 
@@ -31,21 +33,55 @@ const CLEAN = 0;
 const PENDING = 1;
 const COMPUTING = 2;
 
+const FORMULA = 0;
+const RANGE = 1;
+const BLOCK = 2;
+
+/** A node of the dependency graph: a formula, a range or a block of cells. */
+interface GraphNode {
+  kind: typeof FORMULA | typeof RANGE | typeof BLOCK;
+  /** The node itself, so that a list of nodes reads like a list of links. */
+  to: GraphNode;
+  pass: number;
+  pos: number;
+}
+
+/** An entry in the list of what depends on something. It knows its place, so that it can be removed at once. */
+interface Link<T extends GraphNode> {
+  to: T;
+  list: Link<T>[];
+  at: number;
+}
+
+function addLink<T extends GraphNode>(list: Link<T>[], to: T): Link<T> {
+  const link = { to, list, at: list.length };
+  list.push(link);
+  return link;
+}
+function removeLink<T extends GraphNode>(link: Link<T>) {
+  const last = link.list.pop()!;
+  if (last === link) return;
+  link.list[link.at] = last;
+  last.at = link.at;
+}
+
 interface SheetState {
   id: string;
   formulas: Map<number, Compiled>;
   values: Map<number, Scalar>;
-  deps: Map<number, number[]>; // local key → ids of formulas referencing that single cell
+  deps: Map<number, Link<Compiled>[]>; // local key → formulas referencing that single cell
   spillOwner: Map<number, number>; // local key → anchor local key
   hints: Map<number, string>;
-  ranges: RangeIndex;
-  /** Per column: formula count, pending formula count and a version bumped when values change. */
-  fcols: Map<number, number>;
+  index: RangeIndex;
+  lists: SheetRanges;
+  /** Formulas with SUBTOTAL or AGGREGATE. Other subtotals leave them out. */
+  subtotals: Map<number, Set<number>>; // column → rows
+  /** Per column: pending formula count and a version bumped when values change. */
   pcols: Map<number, number>;
   cver: Map<number, number>;
 }
 
-interface Compiled {
+interface Compiled extends GraphNode {
   id: number;
   k: number;
   st: SheetState;
@@ -53,55 +89,142 @@ interface Compiled {
   col: number;
   ast?: Node;
   parseError?: FormulaError;
-  singles: { st: SheetState; k: number }[];
-  ranges: RangeEntry[];
+  /** What it refers to. Without links while it refers to too many ranges. */
+  refs: { st: SheetState; rect: Rect }[];
+  links: Link<Compiled>[];
+  ranges: Map<Link<Compiled>, RangeNode>;
+  linked: boolean;
+  /** Cells that it read by itself. For `priced` ranges the number depends on other formulas or on the size of the sheet. */
+  cost: number;
+  priced: PricedRange[];
+  /** Whether the workbook allows that many. Only set when it is too expensive. */
+  allowed?: boolean;
+  /** Its value is the error for too much work. */
+  limited: boolean;
+  /** One of its ranges is too large, whatever the rest of the workbook does. */
+  tooLarge: boolean;
   volatile: boolean;
   state: number;
   spill?: Rect;
   blocked?: Rect;
 }
 
-interface RangeEntry extends Rect {
-  dep: number;
+interface PricedRange {
   st: SheetState;
+  ref: Rect;
+  /** Work for each cell, compared with reading it. */
+  weight: number;
+  /** Whether formulas share the work. */
+  shared: boolean;
+  cells: number;
 }
 
-const WIDE = 64;
+interface RangeNode extends GraphNode, Rect {
+  st: SheetState;
+  key: string;
+  users: Link<Compiled>[];
+  blocks: { block: Block; link: Link<RangeNode> }[];
+}
 
-/** Spatial index of formulas that depend on rectangular ranges of one sheet. */
+interface Family extends Rect {
+  key: string;
+  users: number;
+}
+const familyKey = (r: Rect) => `${r.r1},${r.c1},${r.c2}`;
+
+interface Block extends GraphNode {
+  key: number;
+  level: number;
+  ranges: Link<RangeNode>[];
+}
+
+/** Splits an interval into parts whose length is a power of two and whose start is a multiple of it. */
+function parts(a: number, b: number): [level: number, index: number][] {
+  const out: [number, number][] = [];
+  while (a <= b) {
+    let level = a ? 31 - Math.clz32(a & -a) : 30;
+    while (2 ** level > b - a + 1) level--;
+    out.push([level, a >> level]);
+    a += 2 ** level;
+  }
+  return out;
+}
+const countBlocks = (r: Rect) => parts(r.r1, r.r2).length * parts(r.c1, r.c2).length;
+
+/** The ranges of one sheet that formulas refer to. */
 class RangeIndex {
-  byCol = new Map<number, Set<RangeEntry>>();
-  wide = new Set<RangeEntry>();
-  size = 0;
-  add(e: RangeEntry) {
-    this.size++;
-    if (e.c2 - e.c1 + 1 > WIDE) {
-      this.wide.add(e);
-      return;
-    }
-    for (let c = e.c1; c <= e.c2; c++) {
-      let s = this.byCol.get(c);
-      if (!s) this.byCol.set(c, (s = new Set()));
-      s.add(e);
-    }
+  private nodes = new Map<string, RangeNode>();
+  private blocks = new Map<number, Block>();
+  /** Block sizes in use, with the number of blocks. */
+  private levels = new Map<number, number>();
+  get empty() {
+    return !this.nodes.size;
   }
-  remove(e: RangeEntry) {
-    this.size--;
-    if (e.c2 - e.c1 + 1 > WIDE) {
-      this.wide.delete(e);
-      return;
-    }
-    for (let c = e.c1; c <= e.c2; c++) this.byCol.get(c)?.delete(e);
+  /** How many blocks another formula with this range would add. */
+  missing(r: Rect): number {
+    return this.nodes.has(`${r.r1},${r.c1},${r.r2},${r.c2}`) ? 0 : countBlocks(r);
   }
-  query(row: number, col: number, out: (dep: number) => void) {
-    const s = this.byCol.get(col);
-    if (s) for (const e of s) if (row >= e.r1 && row <= e.r2) out(e.dep);
-    for (const e of this.wide) if (row >= e.r1 && row <= e.r2 && col >= e.c1 && col <= e.c2) out(e.dep);
+  /** Ranges that start in the same cells, by the number of formulas. These can share their work. */
+  families(): Map<string, Family> {
+    const out = new Map<string, Family>();
+    for (const n of this.nodes.values()) {
+      const key = familyKey(n);
+      const f = out.get(key);
+      if (f) {
+        f.users += n.users.length;
+        f.r2 = Math.max(f.r2, n.r2);
+      } else out.set(key, { key, users: n.users.length, r1: n.r1, c1: n.c1, r2: n.r2, c2: n.c2 });
+    }
+    return out;
+  }
+  add(st: SheetState, r: Rect, user: Compiled): { node: RangeNode; link: Link<Compiled> } {
+    const key = `${r.r1},${r.c1},${r.r2},${r.c2}`;
+    let node = this.nodes.get(key);
+    if (!node) {
+      node = { r1: r.r1, c1: r.c1, r2: r.r2, c2: r.c2, st, key, users: [], blocks: [], kind: RANGE, pass: 0, pos: 0 } as unknown as RangeNode;
+      node.to = node;
+      this.nodes.set(key, node);
+      const cols = parts(r.c1, r.c2);
+      for (const [rl, ri] of parts(r.r1, r.r2))
+        for (const [cl, ci] of cols) {
+          const level = rl * 16 + cl;
+          const id = level * 2 ** 35 + ri * MAX_COLS + ci;
+          let block = this.blocks.get(id);
+          if (!block) {
+            block = { key: id, level, ranges: [], kind: BLOCK, pass: 0, pos: 0 } as unknown as Block;
+            block.to = block;
+            this.blocks.set(id, block);
+            this.levels.set(level, (this.levels.get(level) ?? 0) + 1);
+          }
+          node.blocks.push({ block, link: addLink(block.ranges, node) });
+        }
+    }
+    return { node, link: addLink(node.users, user) };
+  }
+  /** Called after the link of a formula was removed. Returns the number of blocks that went with the range. */
+  release(node: RangeNode): number {
+    if (node.users.length) return 0;
+    this.nodes.delete(node.key);
+    for (const { block, link } of node.blocks) {
+      removeLink(link);
+      if (block.ranges.length) continue;
+      this.blocks.delete(block.key);
+      const n = this.levels.get(block.level)! - 1;
+      if (n) this.levels.set(block.level, n);
+      else this.levels.delete(block.level);
+    }
+    return node.blocks.length;
+  }
+  around(row: number, col: number, out: (block: Block) => void) {
+    for (const level of this.levels.keys()) {
+      const block = this.blocks.get(level * 2 ** 35 + (row >> (level >> 4)) * MAX_COLS + (col >> (level & 15)));
+      if (block) out(block);
+    }
   }
   clear() {
-    this.byCol.clear();
-    this.wide.clear();
-    this.size = 0;
+    this.nodes.clear();
+    this.blocks.clear();
+    this.levels.clear();
   }
 }
 
@@ -128,6 +251,24 @@ function colName(c: number): string {
 
 type Seed = { st: SheetState; k: number };
 
+/** Links between ranges and blocks of cells. They take memory, and each formula of a hostile file can need hundreds. */
+const MAX_LINKS = 2_000_000;
+/**
+ * Cells that all formulas together may read by themselves, without a list that they share. Other work counts as a number
+ * of cells. This many take a few seconds, so that a file made to be slow still opens in ten to twenty.
+ */
+const MAX_READS = 220_000_000;
+/** A formula that reads no more than this is always calculated and does not count. */
+const FREE_READS = 1000;
+/** Work for each cell of a matrix, compared with reading it from a list. */
+const MATRIX_WORK = 2;
+/** Formulas with volatile functions are calculated again with every edit, so what they read counts more. */
+const VOLATILE_WORK = 8;
+const FREE_LINKS = 8;
+/** Cells of all ranges with shared lists. */
+const MAX_SHARED = 4_000_000;
+const TOO_MANY_RANGES = 'The formulas of this workbook refer to too many different ranges. This one was not calculated.';
+
 export class Engine implements EvalHost {
   private sheets = new Map<string, SheetState>();
   private byId: (Compiled | undefined)[] = [];
@@ -136,8 +277,30 @@ export class Engine implements EvalHost {
   private spilled = new Set<number>();
   private blocked = new Set<number>();
   private spillChanged: Seed[] = [];
-  private cellsRead = 0;
   private evalCount = 0;
+  private pass = 0;
+  private pool = new RangePool();
+  /** Links between ranges and blocks in use. */
+  private links = 0;
+  private unlinked = new Set<Compiled>();
+  private priced = new Set<Compiled>();
+  /** Other formulas or larger sheets change what the priced ranges cost. */
+  private repriced = false;
+  private bounds = '';
+  private families: Map<string, number> | undefined;
+  /** The formula that is being calculated. */
+  private current: Compiled | undefined;
+  /** Formulas that read more than FREE_READS cells, and the sum of what they read. */
+  private costly = new Set<Compiled>();
+  private reads = 0;
+  /** Formulas that are not calculated, because the workbook is too expensive. */
+  private limited = new Set<Compiled>();
+  /** Which formulas are calculated has to be decided again. */
+  private unsettled = false;
+  private settling = false;
+  /** Cells read since the decision started. */
+  private spent = 0;
+  private spillBounds = new Map<string, { rows: number; cols: number }>();
   private rangeCache = new Map<string, Matrix>();
   private rangeCacheCells = 0;
   /** Override the clock (tests). */
@@ -148,7 +311,12 @@ export class Engine implements EvalHost {
   private st(sheetId: string): SheetState {
     let s = this.sheets.get(sheetId);
     if (!s) {
-      s = { id: sheetId, formulas: new Map(), values: new Map(), deps: new Map(), spillOwner: new Map(), hints: new Map(), ranges: new RangeIndex(), fcols: new Map(), pcols: new Map(), cver: new Map() };
+      s = { id: sheetId, formulas: new Map(), values: new Map(), deps: new Map(), spillOwner: new Map(), hints: new Map(), index: new RangeIndex(), subtotals: new Map(), pcols: new Map(), cver: new Map() } as unknown as SheetState;
+      const state = s;
+      s.lists = new SheetRanges({
+        read: (row, col) => this.read(state, this.src.sheetCells(sheetId), row * MAX_COLS + col),
+        used: () => this.usedBounds(sheetId),
+      }, this.pool);
       this.sheets.set(sheetId, s);
     }
     return s;
@@ -186,12 +354,14 @@ export class Engine implements EvalHost {
    * Bulk read of a rectangle (hot path for range functions). Large reads are cached
    * while none of their columns has pending formulas; column versions invalidate the cache.
    */
-  readRect(sheetId: string, r1: number, c1: number, r2: number, c2: number): Matrix {
-    const requested=(r2-r1+1)*(c2-c1+1);
-    this.cellsRead+=requested;
-    if (requested>1_000_000 || this.cellsRead>20_000_000) {
-      throw err('#NUM!', 'Range exceeds the calculation limit.');
+  readRect(sheetId: string, r1: number, c1: number, r2: number, c2: number, whole?: RefValue): Matrix {
+    const requested = (r2 - r1 + 1) * (c2 - c1 + 1);
+    if (requested > 1_000_000) {
+      if (this.current) this.current.tooLarge = true;
+      throw new LimitError('This range has more than 1,000,000 cells, which is too many for this formula.');
     }
+    if (whole) this.chargeRange(whole, MATRIX_WORK);
+    else this.charge(requested * MATRIX_WORK);
     const s = this.st(sheetId);
     let key = '';
     if ((r2 - r1 + 1) * (c2 - c1 + 1) >= 2048 && c2 - c1 < 16) {
@@ -208,20 +378,14 @@ export class Engine implements EvalHost {
         if (hit) return hit;
       }
     }
-    const cells = this.src.sheetCells(sheetId);
+    const used = s.lists.used({ r1, c1, r2, c2 });
+    const columns = used.r2 >= r1 ? s.lists.columnsOf(r1, used.r2, c1, used.c2) : [];
+    const width = c2 - c1 + 1;
     const out: Matrix = new Array(r2 - r1 + 1);
-    const plain = !s.spillOwner.size;
-    for (let c = c1; c <= c2; c++) {
-      const j = c - c1;
-      const fast = plain && !s.fcols.has(c);
-      for (let r = r1; r <= r2; r++) {
-        const row = (out[r - r1] ??= new Array(c2 - c1 + 1));
-        const k = r * MAX_COLS + c;
-        if (fast) {
-          const v = cells?.get(k)?.v;
-          row[j] = v === undefined ? null : v;
-        } else row[j] = this.read(s, cells, k);
-      }
+    for (let r = r1; r <= r2; r++) {
+      const row: Scalar[] = new Array(width);
+      for (let j = 0; j < width; j++) row[j] = r <= used.r2 && j < columns.length ? columns[j][r] : null;
+      out[r - r1] = row;
     }
     if (key) {
       const n = (r2 - r1 + 1) * (c2 - c1 + 1);
@@ -235,8 +399,89 @@ export class Engine implements EvalHost {
     return out;
   }
 
-  private bump(s: SheetState, col: number) {
+  // ------------------------------------------------------------ shared ranges
+
+  lists(sheetId: string): SheetRanges {
+    return this.st(sheetId).lists;
+  }
+
+  /**
+   * How many formulas share the lists of a range, or 0 when it has none. Enough formulas must have a range that starts
+   * in the same cells. Lists need memory, so when there are too many, those with the most formulas come first.
+   */
+  private sharing(st: SheetState, ref: Rect): number {
+    if (!this.families) {
+      const all: { id: string; f: Family; cells: number }[] = [];
+      this.families = new Map();
+      for (const s of this.sheets.values())
+        for (const f of s.index.families().values()) {
+          const { r2, c2 } = s.lists.used(f);
+          if (f.users >= SHARED_FROM && r2 >= f.r1 && c2 >= f.c1) all.push({ id: `${s.id}|${f.key}`, f, cells: (r2 - f.r1 + 1) * (c2 - f.c1 + 1) });
+        }
+      all.sort((a, b) => b.f.users - a.f.users || (a.id < b.id ? -1 : 1));
+      let cells = 0;
+      for (const { id, f, cells: n } of all) if (cells + n <= MAX_SHARED) {
+        cells += n;
+        this.families.set(id, f.users);
+      }
+    }
+    return this.families.get(`${st.id}|${familyKey(ref)}`) ?? 0;
+  }
+  shares(ref: RefValue): boolean {
+    return this.sharing(this.st(ref.sheetId), ref) > 0;
+  }
+
+  private price({ st, ref, weight, shared }: PricedRange): number {
+    const { r2, c2 } = st.lists.used(ref);
+    const cells = Math.max(0, r2 - ref.r1 + 1) * Math.max(0, c2 - ref.c1 + 1);
+    // The formulas whose ranges start in the same cells pay for the list together.
+    return shared ? (cells * weight) / Math.max(1, this.sharing(st, ref)) + Math.max(0, c2 - ref.c1) + 2 : cells * weight;
+  }
+
+  /** Counts the work for a range that a formula reads by itself, or its part of the work for a list that formulas share. */
+  chargeRange(ref: RefValue, weight = 1, shared = false) {
+    const c = this.current;
+    if (!c) return;
+    const range: PricedRange = { st: this.st(ref.sheetId), ref, weight, shared, cells: 0 };
+    range.cells = this.price(range);
+    if (range.cells > 64 || ref.r2 - ref.r1 > 1000) c.priced.push(range);
+    this.charge(range.cells);
+  }
+
+  /** Counts cells that a formula reads. Throws the error of the formula when the workbook is too expensive. */
+  charge(cells: number) {
+    const c = this.current;
+    if (!c) return;
+    if (c.volatile) cells *= VOLATILE_WORK;
+    c.cost += cells;
+    if (c.cost <= FREE_READS) return;
+    if (this.settling && (this.spent += cells) > 2 * MAX_READS) throw new LimitError();
+    // A formula that is too expensive for an empty workbook must not take the time of the others.
+    if (c.cost > MAX_READS) {
+      c.tooLarge = true;
+      throw new LimitError();
+    }
+    if (c.allowed) return;
+    if (c.allowed === false || this.reads + c.cost > (this.settling ? MAX_READS : MAX_READS / 4)) throw new LimitError();
+  }
+
+  /** Number of formulas that are not calculated, because they or the workbook are too expensive. */
+  get limitedCount(): number {
+    return this.limited.size;
+  }
+
+  hasSubtotals(ref: RefValue): boolean {
+    for (const [col, rows] of this.st(ref.sheetId).subtotals) {
+      if (col < ref.c1 || col > ref.c2) continue;
+      this.charge(rows.size);
+      for (const row of rows) if (row >= ref.r1 && row <= ref.r2) return true;
+    }
+    return false;
+  }
+
+  private bump(s: SheetState, row: number, col: number, r2 = row) {
     s.cver.set(col, (s.cver.get(col) ?? 0) + 1);
+    s.lists.changed(row, col, r2);
   }
   private incPending(s: SheetState, col: number) {
     s.pcols.set(col, (s.pcols.get(col) ?? 0) + 1);
@@ -261,15 +506,19 @@ export class Engine implements EvalHost {
   }
   usedBounds(sheetId: string) {
     const b = this.src.usedBounds(sheetId);
-    let rows = b.rows;
-    let cols = b.cols;
-    for (const id of this.spilled) {
-      const c = this.byId[id];
-      if (!c?.spill || c.st.id !== sheetId) continue;
-      rows = Math.max(rows, c.spill.r2 + 1);
-      cols = Math.max(cols, c.spill.c2 + 1);
+    if (!this.spilled.size) return b;
+    let area = this.spillBounds.get(sheetId);
+    if (!area) {
+      area = { rows: 0, cols: 0 };
+      for (const id of this.spilled) {
+        const c = this.byId[id];
+        if (!c?.spill || c.st.id !== sheetId) continue;
+        area.rows = Math.max(area.rows, c.spill.r2 + 1);
+        area.cols = Math.max(area.cols, c.spill.c2 + 1);
+      }
+      this.spillBounds.set(sheetId, area);
     }
-    return { rows, cols };
+    return { rows: Math.max(b.rows, area.rows), cols: Math.max(b.cols, area.cols) };
   }
   resolveName(name: string): Value | undefined {
     const n = this.src.getName(name);
@@ -308,16 +557,26 @@ export class Engine implements EvalHost {
 
   /** Formulas whose value can change without an edit, as "sheet:key". */
   volatileCells(): Set<string> {
-    const seen = new Set<number>(this.volatile);
+    const pass = ++this.pass;
+    const queue: GraphNode[] = [];
+    const add = (n: GraphNode) => {
+      if (n.pass === pass) return;
+      n.pass = pass;
+      queue.push(n);
+    };
+    for (const id of this.volatile) add(this.byId[id]!);
     const out = new Set<string>();
-    for (const id of seen) {
-      const c = this.byId[id];
-      if (!c) continue;
+    for (const n of queue) {
+      if (n.kind !== FORMULA) {
+        for (const link of this.leadsTo(n)) add(link.to);
+        continue;
+      }
+      const c = n as Compiled;
       const area = c.spill ?? { r1: c.row, c1: c.col, r2: c.row, c2: c.col };
       for (let r = area.r1; r <= area.r2; r++)
         for (let cc = area.c1; cc <= area.c2; cc++) {
           out.add(`${c.st.id}:${r * MAX_COLS + cc}`);
-          this.cellDependents(c.st, r * MAX_COLS + cc, (d) => seen.add(d));
+          this.cellDependents(c.st, r * MAX_COLS + cc, add);
         }
     }
     return out;
@@ -339,13 +598,24 @@ export class Engine implements EvalHost {
       s.deps.clear();
       s.spillOwner.clear();
       s.hints.clear();
-      s.ranges.clear();
-      s.fcols.clear();
+      s.index.clear();
+      s.lists.clear();
+      s.subtotals.clear();
       s.pcols.clear();
       s.cver.clear();
     }
     this.byId = [];
     this.freeIds = [];
+    this.links = 0;
+    this.families = undefined;
+    this.unlinked.clear();
+    this.priced.clear();
+    this.pool.kept = 0;
+    this.costly.clear();
+    this.reads = 0;
+    this.limited.clear();
+    this.unsettled = false;
+    this.spillBounds.clear();
     this.volatile.clear();
     this.spilled.clear();
     this.blocked.clear();
@@ -356,7 +626,7 @@ export class Engine implements EvalHost {
       const c = this.compile(sheetId, row, col, f);
       seeds.push({ st: c.st, k: c.k });
     });
-    return this.recalc(seeds);
+    return this.settle(this.recalc(seeds));
   }
 
   /** Incrementally update after the given cells changed in the source. */
@@ -364,7 +634,7 @@ export class Engine implements EvalHost {
     const seeds: Seed[] = [];
     for (const { sheetId, row, col } of cells) {
       const s = this.st(sheetId);
-      this.bump(s, col);
+      this.bump(s, row, col);
       const k = row * MAX_COLS + col;
       const raw = this.src.sheetCells(sheetId)?.get(k);
       const old = s.formulas.get(k);
@@ -382,12 +652,12 @@ export class Engine implements EvalHost {
         if (b?.blocked && b.st === s && row >= b.blocked.r1 && row <= b.blocked.r2 && col >= b.blocked.c1 && col <= b.blocked.c2) seeds.push({ st: s, k: b.k });
       }
     }
-    return this.recalc(seeds);
+    return this.settle(this.recalc(seeds));
   }
 
   /** Recompute volatile functions (NOW, RAND, ...). */
   recalcVolatile(): RecalcStats {
-    return this.recalc([]);
+    return this.settle(this.recalc([]));
   }
 
   // ------------------------------------------------------------ compile
@@ -396,7 +666,8 @@ export class Engine implements EvalHost {
     const st = this.st(sheetId);
     const k = row * MAX_COLS + col;
     const id = this.freeIds.length ? this.freeIds.pop()! : this.byId.length;
-    const c: Compiled = { id, k, st, row, col, singles: [], ranges: [], volatile: false, state: CLEAN };
+    const c = { id, k, st, row, col, ast: undefined, refs: [], links: [], ranges: new Map(), linked: true, cost: 0, priced: [], limited: false, tooLarge: false, kind: FORMULA, volatile: false, state: CLEAN, pass: 0, pos: 0 } as unknown as Compiled;
+    c.to = c;
     this.byId[id] = c;
     try {
       c.ast = parseFormula(f);
@@ -407,36 +678,71 @@ export class Engine implements EvalHost {
       const deps = collectDeps(c.ast);
       c.volatile = deps.volatile;
       const ctx = { host: this, sheetId, row, col };
-      const addRect = (sid: string, r: Rect) => {
-        const ts = this.st(sid);
-        if (r.r1 === r.r2 && r.c1 === r.c2) {
-          const tk = r.r1 * MAX_COLS + r.c1;
-          c.singles.push({ st: ts, k: tk });
-          const list = ts.deps.get(tk);
-          if (list) list.push(id);
-          else ts.deps.set(tk, [id]);
-        } else {
-          const e: RangeEntry = { r1: r.r1, c1: r.c1, r2: r.r2, c2: r.c2, dep: id, st: ts };
-          c.ranges.push(e);
-          ts.ranges.add(e);
-        }
-      };
       for (const ref of deps.refs) {
         const rv = resolveRef(ref, ctx);
-        if (rv instanceof RefValue) addRect(rv.sheetId, rv);
+        if (rv instanceof RefValue) c.refs.push({ st: this.st(rv.sheetId), rect: rv });
       }
       for (const name of deps.names) {
         const n = this.src.getName(name);
-        if (n) addRect(n.sheetId, n.rect);
+        if (n) c.refs.push({ st: this.st(n.sheetId), rect: n.rect });
       }
+      const need = this.missingLinks(c);
+      if (need > FREE_LINKS && this.links + need > MAX_LINKS) {
+        c.linked = false;
+        this.unlinked.add(c);
+      } else this.connect(c);
+      if (this.unlinked.size) this.unsettled = true;
       if (c.volatile) this.volatile.add(id);
       const hint = inferHint(c.ast, (ref: RefInfo) => this.refHint(ref, sheetId));
       if (hint) st.hints.set(k, HINT_FORMATS[hint]);
       else st.hints.delete(k);
     }
     st.formulas.set(k, c);
-    st.fcols.set(col, (st.fcols.get(col) ?? 0) + 1);
+    if (/\b(SUBTOTAL|AGGREGATE)\s*\(/i.test(f)) {
+      const rows = st.subtotals.get(col);
+      if (rows) rows.add(row);
+      else st.subtotals.set(col, new Set([row]));
+    }
     return c;
+  }
+
+  private missingLinks(c: Compiled): number {
+    let n = 0;
+    for (const { st, rect } of c.refs) if (rect.r1 !== rect.r2 || rect.c1 !== rect.c2) n += st.index.missing(rect);
+    return n;
+  }
+  /** Adds a formula to the dependency graph. */
+  private connect(c: Compiled) {
+    c.linked = true;
+    this.unlinked.delete(c);
+    this.repriced = true;
+    for (const { st, rect } of c.refs) {
+      if (rect.r1 === rect.r2 && rect.c1 === rect.c2) {
+        const k = rect.r1 * MAX_COLS + rect.c1;
+        let list = st.deps.get(k);
+        if (!list) st.deps.set(k, (list = []));
+        c.links.push(addLink(list, c));
+      } else {
+        const { node, link } = st.index.add(st, rect, c);
+        if (node.users.length === 1) this.links += node.blocks.length;
+        this.families = undefined;
+        c.links.push(link);
+        c.ranges.set(link, node);
+      }
+    }
+  }
+  private disconnect(c: Compiled) {
+    // A formula can refer to the same range twice. The range goes with the last link.
+    for (const link of c.links) {
+      removeLink(link);
+      const node = c.ranges.get(link);
+      if (node) this.links -= node.st.index.release(node);
+    }
+    c.links = [];
+    if (c.ranges.size) this.families = undefined;
+    c.ranges.clear();
+    c.linked = false;
+    this.repriced = true;
   }
 
   private refHint(ref: RefInfo, sheetId: string): FormatHint | undefined {
@@ -452,129 +758,140 @@ export class Engine implements EvalHost {
   }
 
   private uncompile(c: Compiled) {
-    for (const s of c.singles) {
-      const list = s.st.deps.get(s.k);
-      if (!list) continue;
-      const i = list.indexOf(c.id);
-      if (i >= 0) list.splice(i, 1);
-      if (!list.length) s.st.deps.delete(s.k);
+    if (c.linked) this.disconnect(c);
+    const subtotals = c.st.subtotals.get(c.col);
+    if (subtotals?.delete(c.row) && !subtotals.size) c.st.subtotals.delete(c.col);
+    this.priced.delete(c);
+    if (this.unlinked.delete(c)) this.unsettled = true;
+    if (this.costly.delete(c)) {
+      this.reads -= c.cost;
+      if (this.limited.size) this.unsettled = true;
     }
-    for (const e of c.ranges) e.st.ranges.remove(e);
+    this.limited.delete(c);
     this.volatile.delete(c.id);
     this.clearSpill(c);
     this.blocked.delete(c.id);
     if (c.state === PENDING) this.decPending(c.st, c.col);
     c.st.formulas.delete(c.k);
-    const fc = (c.st.fcols.get(c.col) ?? 1) - 1;
-    if (fc <= 0) c.st.fcols.delete(c.col);
-    else c.st.fcols.set(c.col, fc);
     c.st.values.delete(c.k);
     c.st.hints.delete(c.k);
     this.byId[c.id] = undefined;
     this.freeIds.push(c.id);
   }
 
-  /** Formulas depending on the cell (st, k). */
-  private cellDependents(st: SheetState, k: number, out: (id: number) => void) {
+  /** What depends on the cell (st, k) directly: formulas, and blocks that lead to ranges. */
+  private cellDependents(st: SheetState, k: number, out: (n: GraphNode) => void) {
     const list = st.deps.get(k);
-    if (list) for (const d of list) out(d);
-    if (st.ranges.size) st.ranges.query(Math.floor(k / MAX_COLS), k % MAX_COLS, out);
+    if (list) for (const link of list) out(link.to);
+    if (!st.index.empty) st.index.around(Math.floor(k / MAX_COLS), k % MAX_COLS, out);
   }
 
   // ------------------------------------------------------------ recalc
 
   private recalc(seeds: Seed[], depth = 0): RecalcStats {
     const t0 = performance.now();
-    if (depth === 0) { this.evalCount = 0; this.cellsRead = 0; }
-    const n = this.byId.length;
-    const seen = new Uint8Array(n);
-    const queue: number[] = [];
+    if (depth === 0) this.evalCount = 0;
+    const pass = ++this.pass;
+    const queue: GraphNode[] = [];
     const dirty: Compiled[] = [];
-    const add = (id: number) => {
-      if (seen[id]) return;
-      seen[id] = 1;
-      const c = this.byId[id];
-      if (!c) return;
+    const add = (n: GraphNode) => {
+      if (n.pass === pass) return;
+      n.pass = pass;
+      n.pos = queue.length;
+      queue.push(n);
+      if (n.kind !== FORMULA) return;
+      const c = n as Compiled;
       if (c.state !== PENDING) {
         c.state = PENDING;
         this.incPending(c.st, c.col);
+        // Lists must not give the old value to a formula that reads the cell before its turn.
+        c.st.lists.changed(c.row, c.col);
       }
       dirty.push(c);
-      queue.push(id);
     };
     for (const s of seeds) {
       const f = s.st.formulas.get(s.k);
-      if (f) add(f.id);
+      if (f) add(f);
       else this.cellDependents(s.st, s.k, add);
     }
-    if (depth === 0) for (const id of this.volatile) add(id);
+    if (depth === 0) for (const id of this.volatile) add(this.byId[id]!);
 
-    // Breadth-first walk collecting edges between dirty formulas.
-    const succ: number[][] = [];
+    // Breadth-first walk collecting what depends on each formula, range and block.
+    const succ: { to: GraphNode }[][] = [];
     for (let qi = 0; qi < queue.length; qi++) {
-      const id = queue[qi];
-      const c = this.byId[id]!;
-      const edges: number[] = [];
-      const link = (d: number) => {
-        edges.push(d);
-        add(d);
+      const n = queue[qi];
+      if (n.kind !== FORMULA) {
+        succ[qi] = this.leadsTo(n);
+        for (const { to } of succ[qi]) add(to);
+        continue;
+      }
+      const c = n as Compiled;
+      const edges: GraphNode[] = [];
+      const link = (to: GraphNode) => {
+        edges.push(to);
+        add(to);
       };
       this.cellDependents(c.st, c.k, link);
       if (c.spill) {
+        // Neighbouring cells lead to the same blocks.
+        const found = new Set(edges);
+        const once = (to: GraphNode) => {
+          if (found.has(to)) return;
+          found.add(to);
+          link(to);
+        };
         for (let r = c.spill.r1; r <= c.spill.r2; r++)
           for (let cc = c.spill.c1; cc <= c.spill.c2; cc++) {
             const k = r * MAX_COLS + cc;
-            if (k !== c.k) this.cellDependents(c.st, k, link);
+            if (k !== c.k) this.cellDependents(c.st, k, once);
           }
       }
       succ[qi] = edges;
     }
-    // Map ids to queue positions for Kahn's algorithm.
-    const pos = new Map<number, number>();
-    for (let i = 0; i < queue.length; i++) pos.set(queue[i], i);
+    // Kahn's algorithm.
     const indeg = new Int32Array(queue.length);
-    for (let i = 0; i < queue.length; i++) for (const d of succ[i]) indeg[pos.get(d)!]++;
+    for (let i = 0; i < queue.length; i++) for (const { to } of succ[i]) indeg[to.pos]++;
     const ready: number[] = [];
     for (let i = 0; i < queue.length; i++) if (indeg[i] === 0) ready.push(i);
     const processed = new Uint8Array(queue.length);
     let done = 0;
     const finish = (i: number) => {
       done++;
-      for (const d of succ[i]) {
-        const j = pos.get(d)!;
-        if (--indeg[j] === 0) ready.push(j);
-      }
+      for (const { to } of succ[i]) if (--indeg[to.pos] === 0) ready.push(to.pos);
     };
     for (;;) {
       while (ready.length) {
         const i = ready.pop()!;
         if (processed[i]) continue;
         processed[i] = 1;
-        const c = this.byId[queue[i]];
-        if (c && c.state === PENDING) this.compute(c);
+        const n = queue[i];
+        if (n.kind === FORMULA && (n as Compiled).state === PENDING) this.compute(n as Compiled);
         finish(i);
       }
       if (done >= queue.length) break;
       // Remaining formulas are in or behind cycles.
       const remaining: number[] = [];
       for (let i = 0; i < queue.length; i++) if (!processed[i]) remaining.push(i);
-      const cyclic = this.findCycles(remaining, succ, pos, processed);
+      const cyclic = this.findCycles(remaining, succ, processed);
       if (!cyclic.length) {
         for (const i of remaining) {
           processed[i] = 1;
-          const c = this.byId[queue[i]];
-          if (c && c.state === PENDING) this.compute(c);
+          const n = queue[i];
+          if (n.kind === FORMULA && (n as Compiled).state === PENDING) this.compute(n as Compiled);
           done++;
         }
         break;
       }
       for (const i of cyclic) {
-        const c = this.byId[queue[i]]!;
+        processed[i] = 1;
+        if (queue[i].kind !== FORMULA) continue;
+        const c = queue[i] as Compiled;
         c.st.values.set(c.k, CIRCULAR());
         if (c.state === PENDING) this.decPending(c.st, c.col);
         c.state = CLEAN;
-        this.bump(c.st, c.col);
-        processed[i] = 1;
+        c.priced = [];
+        this.account(c, 0, false);
+        this.bump(c.st, c.row, c.col);
       }
       for (const i of cyclic) finish(i);
     }
@@ -592,8 +909,125 @@ export class Engine implements EvalHost {
     return { evaluated: this.evalCount, ms: performance.now() - t0 };
   }
 
+  private leadsTo(n: GraphNode): Link<GraphNode>[] {
+    return n.kind === RANGE ? (n as RangeNode).users : (n as Block).ranges;
+  }
+
+  /** Records what a formula read. */
+  private account(c: Compiled, cost: number, limited: boolean) {
+    if (this.costly.delete(c)) this.reads -= c.cost;
+    c.cost = cost;
+    if (cost > FREE_READS) {
+      this.costly.add(c);
+      this.reads += cost;
+    }
+    if (c.priced.length) this.priced.add(c);
+    else this.priced.delete(c);
+    c.limited = limited;
+    if (limited) this.limited.add(c);
+    else this.limited.delete(c);
+  }
+
+  /**
+   * Decides which formulas are calculated when the workbook is too expensive: in the order of sheets, rows and columns,
+   * until the limit is reached. The order of edits and calculations does not matter, so reopening gives the same result.
+   * The calculation before this stops at a quarter of the limit. So little work is lost when it took another order.
+   */
+  private settle(stats: RecalcStats): RecalcStats {
+    const bounds = this.src.sheetIds().map((id) => Object.values(this.src.usedBounds(id)).join()).join(';');
+    if (this.repriced || bounds !== this.bounds) {
+      this.bounds = bounds;
+      this.repriced = false;
+      this.families = undefined;
+      let changed = false;
+      for (const c of this.priced) {
+        let cost = c.cost;
+        for (const range of c.priced) {
+          const times = c.volatile ? VOLATILE_WORK : 1;
+          cost -= range.cells * times;
+          cost += (range.cells = this.price(range)) * times;
+        }
+        if (cost === c.cost) continue;
+        this.account(c, cost, c.limited);
+        changed = true;
+      }
+      if (changed && this.limited.size) this.unsettled = true;
+    }
+    if (!this.unsettled && (this.limited.size || this.reads <= MAX_READS)) return stats;
+    const t0 = performance.now();
+    const place = new Map(this.src.sheetIds().map((id, i) => [id, i]));
+    const inOrder = (formulas: Iterable<Compiled>) => [...formulas].sort((a, b) => place.get(a.st.id)! - place.get(b.st.id)! || a.k - b.k);
+    this.settling = true;
+    this.spent = 0;
+    if (this.unlinked.size) {
+      const all: Compiled[] = [];
+      for (const s of this.sheets.values()) for (const c of s.formulas.values()) if (c.refs.length) all.push(c);
+      const seen = new Set<string>();
+      const wrong: Compiled[] = [];
+      let links = 0;
+      for (const c of inOrder(all)) {
+        const fresh = c.refs.map(({ st, rect: r }) => ({ key: `${st.id}|${r.r1},${r.c1},${r.r2},${r.c2}`, n: r.r1 === r.r2 && r.c1 === r.c2 ? 0 : countBlocks(r) })).filter(({ key }) => !seen.has(key));
+        const need = fresh.reduce((n, x) => n + x.n, 0);
+        const fits = need <= FREE_LINKS || links + need <= MAX_LINKS;
+        if (fits) {
+          links += need;
+          for (const { key } of fresh) seen.add(key);
+        }
+        if (fits !== c.linked) wrong.push(c);
+      }
+      const add = wrong.filter((c) => !c.linked);
+      for (const c of wrong) {
+        if (!c.linked) continue;
+        this.disconnect(c);
+        this.unlinked.add(c);
+      }
+      for (const c of add) this.connect(c);
+      this.repriced = false;
+      this.recalc(wrong, 1);
+    }
+    // What a stopped formula would have read is only known in part. The others show by how much that is too low.
+    let ratio = 1;
+    let share = 1 / 64;
+    for (let round = 0; round < 50 && this.spent <= 2 * MAX_READS; round++) {
+      const order = inOrder(this.costly);
+      const batch: Compiled[] = [];
+      let reads = 0, expected = 0, end = order.length, full = false;
+      for (let i = 0; i < order.length && !full; i++) {
+        const c = order[i];
+        if (c.tooLarge) continue;
+        if (reads + c.cost > MAX_READS) full = true;
+        else if (!c.limited) reads += c.cost;
+        else {
+          if (batch.length && expected + c.cost * ratio > (MAX_READS - reads) * share) break;
+          expected += c.cost * ratio;
+          batch.push(c);
+        }
+        if (full) end = i;
+      }
+      if (batch.length) {
+        const before = batch.reduce((n, c) => n + c.cost, 0);
+        for (const c of batch) c.allowed = true;
+        this.recalc(batch, 1);
+        ratio = Math.max(1, batch.reduce((n, c) => n + c.cost, 0) / before);
+        share = 1;
+        continue;
+      }
+      const change: Compiled[] = [];
+      for (let i = end; i < order.length; i++) {
+        order[i].allowed = false;
+        if (!order[i].limited) change.push(order[i]);
+      }
+      if (!change.length) break;
+      this.recalc(change, 1);
+    }
+    for (const c of this.costly) c.allowed = undefined;
+    this.settling = false;
+    this.unsettled = false;
+    return { evaluated: this.evalCount, ms: stats.ms + performance.now() - t0 };
+  }
+
   /** Tarjan's SCC (iterative) over queue positions; returns positions on cycles. */
-  private findCycles(nodes: number[], succ: number[][], pos: Map<number, number>, processed: Uint8Array): number[] {
+  private findCycles(nodes: number[], succ: { to: GraphNode }[][], processed: Uint8Array): number[] {
     const inSet = new Set(nodes);
     const index = new Map<number, number>();
     const low = new Map<number, number>();
@@ -601,24 +1035,22 @@ export class Engine implements EvalHost {
     const stack: number[] = [];
     const out: number[] = [];
     let idx = 0;
-    const next = (v: number) => succ[v].map((d) => pos.get(d)!);
     for (const start of nodes) {
       if (index.has(start)) continue;
-      const work: { v: number; it: Iterator<number> }[] = [];
+      const work: { v: number; at: number }[] = [];
       const push = (v: number) => {
         index.set(v, idx);
         low.set(v, idx);
         idx++;
         stack.push(v);
         onStack.add(v);
-        work.push({ v, it: next(v)[Symbol.iterator]() });
+        work.push({ v, at: 0 });
       };
       push(start);
       while (work.length) {
         const top = work[work.length - 1];
-        const r = top.it.next();
-        if (!r.done) {
-          const w = r.value;
+        if (top.at < succ[top.v].length) {
+          const w = succ[top.v][top.at++].to.pos;
           if (!inSet.has(w) || processed[w]) continue;
           if (!index.has(w)) push(w);
           else if (onStack.has(w)) low.set(top.v, Math.min(low.get(top.v)!, index.get(w)!));
@@ -637,7 +1069,7 @@ export class Engine implements EvalHost {
             onStack.delete(w);
             comp.push(w);
           } while (w !== top.v);
-          const self = next(top.v).includes(top.v);
+          const self = succ[top.v].some(({ to }) => to.pos === top.v);
           if (comp.length > 1 || self) for (const x of comp) out.push(x);
         }
       }
@@ -650,18 +1082,38 @@ export class Engine implements EvalHost {
     c.state = COMPUTING;
     this.evalCount++;
     const ctx = { host: this, sheetId: c.st.id, row: c.row, col: c.col };
+    const outer = this.current;
+    const { cost, limited } = c;
+    if (this.costly.delete(c)) this.reads -= cost;
+    c.cost = 0;
+    c.priced = [];
+    c.tooLarge = false;
+    this.current = c;
+    let stopped = !c.linked;
     let result: Value;
     try {
-      result = c.parseError ?? evaluate(c.ast!, ctx);
+      result = c.linked ? c.parseError ?? evaluate(c.ast!, ctx) : new LimitError(TOO_MANY_RANGES);
       if (result instanceof RefValue) {
         result = result.isSingle ? this.getCellValue(result.sheetId, result.r1, result.c1) : toMatrix(result, ctx);
         if (result === null) result = 0;
       }
     } catch (e) {
+      stopped ||= e instanceof LimitError;
       result = isError(e) ? e : err('#ERROR!', `Calculation failed: ${(e as Error).message}`);
     }
+    this.current = outer;
+    if (result instanceof LimitError && !result.owner) {
+      // Some functions return the error for their own size limits.
+      if (!stopped) c.tooLarge = true;
+      stopped = true;
+      result.owner = c;
+    }
+    // While the limit is shared out, a formula that was stopped keeps what it read when it was not.
+    this.account(c, stopped && this.settling ? Math.max(cost, c.cost) : c.cost, stopped);
+    if (stopped && c.linked && !c.tooLarge) this.unsettled = true;
+    else if (this.limited.size && (c.cost > FREE_READS || cost > FREE_READS || limited)) this.unsettled = true;
     c.state = CLEAN;
-    this.bump(c.st, c.col);
+    this.bump(c.st, c.row, c.col);
     const values = c.st.values;
     if (Array.isArray(result)) {
       const h = result.length;
@@ -696,9 +1148,10 @@ export class Engine implements EvalHost {
           this.spillChanged.push({ st: s, k });
         }
       }
-    for (let cc = old.c1; cc <= old.c2; cc++) this.bump(s, cc);
+    for (let cc = old.c1; cc <= old.c2; cc++) this.bump(s, old.r1, cc, old.r2);
     c.spill = undefined;
     this.spilled.delete(c.id);
+    this.spillBounds.delete(s.id);
   }
 
   private spill(c: Compiled, m: Scalar[][]) {
@@ -730,6 +1183,7 @@ export class Engine implements EvalHost {
     this.blocked.delete(c.id);
     c.spill = rect;
     this.spilled.add(c.id);
+    this.spillBounds.delete(s.id);
     for (let i = 0; i < h; i++)
       for (let j = 0; j < w; j++) {
         if (i === 0 && j === 0) continue;
@@ -739,7 +1193,7 @@ export class Engine implements EvalHost {
         this.spillChanged.push({ st: s, k });
       }
     s.values.set(c.k, m[0][0] ?? 0);
-    for (let j = 0; j < w; j++) this.bump(s, c.col + j);
+    for (let j = 0; j < w; j++) this.bump(s, c.row, c.col + j, rect.r2);
   }
 }
 

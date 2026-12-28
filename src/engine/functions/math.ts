@@ -2,8 +2,9 @@
 import { roundDecimal, roundHalfAway } from '../format';
 import {
   def, alias, collectNumbers, err, isError, makeCriteria, numResult, toMatrix, toNumber, toScalar, flatten, compareScalars, withoutSubtotals,
-  RefValue, FUNCTIONS, type FnCtx, type Matrix, type Scalar, type Value,
+  RefValue, FUNCTIONS, FormulaError, LimitError, LIST_WORK, clampRef, criterionValues, ordered, compareRounded, totalsOf, type FnCtx, type Matrix, type Order, type Scalar, type Value,
 } from './registry';
+import { textToNumber } from '../format';
 
 const M = 'Math';
 const S = 'Statistical';
@@ -36,12 +37,21 @@ const DIV0 = () => err('#DIV/0!', 'Division by zero.');
 
 // ---------------------------------------------------------------- math
 
-def(M, 'SUM', 'SUM(value1, [value2, ...])', 'Returns the sum of a series of numbers and/or cells.', 1, Infinity, 'raw', (args, ctx) => {
-  const ns = collectNumbers(args, ctx);
+/** Sum and count of all numbers. They are added in the order of the arguments, so only the first range can use its totals. */
+function sumOf(args: Value[], ctx: FnCtx): { sum: number; count: number } | Scalar {
+  const first = totalsOf(args[0], ctx);
+  if (first?.error) return first.error;
+  const ns = collectNumbers(first ? args.slice(1) : args, ctx);
   if (isError(ns)) return ns;
-  let s = 0;
-  for (const n of ns) s += n;
-  return numResult(s);
+  let sum = first?.sum ?? 0;
+  for (const n of ns) sum += n;
+  return { sum, count: (first?.count ?? 0) + ns.length };
+}
+const isTotal = (x: ReturnType<typeof sumOf>): x is { sum: number; count: number } => !!x && typeof x === 'object' && 'sum' in x;
+
+def(M, 'SUM', 'SUM(value1, [value2, ...])', 'Returns the sum of a series of numbers and/or cells.', 1, Infinity, 'raw', (args, ctx) => {
+  const t = sumOf(args, ctx);
+  return isTotal(t) ? numResult(t.sum) : t;
 });
 
 def(M, 'PRODUCT', 'PRODUCT(value1, [value2, ...])', 'Multiplies a series of numbers.', 1, Infinity, 'raw', (args, ctx) => {
@@ -202,6 +212,95 @@ function criteriaMask(pairs: [Value, Value][], ctx: FnCtx): { mask: boolean[][];
   return { mask: mask ?? [], h, w };
 }
 
+interface Matches {
+  /** Matching cells of a column, counted from its first cell. */
+  at: number[];
+  h: number;
+}
+
+/** The cells of single columns that meet all criteria. Undefined for other ranges, or when `indexed` and only a scan finds them. */
+function columnMatches(pairs: [Value, Value][], ctx: FnCtx, indexed = false): Matches | undefined {
+  const { host } = ctx;
+  if (!host.lists) return undefined;
+  const columns: { ref: RefValue; crit: Scalar }[] = [];
+  for (const [rng, crit] of pairs) {
+    if (!(rng instanceof RefValue) || rng.cols !== 1) return undefined;
+    const ref = clampRef(rng, ctx);
+    if (columns.length && ref.rows !== columns[0].ref.rows) return undefined;
+    columns.push({ ref, crit: toScalar(crit, ctx) });
+  }
+  const h = columns[0].ref.rows;
+  let at: number[] | undefined;
+  for (const { ref, crit } of columns) {
+    const values = host.shares!(ref) ? criterionValues(crit) : null;
+    if (!values) continue;
+    const lists = host.lists(ref.sheetId);
+    host.chargeRange!(ref, LIST_WORK, true);
+    const { r2 } = lists.used(ref);
+    const rows = r2 < ref.r1 ? [] : lists.matching(ref.c1, ref.r1, r2, values);
+    if (!at || rows.length < at.length) at = rows.map((r) => r - ref.r1);
+  }
+  if (!at && indexed) return undefined;
+  for (const { ref, crit } of columns) {
+    host.charge!((at?.length ?? h) * 2);
+    const pred = makeCriteria(crit), cell = cellsOf(ref, ctx), found: number[] = [];
+    if (at) {
+      for (const i of at) if (pred(cell(i))) found.push(i);
+    } else for (let i = 0; i < h; i++) if (pred(cell(i))) found.push(i);
+    at = found;
+  }
+  return { at: at!, h };
+}
+
+/** Reads cells of a column, counted from its first cell. */
+function cellsOf(ref: RefValue, ctx: FnCtx): (i: number) => Scalar {
+  const lists = ctx.host.lists!(ref.sheetId);
+  const { r2 } = lists.used(ref);
+  const values = r2 < ref.r1 ? [] : lists.column(ref.c1, ref.r1, r2);
+  return (i) => (ref.r1 + i > r2 ? null : values[ref.r1 + i]);
+}
+
+/** Numbers of the cells in `target` that lie where the criteria are met, or the first error among them. */
+function matchedNumbers(target: Value, pairs: [Value, Value][], ctx: FnCtx): number[] | FormulaError | undefined {
+  if (!(target instanceof RefValue)) return undefined;
+  const found = columnMatches(pairs, ctx);
+  if (!found) return undefined;
+  ctx.host.charge!(found.at.length);
+  const cell = cellsOf(new RefValue(target.sheetId, target.r1, target.c1, target.r1 + found.h - 1, target.c1), ctx);
+  const out: number[] = [];
+  for (const i of found.at) {
+    const v = cell(i);
+    if (isError(v)) return v;
+    if (typeof v === 'number') out.push(v);
+  }
+  return out;
+}
+
+/** How many cells meet a criterion that compares numbers, from the sorted numbers of the range. */
+function countCompared(range: Value, criterion: Value, ctx: FnCtx): number | undefined {
+  if (!(range instanceof RefValue) || !ctx.host.shares?.(range)) return undefined;
+  const crit = toScalar(criterion, ctx);
+  const m = typeof crit === 'string' ? /^(<=|>=|<|>)([\s\S]+)$/.exec(crit) : null;
+  const n = m && !m[2].startsWith('=') && !(m[1] === '<' && m[2].startsWith('>')) ? textToNumber(m[2]) : null;
+  if (!m || n === null) return undefined;
+  ctx.host.chargeRange!(range, LIST_WORK, true);
+  const order = ctx.host.lists!(range.sheetId).order(range, true) as Order;
+  const below = order.while((x) => compareRounded(x, n) < 0), upTo = order.while((x) => compareRounded(x, n) <= 0);
+  return m[1] === '<' ? below : m[1] === '<=' ? upTo : m[1] === '>' ? order.size - upTo : order.size - below;
+}
+
+/** How many cells of a column differ from a value that an index finds. */
+function countOthers(range: Value, criterion: Value, ctx: FnCtx): number | undefined {
+  const crit = toScalar(criterion, ctx);
+  if (typeof crit !== 'string' || !crit.startsWith('<>') || crit.startsWith('<>#')) return undefined;
+  const equal = columnMatches([[range, '=' + crit.slice(2)]], ctx, true);
+  return equal && equal.h - equal.at.length;
+}
+
+function countMatches(range: Value, criterion: Value, ctx: FnCtx): number | undefined {
+  return countCompared(range, criterion, ctx) ?? countOthers(range, criterion, ctx) ?? columnMatches([[range, criterion]], ctx)?.at.length;
+}
+
 /** Resolve the sum range for SUMIF: same shape as the criteria range, anchored at its top-left. */
 function shapeLike(target: Value, h: number, w: number, ctx: FnCtx): Matrix {
   if (target instanceof RefValue) {
@@ -216,6 +315,9 @@ export function clampedShape(v: Value, ctx: FnCtx): { h: number; w: number } {
 }
 
 def(M, 'SUMIF', 'SUMIF(range, criterion, [sum_range])', 'Sum of cells that meet a criterion.', 2, 3, 'raw', (args, ctx) => {
+  const ns = matchedNumbers(args[2] ?? args[0], [[args[0], args[1]]], ctx);
+  if (isError(ns)) return ns;
+  if (ns) return numResult(ns.reduce((a, b) => a + b, 0));
   const res = criteriaMask([[args[0], args[1]]], ctx);
   if (!res || typeof res !== 'object' || !('mask' in res)) return res as Scalar;
   const vals = args[2] !== undefined && args[2] !== null ? shapeLike(args[2], res.h, res.w, ctx) : toMatrix(args[0], ctx);
@@ -241,7 +343,15 @@ function ifsAggregate(name: string, agg: (ns: number[]) => Scalar) {
     `${name.replace('IFS', '')} of cells that meet multiple criteria.`, name === 'COUNTIFS' ? 2 : 3, Infinity, 'raw', (args, ctx) => {
       const start = name === 'COUNTIFS' ? 0 : 1;
       if ((args.length - start) % 2 !== 0) return err('#N/A', `${name} expects criteria in range/criterion pairs.`);
-      const res = criteriaMask(pairsFrom(args, start), ctx);
+      const pairs = pairsFrom(args, start);
+      if (name === 'COUNTIFS') {
+        const n = pairs.length === 1 ? countMatches(...pairs[0], ctx) : columnMatches(pairs, ctx)?.at.length;
+        if (n !== undefined) return n;
+      } else {
+        const found = matchedNumbers(args[0], pairs, ctx);
+        if (found) return isError(found) ? found : agg(found);
+      }
+      const res = criteriaMask(pairs, ctx);
       if (!res || typeof res !== 'object' || !('mask' in res)) return res as Scalar;
       if (name === 'COUNTIFS') {
         let c = 0;
@@ -269,6 +379,8 @@ ifsAggregate('MAXIFS', (ns) => (ns.length ? ns.reduce((a, b) => (b > a ? b : a))
 ifsAggregate('MINIFS', (ns) => (ns.length ? ns.reduce((a, b) => (b < a ? b : a)) : 0));
 
 def(S, 'COUNTIF', 'COUNTIF(range, criterion)', 'Count of cells that meet a criterion.', 2, 2, 'raw', (args, ctx) => {
+  const count = countMatches(args[0], args[1], ctx);
+  if (count !== undefined) return count;
   const res = criteriaMask([[args[0], args[1]]], ctx);
   if (!res || typeof res !== 'object' || !('mask' in res)) return res as Scalar;
   let c = 0;
@@ -277,6 +389,9 @@ def(S, 'COUNTIF', 'COUNTIF(range, criterion)', 'Count of cells that meet a crite
 });
 
 def(S, 'AVERAGEIF', 'AVERAGEIF(range, criterion, [average_range])', 'Average of cells that meet a criterion.', 2, 3, 'raw', (args, ctx) => {
+  const ns = matchedNumbers(args[2] ?? args[0], [[args[0], args[1]]], ctx);
+  if (isError(ns)) return ns;
+  if (ns) return ns.length ? ns.reduce((a, b) => a + b, 0) / ns.length : DIV0();
   const res = criteriaMask([[args[0], args[1]]], ctx);
   if (!res || typeof res !== 'object' || !('mask' in res)) return res as Scalar;
   const vals = args[2] !== undefined && args[2] !== null ? shapeLike(args[2], res.h, res.w, ctx) : toMatrix(args[0], ctx);
@@ -315,17 +430,33 @@ function variance(ns: number[], sample: boolean): Scalar {
   return s / (sample ? n - 1 : n);
 }
 
-statFn('AVERAGE', 'AVERAGE(value1, [value2, ...])', 'Numerical average, ignoring text.', (ns) => (ns.length ? mean(ns) : DIV0()));
+def(S, 'AVERAGE', 'AVERAGE(value1, [value2, ...])', 'Numerical average, ignoring text.', 1, Infinity, 'raw', (args, ctx) => {
+  const t = sumOf(args, ctx);
+  return !isTotal(t) ? t : t.count ? numResult(t.sum / t.count) : DIV0();
+});
 statFn('AVERAGEA', 'AVERAGEA(value1, ...)', 'Average counting text as 0 and booleans as 1/0.', (ns) => (ns.length ? mean(ns) : DIV0()), { a: true });
-statFn('MAX', 'MAX(value1, [value2, ...])', 'Maximum value (0 if none).', (ns) => (ns.length ? ns.reduce((a, b) => (b > a ? b : a)) : 0));
-statFn('MIN', 'MIN(value1, [value2, ...])', 'Minimum value (0 if none).', (ns) => (ns.length ? ns.reduce((a, b) => (b < a ? b : a)) : 0));
+for (const [name, desc, better] of [['MAX', 'Maximum', (a: number, b: number) => b > a], ['MIN', 'Minimum', (a: number, b: number) => b < a]] as const)
+  def(S, name, `${name}(value1, [value2, ...])`, `${desc} value (0 if none).`, 1, Infinity, 'raw', (args, ctx) => {
+    let best: number | undefined;
+    for (const a of args) {
+      const t = totalsOf(a, ctx);
+      if (t?.error) return t.error;
+      const ns = t ? (t.count ? [name === 'MAX' ? t.max : t.min] : []) : collectNumbers([a], ctx);
+      if (isError(ns)) return ns;
+      for (const n of ns) if (best === undefined || better(best, n)) best = n;
+    }
+    return numResult(best ?? 0);
+  });
 statFn('MAXA', 'MAXA(value1, ...)', 'Maximum counting text as 0.', (ns) => (ns.length ? ns.reduce((a, b) => (b > a ? b : a)) : 0), { a: true });
 statFn('MINA', 'MINA(value1, ...)', 'Minimum counting text as 0.', (ns) => (ns.length ? ns.reduce((a, b) => (b < a ? b : a)) : 0), { a: true });
-statFn('MEDIAN', 'MEDIAN(value1, ...)', 'Median value.', (ns) => {
-  if (!ns.length) return NUM();
-  const s = [...ns].sort((a, b) => a - b);
-  const h = s.length >> 1;
-  return s.length % 2 ? s[h] : (s[h - 1] + s[h]) / 2;
+def(S, 'MEDIAN', 'MEDIAN(value1, ...)', 'Median value.', 1, Infinity, 'raw', (args, ctx) => {
+  const ns = args.length === 1 ? undefined : collectNumbers(args, ctx);
+  if (isError(ns)) return ns;
+  const s = ordered(ns ? [ns] : args[0], ctx);
+  if (isError(s)) return s;
+  if (!s.size) return NUM();
+  const h = s.size >> 1;
+  return numResult(s.size % 2 ? s.at(h) : (s.at(h - 1) + s.at(h)) / 2);
 });
 statFn('MODE', 'MODE(value1, ...)', 'Most common value.', (ns) => {
   const counts = new Map<number, number>();
@@ -360,7 +491,9 @@ alias('VAR.P', 'VARP');
 def(S, 'COUNT', 'COUNT(value1, [value2, ...])', 'Counts numeric values.', 1, Infinity, 'raw', (args, ctx) => {
   let c = 0;
   for (const a of args) {
-    if (a instanceof RefValue || Array.isArray(a)) {
+    const t = totalsOf(a, ctx);
+    if (t) c += t.count;
+    else if (a instanceof RefValue || Array.isArray(a)) {
       for (const row of toMatrix(a, ctx)) for (const s of row) if (typeof s === 'number') c++;
     } else if (typeof a === 'number' || typeof a === 'boolean' || (typeof a === 'string' && !isError(toNumber(a)) && a.trim() !== '')) c++;
   }
@@ -369,7 +502,9 @@ def(S, 'COUNT', 'COUNT(value1, [value2, ...])', 'Counts numeric values.', 1, Inf
 def(S, 'COUNTA', 'COUNTA(value1, [value2, ...])', 'Counts non-empty values.', 1, Infinity, 'raw', (args, ctx) => {
   let c = 0;
   for (const a of args) {
-    if (a instanceof RefValue || Array.isArray(a)) {
+    const t = totalsOf(a, ctx);
+    if (t) c += t.filled;
+    else if (a instanceof RefValue || Array.isArray(a)) {
       for (const row of toMatrix(a, ctx)) for (const s of row) if (s !== null) c++;
     } else c++;
   }
@@ -377,6 +512,8 @@ def(S, 'COUNTA', 'COUNTA(value1, [value2, ...])', 'Counts non-empty values.', 1,
 });
 def(S, 'COUNTBLANK', 'COUNTBLANK(range)', 'Counts empty cells.', 1, 1, 'raw', (args, ctx) => {
   const value = args[0];
+  const t = totalsOf(value, ctx);
+  if (t && value instanceof RefValue) return value.rows * value.cols - t.filled + t.emptyText;
   const matrix = toMatrix(value, ctx);
   let count = value instanceof RefValue
     ? value.rows * value.cols - matrix.reduce((size,row)=>size+row.length,0)
@@ -386,14 +523,13 @@ def(S, 'COUNTBLANK', 'COUNTBLANK(range)', 'Counts empty cells.', 1, 1, 'raw', (a
 });
 
 function kth(args: Value[], ctx: FnCtx, largest: boolean): Scalar {
-  const ns = collectNumbers([args[0]], ctx);
-  if (isError(ns)) return ns;
+  const s = ordered(args[0], ctx);
+  if (isError(s)) return s;
   const k = toNumber(toScalar(args[1], ctx));
   if (isError(k)) return k;
   const kk = Math.ceil(k);
-  if (kk < 1 || kk > ns.length) return NUM('k is out of range.');
-  const s = [...ns].sort((a, b) => (largest ? b - a : a - b));
-  return s[kk - 1];
+  if (kk < 1 || kk > s.size) return NUM('k is out of range.');
+  return s.at(largest ? s.size - kk : kk - 1);
 }
 def(S, 'LARGE', 'LARGE(data, n)', 'nth largest value.', 2, 2, 'raw', (a, c) => kth(a, c, true));
 def(S, 'SMALL', 'SMALL(data, n)', 'nth smallest value.', 2, 2, 'raw', (a, c) => kth(a, c, false));
@@ -401,27 +537,25 @@ def(S, 'SMALL', 'SMALL(data, n)', 'nth smallest value.', 2, 2, 'raw', (a, c) => 
 def(S, 'RANK', 'RANK(value, data, [is_ascending])', 'Rank of a value in a data set.', 2, 3, 'raw', (args, ctx) => {
   const x = toNumber(toScalar(args[0], ctx));
   if (isError(x)) return x;
-  const ns = collectNumbers([args[1]], ctx);
-  if (isError(ns)) return ns;
+  const s = ordered(args[1], ctx);
+  if (isError(s)) return s;
   const asc = args[2] !== undefined && args[2] !== null ? toNumber(toScalar(args[2], ctx)) : 0;
   if (isError(asc)) return asc;
-  if (!ns.includes(x)) return err('#N/A', 'Value not found in data.');
-  let r = 1;
-  for (const n of ns) if (asc ? n < x : n > x) r++;
-  return r;
+  const below = s.while((n) => n < x), upTo = s.while((n) => n <= x);
+  if (below === upTo) return err('#N/A', 'Value not found in data.');
+  return 1 + (asc ? below : s.size - upTo);
 });
 alias('RANK.EQ', 'RANK');
 
-function percentile(ns: number[], p: number): Scalar {
-  if (!ns.length || p < 0 || p > 1) return NUM();
-  const s = [...ns].sort((a, b) => a - b);
-  const pos = (s.length - 1) * p;
+function percentile(s: Order, p: number): Scalar {
+  if (!s.size || p < 0 || p > 1) return NUM();
+  const pos = (s.size - 1) * p;
   const lo = Math.floor(pos);
   const hi = Math.ceil(pos);
-  return s[lo] + (s[hi] - s[lo]) * (pos - lo);
+  return s.at(lo) + (s.at(hi) - s.at(lo)) * (pos - lo);
 }
 def(S, 'PERCENTILE', 'PERCENTILE(data, percentile)', 'Value at a given percentile (inclusive).', 2, 2, 'raw', (args, ctx) => {
-  const ns = collectNumbers([args[0]], ctx);
+  const ns = ordered(args[0], ctx);
   if (isError(ns)) return ns;
   const p = toNumber(toScalar(args[1], ctx));
   if (isError(p)) return p;
@@ -429,7 +563,7 @@ def(S, 'PERCENTILE', 'PERCENTILE(data, percentile)', 'Value at a given percentil
 });
 alias('PERCENTILE.INC', 'PERCENTILE');
 def(S, 'QUARTILE', 'QUARTILE(data, quartile)', 'Quartile of a data set (inclusive).', 2, 2, 'raw', (args, ctx) => {
-  const ns = collectNumbers([args[0]], ctx);
+  const ns = ordered(args[0], ctx);
   if (isError(ns)) return ns;
   const q = toNumber(toScalar(args[1], ctx));
   if (isError(q)) return q;
@@ -483,7 +617,8 @@ def(M, 'SEQUENCE', 'SEQUENCE(rows, [columns], [start], [step])', 'Array of seque
   for (const x of [r, c, s, st]) if (isError(x)) return x;
   const rows = Math.trunc(r as number), cols = Math.trunc(c as number);
   if (rows < 1 || cols < 1) return err('#VALUE!', 'SEQUENCE size must be positive.');
-  if (rows * cols > 1_000_000) return err('#NUM!', 'SEQUENCE result too large.');
+  if (rows * cols > 1_000_000) return new LimitError('SEQUENCE result too large.');
+  ctx.host.charge?.(rows * cols * 2);
   const out: Matrix = [];
   for (let i = 0; i < rows; i++) {
     const row: Scalar[] = [];
