@@ -136,6 +136,14 @@ describe('cycles through ranges', () => {
       expect(names.map((k) => v(wb, k))).toEqual([5, 7, 5, 1, 10, 6, 6, 6, 5]);
     }
   });
+  it('removes the array of a formula that becomes part of a cycle', () => {
+    const wb = book({ A1: '=C1:C3', B2: '=SUM(A1:A3)', C1: 1, C2: 2, C3: 3 });
+    expect(['A1', 'A3', 'B2'].map((k) => v(wb, k))).toEqual([1, 3, 6]);
+    set(wb, 'C2', '=A1');
+    expect(['A1', 'A2', 'A3', 'B2', 'C2'].map((k) => v(wb, k))).toEqual(['#REF!', null, null, '#REF!', '#REF!']);
+    set(wb, 'C2', 5);
+    expect(['A1', 'A2', 'A3', 'B2'].map((k) => v(wb, k))).toEqual([1, 5, 3, 9]);
+  });
   it('finds a cycle that an inserted row closes, and forgets it after undo', () => {
     const wb = book({ A1: 1, A2: 2, A3: 3, B1: '=SUM(A1:A3)' });
     wb.apply([{ t: 'insert', s: wb.sheets[0].id, axis: 'row', i: 1, n: 1 }]);
@@ -158,6 +166,18 @@ describe('whole columns', () => {
       set(wb, 'E1', 20);
       expect(values(wb)).toEqual([19, '#VALUE!', 18, 18, 1, 20]);
       expect(values(Workbook.fromJSON(wb.toJSON()))).toEqual(values(wb));
+    }
+  });
+});
+
+describe('an array that reads a whole column', () => {
+  it('keeps its length when it is calculated again', () => {
+    const wb = book({ A1: 1, A2: 2, A3: 3, C3: '=A:A*1' });
+    const bottom = () => [v(wb, 'C3'), v(wb, 'C5'), v(wb, 'C6')];
+    expect(bottom()).toEqual([1, 3, null]);
+    for (const x of [4, 5, 6]) {
+      set(wb, 'A1', x);
+      expect(bottom()).toEqual([x, 3, null]);
     }
   });
 });

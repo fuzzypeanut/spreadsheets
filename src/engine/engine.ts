@@ -274,6 +274,20 @@ const VOLATILE_WORK = 8;
 const FREE_LINKS = 4;
 const TOO_MANY_RANGES = 'The formulas of this workbook refer to too many different ranges. This one was not calculated.';
 
+/** Where the arrays of a sheet end, with and without the one that reaches furthest. */
+interface SpillArea {
+  rows: number;
+  nextRows: number;
+  cols: number;
+  nextCols: number;
+}
+function addArea(area: SpillArea, { r2, c2 }: Rect) {
+  area.nextRows = Math.max(area.nextRows, Math.min(area.rows, r2 + 1));
+  area.rows = Math.max(area.rows, r2 + 1);
+  area.nextCols = Math.max(area.nextCols, Math.min(area.cols, c2 + 1));
+  area.cols = Math.max(area.cols, c2 + 1);
+}
+
 /** Cells that wait for each other through OFFSET, INDIRECT or arrays before the calculation goes on without nesting. */
 const MAX_NESTED = 40;
 /** Stops the formulas that wait for a cell. They are calculated again after it. */
@@ -320,6 +334,7 @@ export class Engine implements EvalHost {
   /** Where the used cells of the sheets end, for the formulas that depend on it. */
   private readonly ends = new Map<string, string>();
   private endsMoved = false;
+  private readonly triedAgain = new Set<Compiled>();
   private readonly endReaders = new Map<Compiled, Map<string, string>>();
   /** Formulas with OFFSET or INDIRECT. */
   private readonly dynamic = new Set<Compiled>();
@@ -327,7 +342,7 @@ export class Engine implements EvalHost {
   private followed = false;
   /** Cells read since the decision started. */
   private spent = 0;
-  private spillBounds = new Map<string, { rows: number; cols: number }>();
+  private spillBounds = new Map<string, SpillArea>();
   private rangeCache = new Map<string, Matrix>();
   private rangeCacheCells = 0;
   /** Override the clock (tests). */
@@ -541,16 +556,18 @@ export class Engine implements EvalHost {
     if (!this.spilled.size) return b;
     let area = this.spillBounds.get(sheetId);
     if (!area) {
-      area = { rows: 0, cols: 0 };
+      area = { rows: 0, nextRows: 0, cols: 0, nextCols: 0 };
       for (const id of this.spilled) {
         const c = this.byId[id];
-        if (!c?.spill || c.st.id !== sheetId) continue;
-        area.rows = Math.max(area.rows, c.spill.r2 + 1);
-        area.cols = Math.max(area.cols, c.spill.c2 + 1);
+        if (c?.spill && c.st.id === sheetId) addArea(area, c.spill);
       }
       this.spillBounds.set(sheetId, area);
     }
-    return { rows: Math.max(b.rows, area.rows), cols: Math.max(b.cols, area.cols) };
+    // The array of the formula that is being calculated does not count. It would grow with every calculation.
+    const own = this.current?.st.id === sheetId ? this.current.spill : undefined;
+    const rows = own && own.r2 + 1 === area.rows ? area.nextRows : area.rows;
+    const cols = own && own.c2 + 1 === area.cols ? area.nextCols : area.cols;
+    return { rows: Math.max(b.rows, rows), cols: Math.max(b.cols, cols) };
   }
   readsEnd(sheetId: string) {
     if (!this.current) return;
@@ -574,8 +591,9 @@ export class Engine implements EvalHost {
     if (!this.endsMoved) return [];
     this.endsMoved = false;
     const out: Seed[] = [];
-    // An array that reaches the end by itself would grow with every calculation.
-    for (const [c, read] of this.endReaders) if (!c.spill) for (const [id, end] of read) if (this.ends.get(id) !== end) {
+    // Arrays that reach the end would make each other longer with every pass. One that did not fit is tried again once.
+    for (const [c, read] of this.endReaders) if (!c.spill && !(c.blocked && this.triedAgain.has(c))) for (const [id, end] of read) if (this.ends.get(id) !== end) {
+      if (c.blocked) this.triedAgain.add(c);
       out.push({ st: c.st, k: c.k });
       break;
     }
@@ -860,7 +878,10 @@ export class Engine implements EvalHost {
 
   private recalc(seeds: Seed[], depth = 0): RecalcStats {
     const t0 = performance.now();
-    if (depth === 0) this.evalCount = 0;
+    if (depth === 0) {
+      this.evalCount = 0;
+      this.triedAgain.clear();
+    }
     const pass = ++this.pass;
     const queue: GraphNode[] = [];
     const dirty: Compiled[] = [];
@@ -962,6 +983,9 @@ export class Engine implements EvalHost {
         c.st.values.set(c.k, CIRCULAR());
         if (c.state === PENDING) this.decPending(c.st, c.col);
         c.state = CLEAN;
+        this.clearSpill(c);
+        c.blocked = undefined;
+        this.blocked.delete(c.id);
         c.priced = [];
         this.account(c, 0, false);
         this.bump(c.st, c.row, c.col);
@@ -975,18 +999,13 @@ export class Engine implements EvalHost {
         this.decPending(c.st, c.col);
       }
 
-    if (this.spillChanged.length && depth < 8) {
-      const next = this.spillChanged;
-      this.spillChanged = [];
+    // One pass for both, so that the number of passes does not grow with every level.
+    const next = this.spillChanged;
+    this.spillChanged = [];
+    if (this.endReaders.size) next.push(...this.readPastEnd());
+    if (next.length && depth < 8) {
       this.followed = true;
       this.recalc(next, depth + 1);
-    } else this.spillChanged = [];
-    if (depth < 8 && this.endReaders.size) {
-      const again = this.readPastEnd();
-      if (again.length) {
-        this.followed = true;
-        this.recalc(again, depth + 1);
-      }
     }
     return { evaluated: this.evalCount, ms: performance.now() - t0 };
   }
@@ -1284,7 +1303,8 @@ export class Engine implements EvalHost {
     for (let cc = old.c1; cc <= old.c2; cc++) this.bump(s, old.r1, cc, old.r2);
     c.spill = undefined;
     this.spilled.delete(c.id);
-    this.spillBounds.delete(s.id);
+    const area = this.spillBounds.get(s.id);
+    if (area && (old.r2 + 1 >= area.nextRows || old.c2 + 1 >= area.nextCols)) this.spillBounds.delete(s.id);
   }
 
   private spill(c: Compiled, m: Scalar[][]) {
@@ -1316,7 +1336,8 @@ export class Engine implements EvalHost {
     this.blocked.delete(c.id);
     c.spill = rect;
     this.spilled.add(c.id);
-    this.spillBounds.delete(s.id);
+    const area = this.spillBounds.get(s.id);
+    if (area) addArea(area, rect);
     for (let i = 0; i < h; i++)
       for (let j = 0; j < w; j++) {
         if (i === 0 && j === 0) continue;
