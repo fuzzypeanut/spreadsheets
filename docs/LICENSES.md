@@ -10,23 +10,27 @@ renderer, charts, CSV parser and UI are original code in this repository.
 | Package | Version | Licence | Used for |
 | --- | --- | --- | --- |
 | svelte | 5.60.2 | MIT | UI framework runtime |
-| exceljs | 4.4.0 | MIT | XLSX reading and writing (prebuilt browser bundle `exceljs.min.js`, loaded on demand and in a Web Worker) |
+| exceljs | 4.4.0 | MIT | XLSX reading and writing (built from its sources, loaded on demand and in a Web Worker) |
 | @mdi/js | 7.4.47 | Apache-2.0 | Toolbar icon path data (Pictogrammers Material Design Icons) |
 
-The ExcelJS browser bundle includes third-party code under these licences:
-jszip 3.10.2 (dual MIT or GPL-3.0-or-later — **used under MIT**), pako 1.0.11
-(MIT and Zlib), saxes 5.0.1 (ISC), dayjs (MIT), readable-stream (MIT) and other
-MIT/ISC/BSD helpers.
+ExcelJS is built from its sources (`vite.exceljs.ts`), not from its ready-made browser bundle. That bundle contains
+old copies of more than 70 packages, among them cryptography packages with critical advisories. The build uses the versions in
+`package-lock.json`: jszip 3.10.2 (dual MIT or GPL-3.0-or-later — **used under MIT**), pako 1.0.11 (MIT and Zlib),
+saxes 5.0.1 (ISC), inherits (ISC), ieee754 (BSD-3-Clause), and buffer, events, readable-stream, uuid, xmlchars and
+smaller helpers (MIT). CSV support and sheet password hashing of ExcelJS are left out, because the editor does not use
+them.
 
 ## Installed but not shipped (Node-only paths of ExcelJS)
 
-`npm ls --omit=dev` lists 79 packages: 62 MIT, 9 ISC, 3 Apache-2.0, 2 BSD-3-Clause, 1 BlueOak-1.0.0, 1 (MIT OR GPL-3.0-or-later), 1 (MIT AND Zlib). Every package declares a license.
+`npm ls --omit=dev` lists 80 packages: 63 MIT, 9 ISC, 3 Apache-2.0, 2 BSD-3-Clause, 1 BlueOak-1.0.0, 1 (MIT OR GPL-3.0-or-later), 1 (MIT AND Zlib). Every package declares a license.
 ExcelJS's `unzipper` dependency is overridden to 0.12.5, which removed the
 unlicensed `buffers@0.1.1` (and `binary`/`chainsaw`) from the tree. The browser
-build is byte-identical with and without the override, and the unit tests pass.
+build does not contain it.
 
-`npm audit` reports moderate advisories in `archiver`/`glob`/`uuid` used by
-ExcelJS's Node file-writing path; that path is not part of the browser bundle.
+`npm audit` reports one moderate advisory, in `uuid`. The
+editor contains `uuid` 8.3.2 for the identifiers of conditional formats. The
+advisory (CVE-2026-41907) concerns writing into a buffer that the caller passes,
+which ExcelJS does not do.
 
 ## Development and test tools (not shipped)
 
