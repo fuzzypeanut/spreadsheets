@@ -71,9 +71,10 @@ The status bar shows the cell count and time of the most recent recalculation.
   over the limit show `#NUM!` and everything else is calculated. The editor and
   the export reports say so, and "Paste values only" does not replace such
   formulas.
-  Files with 440,000 formulas that were made to be slow opened in 6 to 13
-  seconds on a 2023 laptop processor that other work kept busy, and 440,000
-  simple formulas in 3 to 4.
+  Files with 440,000 formulas that were made to be slow mostly opened in 6 to 13
+  seconds on a 2023 laptop processor that was busy with other work, and in up to
+  20 seconds when that work took all of its cores. 440,000 simple formulas took 3
+  to 4 seconds.
 - A whole-column reference ends at the last used row, and arrays that spill count
   as used. An array does not count its own cells, or it would grow with every
   calculation. Arrays that make each other longer depend on the order of the
