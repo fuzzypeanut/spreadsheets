@@ -27,7 +27,7 @@ Run on AMD64 on 2026-12-27 with the platform at `03cc2137db6d0cd5290253c8be7d723
 
 - The Docker builds in README.md, with 3 Rust and 319 web tests.
 - `tests/manifest.sh` signs the native module and settings declaration with a temporary key and a synthetic image digest.
-- `tests/run-settings.sh` runs the application against PostgreSQL and Authorization, including a restart.
+- `tests/run-settings.sh` runs the application against PostgreSQL and Authorization, including a restart. It also starts a second deployment for another organization on the same database: one account keeps separate settings and diagnoses in each (0066 S-11).
 - `tests/settings-browser.mjs` mounts the built module in independent Chromium contexts with a simulated settings transport.
 
 Installation of a signed release was not tested. It belongs to publication ([0052](https://github.com/fuzzypeanut/fuzzypeanut/blob/main/prds/Todo/0052-component-repositories.md)).
