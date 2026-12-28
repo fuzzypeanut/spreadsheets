@@ -17,6 +17,7 @@
   let { services = localServices(), initialId }: { services?: Services; initialId?: string } = $props();
   const app = new App(services);
   let ready = $state(false);
+  let problem = $state('Could not open this workbook.');
 
   $effect(() => {
     if (!services.native) document.documentElement.dataset.theme = app.theme;
@@ -43,7 +44,8 @@
         }
       } catch (e) {
         console.error(e);
-        app.notify('Storage is unavailable; changes will not be saved.', 'error');
+        if (!services.native) app.notify('Storage is unavailable; changes will not be saved.', 'error');
+        else if ((e as { status?: number })?.status === undefined) problem = 'This workbook could not be read. The stored workbook was not changed.';
       }
       ready = true;
     })();
@@ -72,7 +74,7 @@
 {#if services.native && !ready}
   <p role="status">Loading workbook…</p>
 {:else if services.native && !app.docId}
-  <p role="alert">Could not open this workbook.</p><button onclick={()=>services.returnToLibrary?.()}>Return to Spreadsheets</button>
+  <p role="alert">{problem}</p><button onclick={()=>services.returnToLibrary?.()}>Return to Spreadsheets</button>
 {:else}
 <div class="app" data-ready={ready}>
   <Header {app} />

@@ -195,11 +195,14 @@ export class App {
 
   async openDocument(id: string, fallback?: WorkbookJSON) {
     const stored = await this.services.persistence.load(id);
+    if (!stored && this.services.native) throw new Error('The stored workbook has no content.');
     const doc = stored ?? fallback ?? null;
+    const access = await this.services.sharing?.access(id) ?? 'owner';
+    // A workbook that cannot be read is not opened. A blank one in its place could be saved over it.
+    const wb = doc ? Workbook.fromJSON(doc) : Workbook.blank();
     this.docId = id;
     this.collab?.leave();
-    this.access = await this.services.sharing?.access(id) ?? 'owner';
-    const wb = doc ? Workbook.fromJSON(doc) : Workbook.blank();
+    this.access = access;
     this.setWorkbook(wb);
     if (!stored) await this.services.persistence.save(id, wb.toJSON());
     const user = await this.services.identity.currentUser();

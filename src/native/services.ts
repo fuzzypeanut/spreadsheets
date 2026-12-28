@@ -2,7 +2,7 @@ import type { WorkbookJSON } from '../model/types';
 import type { AccessLevel, CollaborationHandlers, DiscussionThread, Presence, Revision, Services } from '../services/types';
 import { files } from '../io/files';
 import { workbookComments } from '../services/local';
-import {transient} from './availability';
+import {transient,watched} from './availability';
 import {LocalDraftJournal} from './drafts';
 import {cellOnly,cellOps,disjoint,emptyDelta,withCells,workbookDelta,type WorkbookDelta} from './delta';
 
@@ -104,6 +104,7 @@ export function change<T>(request: Request, path: string, method: string, value?
 
 export class SaveConflict extends Error {}
 export function hostedServices(request: Request, actor: string, organization:string, navigate: (path: string) => boolean): Services {
+  request = watched(request);
   const revisions = new Map<string,number>();
   const roles = new Map<string,AccessLevel>();
   const savedWorkbooks = new Map<string,WorkbookJSON>();
