@@ -70,7 +70,8 @@ The status bar shows the cell count and time of the most recent recalculation.
   240 million cells by themselves, less in workbooks with very many formulas, and
   the number of different ranges is limited too (`LIMITS` in
   `src/engine/engine.ts`). In the order of sheets, rows and columns, the formulas
-  over the limit show `#NUM!` and everything else is calculated. The editor and
+  over the limit show `#NUM!`, and so does every formula that reads one of them,
+  also through `IFERROR` or `COUNT`. Everything else is calculated. The editor and
   the export reports say so, and "Paste values only" does not replace such
   formulas.
   Files with 440,000 formulas that were made to be slow mostly opened in 6 to 13

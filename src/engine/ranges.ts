@@ -40,6 +40,36 @@ export class ChangeLog {
   }
 }
 
+/** Rows of a column that are marked, counted in blocks. */
+export class MarkedRows {
+  private rows = new Set<number>();
+  private blocks = [new Map<number, number>(), new Map<number, number>()];
+  get size() {
+    return this.rows.size;
+  }
+  set(row: number, on: boolean) {
+    if (this.rows.has(row) === on) return;
+    if (on) this.rows.add(row);
+    else this.rows.delete(row);
+    this.blocks.forEach((counts, i) => {
+      const b = row >> (5 * (i + 1));
+      counts.set(b, (counts.get(b) ?? 0) + (on ? 1 : -1));
+    });
+  }
+  any(r1: number, r2: number): boolean {
+    for (let r = r1; r <= r2; ) {
+      if (!(r & 1023) && r + 1023 <= r2) {
+        if (this.blocks[1].get(r >> 10)) return true;
+        r += 1024;
+      } else if (!(r & 31) && r + 31 <= r2) {
+        if (this.blocks[0].get(r >> 5)) return true;
+        r += 32;
+      } else if (this.rows.has(r++)) return true;
+    }
+    return false;
+  }
+}
+
 interface Column {
   log: ChangeLog;
   /** Indexed by row. Holds for the rows that `read` has for each block of BLOCK_ROWS rows. */

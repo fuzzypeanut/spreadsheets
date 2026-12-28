@@ -3,7 +3,7 @@
 import { parseInput, formatValue, MONTHS, DAYS, isDateFormat } from '../engine/format';
 import { rewriteRefs, shiftFormula, type RefInfo } from '../engine/parser';
 import { compareScalars } from '../engine/functions/registry';
-import { cellKey, keyCol, keyRow, LimitError, rectContains, type Rect, type Scalar } from '../engine/types';
+import { cellKey, keyCol, keyRow, LimitError, MAX_COLS, MAX_ROWS, rectContains, type Rect, type Scalar } from '../engine/types';
 import type { Workbook } from './workbook';
 import type { Sheet } from './sheet';
 import type { Border, Cell, CellStyle, Op } from './types';
@@ -347,13 +347,9 @@ export function cssColorToHex(c: string): string {
 
 export type PasteMode = 'all' | 'values' | 'formats' | 'formulas';
 
-/** Whether a cell shows the error of a formula that was not calculated because the workbook is too expensive. */
+/** Whether a cell has no result because the workbook is too expensive, or because its formula reads such a cell. */
 export function hasUncalculated(wb: Workbook, sheetId: string, rect: Rect): boolean {
-  if (!wb.hasSheet(sheetId) || !wb.engine.limitedCount) return false;
-  const b = wb.engine.usedBounds(sheetId);
-  for (let r = rect.r1; r <= Math.min(rect.r2, b.rows - 1); r++)
-    for (let c = rect.c1; c <= Math.min(rect.c2, b.cols - 1); c++) if (wb.value(sheetId, r, c) instanceof LimitError) return true;
-  return false;
+  return wb.hasSheet(sheetId) && wb.engine.uncalculated(sheetId, { ...rect, r2: Math.min(rect.r2, MAX_ROWS - 1), c2: Math.min(rect.c2, MAX_COLS - 1) });
 }
 
 /** Ops to paste internal clip data with its top-left at (row, col). */
@@ -579,6 +575,8 @@ export function sortOps(wb: Workbook, sheetId: string, rect0: Rect, keys: SortKe
   const ext = s.usedBounds();
   const rect = { ...rect0, r2: Math.min(rect0.r2, Math.max(ext.rows - 1, rect0.r1)), c2: Math.min(rect0.c2, Math.max(ext.cols - 1, rect0.c1)) };
   const r1 = rect.r1 + (header ? 1 : 0);
+  // The rows would get an order that is not the one of the results.
+  if (keys.some(({ col }) => hasUncalculated(wb, sheetId, { r1, c1: col, r2: rect.r2, c2: col }))) return [];
   const rows: number[] = [];
   for (let r = r1; r <= rect.r2; r++) if (!s.rows.hidden2.has(r)) rows.push(r);
   const vals = (r: number, c: number) => wb.value(sheetId, r, c);
@@ -615,6 +613,8 @@ export function removeDuplicatesOps(wb: Workbook, sheetId: string, rect: Rect, h
   const seen = new Set<string>();
   const keep: number[] = [];
   const start = rect.r1 + (header ? 1 : 0);
+  // Rows without a result look the same but may not be.
+  if (hasUncalculated(wb, sheetId, { ...rect, r1: start, r2 })) return { ops: [], removed: 0 };
   for (let r = start; r <= r2; r++) {
     const key: string[] = [];
     for (let c = rect.c1; c <= rect.c2; c++) key.push(wb.displayText(sheetId, r, c).toLowerCase());
@@ -716,6 +716,7 @@ export function replaceOps(wb: Workbook, matches: FindMatch[], query: string, re
 export interface SelectionStats {
   sum: number;
   count: number; // non-empty
+  /** This and the following are NaN when a cell was not calculated. */
   numbers: number;
   min: number;
   max: number;
@@ -724,6 +725,7 @@ export interface SelectionStats {
 
 export function selectionStats(wb: Workbook, sheetId: string, rects: Rect[]): SelectionStats | null {
   const s = wb.sheet(sheetId);
+  let missing = false;
   let sum = 0, count = 0, numbers = 0, min = Infinity, max = -Infinity;
   const seen = new Set<number>();
   for (const r0 of rects) {
@@ -737,6 +739,7 @@ export function selectionStats(wb: Workbook, sheetId: string, rects: Rect[]): Se
       const v = wb.value(sheetId, row, col);
       if (v === null) return;
       count++;
+      if (v instanceof LimitError) missing = true;
       if (typeof v === 'number') {
         numbers++;
         sum += v;
@@ -748,6 +751,8 @@ export function selectionStats(wb: Workbook, sheetId: string, rects: Rect[]): Se
     else forEachCell(r, visit);
   }
   if (count === 0) return null;
+  // Without some of the numbers only the count is right.
+  if (missing) return { sum: NaN, count, numbers: NaN, min: NaN, max: NaN, avg: NaN };
   return { sum, count, numbers, min, max, avg: numbers ? sum / numbers : 0 };
 }
 

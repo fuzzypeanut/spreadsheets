@@ -248,6 +248,7 @@ function columnMatches(pairs: [Value, Value][], ctx: FnCtx, indexed = false): Ma
   for (const { ref, crit } of columns) {
     host.charge!((at?.length ?? h) * (typeof crit === 'string' && hasWild(crit) ? SEARCH_WORK : 2));
     const pred = makeCriteria(crit), cell = cellsOf(ref, ctx), found: number[] = [];
+    host.noteRead!(ref);
     if (at) {
       for (const i of at) if (pred(cell(i))) found.push(i);
     } else for (let i = 0; i < h; i++) if (pred(cell(i))) found.push(i);
@@ -275,7 +276,9 @@ function matchedNumbers(target: Value, pairs: [Value, Value][], ctx: FnCtx): num
   const cell = cellsOf(shaped, ctx);
   const out: number[] = [];
   for (const i of found.at) {
-    const v = cell(i);
+    let v = cell(i);
+    // Only these cells of the range count. The engine notes when one of them has no result.
+    if (v === null || isError(v)) v = ctx.host.getCellValue(target.sheetId, target.r1 + i, target.c1);
     if (isError(v)) return v;
     if (typeof v === 'number') out.push(v);
   }
@@ -291,6 +294,7 @@ function countCompared(range: Value, criterion: Value, ctx: FnCtx): number | und
   if (!m || n === null) return undefined;
   ctx.host.chargeRange!(range, LIST_WORK, true);
   const order = ctx.host.lists!(range.sheetId).order(range, true) as Order;
+  ctx.host.noteRead!(range);
   const below = order.while((x) => compareRounded(x, n) < 0), upTo = order.while((x) => compareRounded(x, n) <= 0);
   return m[1] === '<' ? below : m[1] === '<=' ? upTo : m[1] === '>' ? order.size - upTo : order.size - below;
 }
@@ -625,7 +629,7 @@ def(M, 'SEQUENCE', 'SEQUENCE(rows, [columns], [start], [step])', 'Array of seque
   for (const x of [r, c, s, st]) if (isError(x)) return x;
   const rows = Math.trunc(r as number), cols = Math.trunc(c as number);
   if (rows < 1 || cols < 1) return err('#VALUE!', 'SEQUENCE size must be positive.');
-  if (rows * cols > 1_000_000) return new LimitError('SEQUENCE result too large.');
+  if (rows * cols > 1_000_000) throw new LimitError('SEQUENCE result too large.');
   ctx.host.charge?.(rows * cols * 2);
   const out: Matrix = [];
   for (let i = 0; i < rows; i++) {

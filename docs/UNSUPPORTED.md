@@ -44,7 +44,8 @@ README should be treated as unsupported until a test says otherwise.
   its whole range: `SUMIF` with `>` or `<`, `SUMPRODUCT` with a comparison, and
   `STDEV` over a growing range. With 20,000 of them the page can stop for 4 to 7
   seconds. Beyond a fixed amount of work the remaining formulas show `#NUM!`, and
-  a notice above the sheet says so. With 20,000 rows, `SUMPRODUCT` with a
+  so does every formula that reads one of them, also through `IFERROR` or
+  `COUNT`. A notice above the sheet says how many there are. With 20,000 rows, `SUMPRODUCT` with a
   comparison reaches this after about 900 formulas and `SUMIF` with `>` after
   about 4,600. Shorter ranges help, and so does `SUMIF` with a value instead of
   `SUMPRODUCT`.
@@ -54,7 +55,9 @@ README should be treated as unsupported until a test says otherwise.
   stands in those cells itself shows `#REF!` as a circular reference, as with the
   whole range written out. LibreOffice still calculates `SUMIF` there when the
   criterion does not select the formula's own cell, and shows `#VALUE!` for
-  `SUMIFS`, `AVERAGEIFS` and `MAXIFS` when the sizes differ.
+  `SUMIFS`, `AVERAGEIFS` and `MAXIFS` when the sizes differ. To repair such a
+  formula, move it to a column that it does not read, or shorten the criteria
+  range so that it ends above the formula.
 - Row heights grow automatically for wrapped text when it is entered or wrapped;
   they do not shrink automatically.
 - Number formats: fraction formats (`# ?/?`) and literal text in the middle of

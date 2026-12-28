@@ -23,14 +23,14 @@
     void app.version;
     return app.wb.formatOf(app.sheetId, app.sel.active.row, app.sel.active.col);
   });
-  const show = (n: number) => (Number.isFinite(n) ? formatValue(n, fmt && !/[dmyhs]/i.test(fmt) ? fmt : undefined).text : '');
+  const show = (n: number) => (Number.isNaN(n) ? '–' : Number.isFinite(n) ? formatValue(n, fmt && !/[dmyhs]/i.test(fmt) ? fmt : undefined).text : '');
   const statText = $derived.by(() => {
     if (!stats) return '';
     const map = {
       sum: `Sum: ${show(stats.sum)}`,
       avg: `Average: ${show(stats.avg)}`,
       count: `Count: ${stats.count}`,
-      numbers: `Count numbers: ${stats.numbers}`,
+      numbers: `Count numbers: ${Number.isNaN(stats.numbers) ? '–' : stats.numbers}`,
       min: `Min: ${show(stats.min)}`,
       max: `Max: ${show(stats.max)}`,
     };
@@ -73,7 +73,7 @@
     if (!stats) return;
     const r = (e.currentTarget as HTMLElement).getBoundingClientRect();
     const items = (['sum', 'avg', 'min', 'max', 'count', 'numbers'] as const).map((k) => ({
-      label: { sum: `Sum: ${show(stats.sum)}`, avg: `Average: ${show(stats.avg)}`, min: `Min: ${show(stats.min)}`, max: `Max: ${show(stats.max)}`, count: `Count: ${stats.count}`, numbers: `Count numbers: ${stats.numbers}` }[k],
+      label: { sum: `Sum: ${show(stats.sum)}`, avg: `Average: ${show(stats.avg)}`, min: `Min: ${show(stats.min)}`, max: `Max: ${show(stats.max)}`, count: `Count: ${stats.count}`, numbers: `Count numbers: ${Number.isNaN(stats.numbers) ? '–' : stats.numbers}` }[k],
       checked: statKey === k,
       action: () => (statKey = k),
     }));

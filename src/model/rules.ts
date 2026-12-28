@@ -3,7 +3,7 @@ import { evaluateAt } from '../engine/engine';
 import { parseFormula, type Node } from '../engine/parser';
 import { textToNumber } from '../engine/format';
 import { toBool } from '../engine/functions/registry';
-import { isError, rectContains, type Rect, type Scalar } from '../engine/types';
+import { isError, LimitError, rectContains, type Rect, type Scalar } from '../engine/types';
 import { parseRangeRef } from './a1';
 import { matchesCondition } from './conditions';
 import type { Workbook } from './workbook';
@@ -67,9 +67,11 @@ export class CondFormatter {
 
   private apply(sheet: Sheet, cf: CondFormat, row: number, col: number): CFStyle | null {
     const v = this.wb.value(sheet.id, row, col);
+    if (cf.type !== 'formula' && v instanceof LimitError) return null;
     if (cf.type === 'colorScale') {
       if (typeof v !== 'number' || !cf.scale) return null;
       const s = this.scale(sheet, cf);
+      if (!s) return null;
       if (s.max === s.min) return { fill: cf.scale.max };
       if (cf.scale.mid) {
         if (v <= s.mid) return { fill: mix(cf.scale.min, cf.scale.mid, (v - s.min) / Math.max(1e-12, s.mid - s.min)) };
@@ -92,6 +94,8 @@ export class CondFormatter {
   private scale(sheet: Sheet, cf: CondFormat) {
     let s = this.scaleCache.get(cf.id);
     if (s) return s;
+    // The smallest and the largest value are not known.
+    if (cf.ranges.some((r) => this.wb.engine.uncalculated(sheet.id, r))) return null;
     let min = Infinity, max = -Infinity;
     const nums: number[] = [];
     const used = sheet.usedBounds();

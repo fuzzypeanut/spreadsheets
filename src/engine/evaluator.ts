@@ -1,6 +1,6 @@
 // Expression evaluator: turns an AST into a Value.
 import type { Node, RefInfo } from './parser';
-import { err, FormulaError, isError, LimitError, RefValue, MAX_COLS, MAX_ROWS, type Matrix, type Scalar, type Value } from './types';
+import { err, FormulaError, isError, LimitError, RefValue, MAX_COLS, MAX_ROWS, type Matrix, type Rect, type Scalar, type Value } from './types';
 import { FUNCTIONS, toMatrix, toNumber, toText, compareScalars, round15, type FnCtx, type FnImpl, type LazyImpl, type FormatHint } from './functions/registry';
 import './functions/math';
 import './functions/text';
@@ -119,7 +119,7 @@ function lift2(a: Scalar | Matrix, b: Scalar | Matrix, ctx: EvalCtx, f: (x: Scal
     if (mi >= M.length || mj >= (M[0]?.length ?? 0)) return err('#N/A', 'Array sizes do not match.');
     return M[mi][mj];
   };
-  if (h * w > 1_000_000) return new LimitError('Array result exceeds the calculation limit.');
+  if (h * w > 1_000_000) throw new LimitError('Array result exceeds the calculation limit.');
   ctx.host.charge?.(h * w * ARRAY_WORK);
   const out: Matrix = [];
   for (let i = 0; i < h; i++) {
@@ -222,7 +222,7 @@ function call(f: Value, args: (() => Value)[]): Value {
   if (!(f instanceof Lambda)) return isError(f) ? f : err('#VALUE!', 'A LAMBDA is expected.');
   if (args.length !== f.params.length) return err('#VALUE!', `The LAMBDA expects ${f.params.length} arguments, but got ${args.length}.`);
   const budget = f.ctx.budget!;
-  if (--budget.calls < 0) return new LimitError('The formula exceeds the calculation limit.');
+  if (--budget.calls < 0) throw new LimitError('The formula exceeds the calculation limit.');
   f.ctx.host.charge?.(CALL_WORK);
   const scope = new Map(f.ctx.scope);
   f.params.forEach((name, i) => scope.set(name, args[i]()));
@@ -297,7 +297,7 @@ const SPECIAL: Record<string, (args: Node[], ctx: EvalCtx) => Value> = {
     if (bad) return bad;
     const [h, w] = (size as number[]).map(Math.trunc);
     if (!(h >= 1 && w >= 1)) return err('#VALUE!', 'The size must be positive.');
-    if (h * w > MAX_CALLS) return new LimitError('Array result exceeds the calculation limit.');
+    if (h * w > MAX_CALLS) throw new LimitError('Array result exceeds the calculation limit.');
     ctx.host.charge?.(h * w * CALL_WORK);
     const f = evaluate(args[2], ctx);
     return Array.from({ length: h }, (_, i) => Array.from({ length: w }, (_x, j) => callOne(f, [i + 1, j + 1], ctx)));
@@ -331,7 +331,7 @@ function callFunction(name: string, argNodes: Node[], ctx: EvalCtx): Value {
   }
   const h = Math.max(...ds.map((d) => (Array.isArray(d) ? d.length : 1)));
   const w = Math.max(...ds.map((d) => (Array.isArray(d) ? d[0]?.length ?? 1 : 1)));
-  if (h * w > 1_000_000) return new LimitError('Array result exceeds the calculation limit.');
+  if (h * w > 1_000_000) throw new LimitError('Array result exceeds the calculation limit.');
   ctx.host.charge?.(h * w * LIFT_WORK);
   const out: Matrix = [];
   for (let i = 0; i < h; i++) {
@@ -408,6 +408,45 @@ export function collectDeps(node: Node): Deps {
   };
   walk(node);
   return d;
+}
+
+/** Functions whose result can fill several cells whatever they are given. */
+const FILLS = new Set(['SEQUENCE', 'OFFSET', 'INDIRECT', 'SPLIT', 'MODE.MULT', 'FREQUENCY', 'MMULT', 'MINVERSE', 'MUNIT', 'RANDARRAY', 'TEXTSPLIT', 'VSTACK', 'HSTACK',
+  'EXPAND', 'CHOOSECOLS', 'CHOOSEROWS', 'LAMBDA', 'MAP', 'REDUCE', 'SCAN', 'BYROW', 'BYCOL', 'MAKEARRAY']);
+/** Functions whose result fills several cells only when an argument does. The other functions give one value. */
+const FILLS_LIKE_ARGUMENTS = new Set(['IF', 'IFS', 'IFERROR', 'IFNA', 'SWITCH', 'CHOOSE', 'ISBLANK', 'ISNUMBER', 'ISTEXT', 'ISNONTEXT', 'ISLOGICAL', 'ISERROR', 'ISERR',
+  'ISNA', 'ISEVEN', 'ISODD', 'ARRAYFORMULA', 'XLOOKUP', 'INDEX', 'ROW', 'COLUMN', 'TRANSPOSE', 'FILTER', 'SORT', 'SORTBY', 'TAKE', 'DROP', 'TOCOL', 'TOROW', 'WRAPROWS',
+  'WRAPCOLS', 'UNIQUE']);
+
+/** Whether the result of a formula could fill more than one cell. */
+export function canFill(node: Node, name: (name: string) => Rect | undefined): boolean {
+  const shape = (n: Node | undefined): Rect | undefined => (n?.t === 'ref' ? { r1: n.ref.r1, c1: n.ref.c1, r2: n.ref.r2, c2: n.ref.c2 } : n?.t === 'name' ? name(n.name) : undefined);
+  const line = (r: Rect | undefined, down: boolean) => !!r && (down ? r.c1 === r.c2 : r.r1 === r.r2);
+  switch (node.t) {
+    case 'ref': case 'name': {
+      const r = shape(node);
+      return !r || r.r1 !== r.r2 || r.c1 !== r.c2;
+    }
+    case 'un': case 'pct': return canFill(node.a, name);
+    case 'bin': return node.op === ':' || canFill(node.a, name) || canFill(node.b, name);
+    case 'arr': return node.rows.length > 1 || node.rows[0]?.length > 1;
+    case 'spill': case 'call': return true;
+    case 'fn': {
+      const def = FUNCTIONS.get(node.name) ?? FUNCTIONS.get(node.name.replace(/^_XLFN\.|^_XLWS\./, '')), args = node.args;
+      if (node.name === 'LET') return canFill(args[args.length - 1], () => undefined);
+      // A name of LET can hold a LAMBDA.
+      if (!def || FILLS.has(def.name)) return true;
+      if (def.name === 'INDEX') {
+        // A row or column of 0 stands for all of them.
+        const one = (n: Node | undefined) => (n?.t === 'num' && n.v >= 1) || (n?.t === 'fn' && (n.name === 'MATCH' || n.name === 'XMATCH'));
+        if (one(args[1]) && (args.length === 2 ? line(shape(args[0]), true) || line(shape(args[0]), false) : one(args[2]))) return false;
+      }
+      if (def.name === 'XLOOKUP' && [true, false].some((down) => line(shape(args[1]), down) && line(shape(args[2]), down)))
+        return [args[0], ...args.slice(3)].some((a) => canFill(a, name));
+      return (def.kind === 'scalar' || FILLS_LIKE_ARGUMENTS.has(def.name)) && args.some((a) => canFill(a, name));
+    }
+  }
+  return false;
 }
 
 /** Infer a display format for a formula result from its top-level function. */

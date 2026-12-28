@@ -114,7 +114,7 @@ def(M, 'MMULT', 'MMULT(matrix1, matrix2)', 'Matrix product.', 2, 2, 'raw', (args
   if (isError(a)) return a;
   if (isError(b)) return b;
   if (a[0].length !== b.length) return VALUE('The columns of the first matrix must match the rows of the second.');
-  if (a.length * b.length * b[0].length > 20_000_000) return new LimitError('Matrix product exceeds the calculation limit.');
+  if (a.length * b.length * b[0].length > 20_000_000) throw new LimitError('Matrix product exceeds the calculation limit.');
   ctx.host.charge?.(a.length * b.length * b[0].length);
   return a.map((row) => b[0].map((_, j) => numResult(row.reduce((t, x, k) => t + x * b[k][j], 0))));
 });
@@ -169,7 +169,7 @@ def(M, 'RANDARRAY', 'RANDARRAY([rows], [columns], [min], [max], [whole_number])'
   if (bad) return bad;
   const [rows, cols, lo, hi, whole] = p as number[];
   if (rows < 1 || cols < 1 || lo > hi || (whole && !(Number.isInteger(lo) && Number.isInteger(hi)))) return VALUE();
-  if (rows * cols > 1_000_000) return new LimitError('RANDARRAY result too large.');
+  if (rows * cols > 1_000_000) throw new LimitError('RANDARRAY result too large.');
   ctx.host.charge?.(rows * cols * 4);
   const one = () => (whole ? lo + Math.floor(Math.random() * (hi - lo + 1)) : lo + Math.random() * (hi - lo));
   return Array.from({ length: Math.trunc(rows) }, () => Array.from({ length: Math.trunc(cols) }, one));

@@ -7,7 +7,9 @@ const C = 'Lookup';
 const LIMIT = 1_000_000;
 const VALUE = (m: string) => err('#VALUE!', m);
 const NA = () => err('#N/A', 'The arrays have different sizes.');
-const tooLarge = () => new LimitError('Array result exceeds the calculation limit.');
+const tooLarge = (): never => {
+  throw new LimitError('Array result exceeds the calculation limit.');
+};
 const width = (m: Matrix) => m[0]?.length ?? 0;
 const transpose = (m: Matrix): Matrix => (m.length ? m[0].map((_, j) => m.map((row) => row[j])) : m);
 
