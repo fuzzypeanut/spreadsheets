@@ -2,7 +2,7 @@
 import { tokenize } from '../parser';
 import { colToName, MAX_COLS, MAX_ROWS, quoteSheet } from '../types';
 import {
-  def, err, isError, toMatrix, toNumber, toScalar, toText, toBool, compareScalars, wildcardToRegExp, clampRef, hasWild,
+  def, err, isError, toMatrix, toNumber, toScalar, toText, toBool, compareScalars, wildcardToRegExp, clampRef, dependsOnEnd, hasWild,
   LimitError, LIST_WORK, SEARCH_WORK, SORT_WORK, RefValue, FUNCTIONS, type FnImpl, type FnCtx, type Matrix, type Scalar, type Value,
 } from './registry';
 
@@ -38,6 +38,8 @@ interface Vector {
   ref?: RefValue;
   /** Counts a look at every item. */
   charge?(): void;
+  /** Notes that blank items at the end can change the result. */
+  readsEnd?(): void;
   /** Finds the first or last equal item with an index that other formulas use too. */
   shared?(needle: Scalar, eq: (v: Scalar) => boolean, last: boolean): number;
 }
@@ -47,14 +49,17 @@ const listVector = (list: Scalar[], vertical: boolean): Vector => ({ length: lis
 /** The first column of a range. Its cells are not copied. */
 function columnVector(range: RefValue, ctx: FnCtx): Vector | null {
   if (!ctx.host.lists) return null;
-  const r = clampRef(range, ctx);
-  if (r.rows < 2) return null;
+  const r = clampRef(range, ctx, false);
+  if (r.rows < 2) {
+    dependsOnEnd(range, ctx);
+    return null;
+  }
   const lists = ctx.host.lists(r.sheetId);
   const { r2 } = lists.used(r);
   const values = r2 < r.r1 ? [] : lists.column(r.c1, r.r1, r2);
   const at = (i: number) => (r.r1 + i > r2 ? null : values[r.r1 + i]);
   const ref = new RefValue(r.sheetId, r.r1, r.c1, r.r2, r.c1);
-  const vector: Vector = { length: r.rows, vertical: true, at, ref, charge: () => ctx.host.chargeRange!(ref, SEARCH_WORK) };
+  const vector: Vector = { length: r.rows, vertical: true, at, ref, charge: () => ctx.host.chargeRange!(ref, SEARCH_WORK), readsEnd: () => dependsOnEnd(range, ctx) };
   if (ctx.host.shares!(range))
     vector.shared = (needle, eq, last) => {
       ctx.host.chargeRange!(range, LIST_WORK, true);
@@ -72,6 +77,7 @@ function columnVector(range: RefValue, ctx: FnCtx): Vector | null {
 /** The first or last item that equals the needle, or -1. */
 function findExact(v: Vector, needle: Scalar, wildcards: boolean, last = false): number {
   const eq = exactMatcher(needle, wildcards);
+  if (eq(null)) v.readsEnd?.();
   if (v.ref && v.shared && needle !== null && !(wildcards && typeof needle === 'string' && hasWild(needle))) return v.shared(needle, eq, last);
   v.charge?.();
   if (last) {
@@ -84,6 +90,8 @@ const sameType = (a: Scalar, b: Scalar) => typeof a === typeof b && a !== null &
 
 /** Binary search for the last item <= needle (ascending) of the same type. */
 function approxAsc(list: Vector, needle: Scalar, ctx: FnCtx): number {
+  // In a column that is not sorted, the length decides which items the search meets.
+  list.readsEnd?.();
   let lo = 0;
   let hi = list.length - 1;
   let found = -1;
@@ -128,7 +136,7 @@ function column(m: Matrix, j: number): Scalar[] {
 function vhlookup(args: Value[], ctx: FnCtx, vertical: boolean): Value {
   const needle = toScalar(args[0], ctx);
   if (isError(needle)) return needle;
-  const table = vertical && args[1] instanceof RefValue ? clampRef(args[1], ctx) : null;
+  const table = vertical && args[1] instanceof RefValue ? clampRef(args[1], ctx, false) : null;
   const keys = table && columnVector(args[1] as RefValue, ctx);
   let m = keys ? [] : toMatrix(args[1], ctx);
   if (!vertical) m = m[0] ? m[0].map((_, j) => m.map((r) => r[j])) : [];
@@ -210,7 +218,11 @@ def(C, 'XLOOKUP', 'XLOOKUP(search_key, lookup_range, result_range, [missing_valu
     }
     const ret = args[2];
     if (ret instanceof RefValue) {
-      const r = clampRef(ret, ctx);
+      const r = clampRef(ret, ctx, false);
+      if (!(args[1] instanceof RefValue) || args[1].rows !== ret.rows || args[1].sheetId !== ret.sheetId || !vec.vertical) {
+        vec.readsEnd?.();
+        dependsOnEnd(ret, ctx);
+      }
       if (vec.vertical) {
         if (r.rows < vec.length && r.rows !== vec.length) return err('#VALUE!', 'Result range size does not match lookup range.');
         return new RefValue(r.sheetId, r.r1 + i, r.c1, r.r1 + i, r.c2);

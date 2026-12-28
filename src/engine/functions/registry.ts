@@ -16,6 +16,8 @@ export interface EvalHost {
   spillArea?(sheetId: string, row: number, col: number): RefValue | undefined;
   /** Optional fast bulk read of a rectangle. */
   readRect?(sheetId: string, r1: number, c1: number, r2: number, c2: number, whole?: RefValue): Matrix;
+  /** Notes that the result of the formula depends on where the used cells of a sheet end. */
+  readsEnd?(sheetId: string): void;
   /** Lists that formulas share: the values of columns, running totals, sorted numbers and the rows of each value. */
   lists?(sheetId: string): SheetRanges;
   /** Whether enough formulas read ranges with the same start to sort or index them. */
@@ -89,14 +91,23 @@ export function toMatrix(v: Value, ctx: FnCtx): Matrix {
   return [[v]];
 }
 
-export function clampRef(ref: RefValue, ctx: FnCtx): RefValue {
+/** Only very large (whole column/row) references end at the used cells, so explicit ranges keep their shape. */
+const isWhole = (ref: RefValue) => ref.r2 - ref.r1 > 100_000 || ref.c2 - ref.c1 > 1_000;
+
+/** Tells the engine that the result depends on where the used cells of a sheet end. */
+export function dependsOnEnd(ref: RefValue, ctx: FnCtx) {
+  if (isWhole(ref)) ctx.host.readsEnd?.(ref.sheetId);
+}
+
+/** `end` is false when more blank cells at the end would not change the result, or the caller finds that out. */
+export function clampRef(ref: RefValue, ctx: FnCtx, end = true): RefValue {
+  if (!isWhole(ref)) return ref;
+  if (end) dependsOnEnd(ref, ctx);
   const b = ctx.host.usedBounds(ref.sheetId);
   const r2 = Math.min(ref.r2, Math.max(b.rows - 1, ref.r1));
   const c2 = Math.min(ref.c2, Math.max(b.cols - 1, ref.c1));
-  // Only clamp very large (whole column/row) references so explicit ranges keep their shape.
   const bigR = ref.r2 - ref.r1 > 100_000;
   const bigC = ref.c2 - ref.c1 > 1_000;
-  if (!bigR && !bigC) return ref;
   return new RefValue(ref.sheetId, ref.r1, ref.c1, bigR ? r2 : ref.r2, bigC ? c2 : ref.c2);
 }
 

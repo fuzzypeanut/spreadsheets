@@ -2,7 +2,7 @@
 import { roundDecimal, roundHalfAway } from '../format';
 import {
   def, alias, collectNumbers, err, isError, makeCriteria, numResult, toMatrix, toNumber, toScalar, flatten, compareScalars, withoutSubtotals,
-  RefValue, FUNCTIONS, FormulaError, LimitError, LIST_WORK, clampRef, criterionValues, ordered, hasWild, SEARCH_WORK, compareRounded, totalsOf, type FnCtx, type Matrix, type Order, type Scalar, type Value,
+  RefValue, FUNCTIONS, FormulaError, LimitError, LIST_WORK, clampRef, dependsOnEnd, criterionValues, ordered, hasWild, SEARCH_WORK, compareRounded, totalsOf, type FnCtx, type Matrix, type Order, type Scalar, type Value,
 } from './registry';
 import { textToNumber } from '../format';
 
@@ -225,7 +225,10 @@ function columnMatches(pairs: [Value, Value][], ctx: FnCtx, indexed = false): Ma
   const columns: { ref: RefValue; crit: Scalar }[] = [];
   for (const [rng, crit] of pairs) {
     if (!(rng instanceof RefValue) || rng.cols !== 1) return undefined;
-    const ref = clampRef(rng, ctx);
+    const ref = clampRef(rng, ctx, false);
+    // Whole columns always have the same size, but another range can be shorter or longer than their used part.
+    const first = pairs[0][0] as RefValue;
+    if (rng.rows !== first.rows || rng.sheetId !== first.sheetId) for (const [other] of pairs) if (other instanceof RefValue) dependsOnEnd(other, ctx);
     if (columns.length && ref.rows !== columns[0].ref.rows) return undefined;
     columns.push({ ref, crit: toScalar(crit, ctx) });
   }
@@ -241,6 +244,7 @@ function columnMatches(pairs: [Value, Value][], ctx: FnCtx, indexed = false): Ma
     if (!at || rows.length < at.length) at = rows.map((r) => r - ref.r1);
   }
   if (!at && indexed) return undefined;
+  if (indexed || columns.every(({ crit }) => makeCriteria(crit)(null))) for (const [rng] of pairs) dependsOnEnd(rng as RefValue, ctx);
   for (const { ref, crit } of columns) {
     host.charge!((at?.length ?? h) * (typeof crit === 'string' && hasWild(crit) ? SEARCH_WORK : 2));
     const pred = makeCriteria(crit), cell = cellsOf(ref, ctx), found: number[] = [];

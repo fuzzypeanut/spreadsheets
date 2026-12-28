@@ -123,6 +123,19 @@ describe('cycles through ranges', () => {
     expect(circular({ 'One!A1': '=SUM(Two!B:B)', 'Two!B7': '=COUNT(One!A1:C3)', 'One!D1': '=SUM(Two!C:C)' }, ['One', 'Two'])).toEqual({ 'One!A1': '#REF!', 'Two!B7': '#REF!', 'One!D1': 0 });
     expect(circular({ C5: '=SUM(C:C)', D5: '=SUM(E:F)', G9: '=SUM(9:9)' })).toEqual({ C5: '#REF!', D5: 0, G9: '#REF!' });
   });
+  it('gives the same results when INDIRECT reads a cycle, in any order of the cells', () => {
+    // SUMIF ignores errors, so C1 has a number until the cycle is found.
+    const cells = { A1: '=INDIRECT("C1")', A2: '=INDIRECT("F1")+1', C1: '=SUMIF(D1:D2,"a")+B1', D1: '=E1+1', E1: '=C1*2', F1: '=C1+1', G1: '=SUM(F1:F3)', H1: '=B1+1', B1: 5 };
+    const names = Object.keys(cells) as (keyof typeof cells)[], expected = ['#REF!', '#REF!', '#REF!', '#REF!', '#REF!', '#REF!', '#REF!', 6, 5];
+    for (const order of [names, [...names].reverse(), [...names.slice(4), ...names.slice(0, 4)]]) {
+      const wb = book(Object.fromEntries(order.map((k) => [k, cells[k]])));
+      expect(names.map((k) => v(wb, k))).toEqual(expected);
+      for (const k of order) set(wb, k, cells[k]);
+      expect(names.map((k) => v(wb, k))).toEqual(expected);
+      set(wb, 'D1', 1);
+      expect(names.map((k) => v(wb, k))).toEqual([5, 7, 5, 1, 10, 6, 6, 6, 5]);
+    }
+  });
   it('finds a cycle that an inserted row closes, and forgets it after undo', () => {
     const wb = book({ A1: 1, A2: 2, A3: 3, B1: '=SUM(A1:A3)' });
     wb.apply([{ t: 'insert', s: wb.sheets[0].id, axis: 'row', i: 1, n: 1 }]);
@@ -130,6 +143,31 @@ describe('cycles through ranges', () => {
     expect([v(wb, 'A2'), v(wb, 'B1')]).toEqual(['#REF!', '#REF!']);
     wb.undo();
     expect(v(wb, 'B1')).toBe(6);
+  });
+});
+
+describe('whole columns', () => {
+  it('end at the last used row, also when an array spills further after they were read', () => {
+    const cells = { A1: 1, A2: 2, B1: '=COUNTIF(A:A,"<>1")', B2: '=XLOOKUP(2,A:A,D1:D3,"none")', B3: '=SUMPRODUCT((A:A=0)*1)', B4: '=COUNTIFS(A:A,"<>1",A:A,"<>2")', B5: '=COUNTIF(A:A,2)', B6: '=B1+1', F1: '=SEQUENCE(E1)', E1: 9, D1: 'a', D2: 'b', D3: 'c' };
+    const names = ['B1', 'B2', 'B3', 'B4', 'B5', 'B6'], values = (wb: Workbook) => names.map((k) => v(wb, k));
+    for (const order of [Object.keys(cells), Object.keys(cells).reverse()]) {
+      const wb = book(Object.fromEntries(order.map((k) => [k, cells[k as keyof typeof cells]])));
+      expect(values(wb)).toEqual([8, '#VALUE!', 7, 7, 1, 9]);
+      set(wb, 'E1', 3);
+      expect(values(wb)).toEqual([5, '#VALUE!', 4, 4, 1, 6]);
+      set(wb, 'E1', 20);
+      expect(values(wb)).toEqual([19, '#VALUE!', 18, 18, 1, 20]);
+      expect(values(Workbook.fromJSON(wb.toJSON()))).toEqual(values(wb));
+    }
+  });
+});
+
+describe('formulas with OFFSET or INDIRECT', () => {
+  it('follow a cell that changes after an array has spilled', () => {
+    const wb = book({ A1: '=INDIRECT("C1")+1', A2: '=OFFSET(C1,0,0)*2', B1: '=A1+A2', C1: '=COUNTIF(D:D,"<>1")', D1: 1, F1: '=SEQUENCE(E1)', E1: 9 });
+    expect(['C1', 'A1', 'A2', 'B1'].map((k) => v(wb, k))).toEqual([8, 9, 16, 25]);
+    set(wb, 'E1', 20);
+    expect(['C1', 'A1', 'A2', 'B1'].map((k) => v(wb, k))).toEqual([19, 20, 38, 58]);
   });
 });
 
@@ -214,6 +252,14 @@ describe('a workbook that is too expensive', () => {
     expect([wb.engine.limitedCount, v(wb, 'B80')]).toEqual([0, 0]);
   });
 
+  it('shows the result through INDIRECT when the limit was shared out later', () => {
+    Object.assign(LIMITS, { reads: 2_000_000, formula: 0 });
+    const wb = heavy(800), s = wb.sheets[0].id, limited = wb.engine.limitedCount;
+    for (const w of [wb, Workbook.fromJSON(wb.toJSON())]) {
+      w.apply([{ t: 'cell', s, r: 0, c: 5, cell: { f: `INDIRECT("B${800 - limited}")+1` } }, { t: 'cell', s, r: 1, c: 5, cell: { f: 'INDIRECT("B800")' } }]);
+      for (const x of [w, Workbook.fromJSON(w.toJSON())]) expect([x.engine.limitedCount, v(x, 'F1'), v(x, 'F2')]).toEqual([limited, 101, '#NUM!']);
+    }
+  });
   it('keeps the results when there is no room for shared lists', () => {
     LIMITS.shared = 0;
     const wb = book({ A1: 3, A2: 1, A3: 3, ...Object.fromEntries(Array.from({ length: 9 }, (_, i) => ['B' + (i + 1), `=SUM(A$1:A${i + 1})+COUNTIF(A$1:A$9,3)*100+MEDIAN(A$1:A$9)`])) });

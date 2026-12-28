@@ -317,6 +317,14 @@ export class Engine implements EvalHost {
   private unsettled = false;
   private settling = false;
   private settledBudget = 0;
+  /** Where the used cells of the sheets end, for the formulas that depend on it. */
+  private readonly ends = new Map<string, string>();
+  private endsMoved = false;
+  private readonly endReaders = new Map<Compiled, Map<string, string>>();
+  /** Formulas with OFFSET or INDIRECT. */
+  private readonly dynamic = new Set<Compiled>();
+  /** Set when a calculation went on after its first pass. */
+  private followed = false;
   /** Cells read since the decision started. */
   private spent = 0;
   private spillBounds = new Map<string, { rows: number; cols: number }>();
@@ -544,6 +552,35 @@ export class Engine implements EvalHost {
     }
     return { rows: Math.max(b.rows, area.rows), cols: Math.max(b.cols, area.cols) };
   }
+  readsEnd(sheetId: string) {
+    if (!this.current) return;
+    const { rows, cols } = this.usedBounds(sheetId), end = `${rows},${cols}`;
+    if (this.ends.get(sheetId) !== end) {
+      this.ends.set(sheetId, end);
+      this.endsMoved = true;
+    }
+    let read = this.endReaders.get(this.current);
+    if (!read) this.endReaders.set(this.current, (read = new Map()));
+    if (!read.has(sheetId)) read.set(sheetId, end);
+  }
+  /** Formulas that read a sheet to its end when it was at another place. An array that spills can move it. */
+  private readPastEnd(): Seed[] {
+    for (const [id, end] of this.ends) {
+      const { rows, cols } = this.usedBounds(id);
+      if (end === `${rows},${cols}`) continue;
+      this.ends.set(id, `${rows},${cols}`);
+      this.endsMoved = true;
+    }
+    if (!this.endsMoved) return [];
+    this.endsMoved = false;
+    const out: Seed[] = [];
+    // An array that reaches the end by itself would grow with every calculation.
+    for (const [c, read] of this.endReaders) if (!c.spill) for (const [id, end] of read) if (this.ends.get(id) !== end) {
+      out.push({ st: c.st, k: c.k });
+      break;
+    }
+    return out;
+  }
   resolveName(name: string): Value | undefined {
     const n = this.src.getName(name);
     if (!n) return undefined;
@@ -633,6 +670,10 @@ export class Engine implements EvalHost {
     this.links = 0;
     this.families = undefined;
     this.unlinked.clear();
+    this.ends.clear();
+    this.endReaders.clear();
+    this.dynamic.clear();
+    this.endsMoved = false;
     this.priced.clear();
     this.pool.kept = 0;
     this.costly.clear();
@@ -717,6 +758,7 @@ export class Engine implements EvalHost {
       } else this.connect(c);
       if (this.unlinked.size) this.unsettled = true;
       if (c.volatile) this.volatile.add(id);
+      if (c.volatile && /\b(OFFSET|INDIRECT)\s*\(/i.test(f)) this.dynamic.add(c);
       const hint = inferHint(c.ast, (ref: RefInfo) => this.refHint(ref, sheetId));
       if (hint) st.hints.set(k, HINT_FORMATS[hint]);
       else st.hints.delete(k);
@@ -795,6 +837,8 @@ export class Engine implements EvalHost {
     }
     this.limited.delete(c);
     this.volatile.delete(c.id);
+    this.endReaders.delete(c);
+    this.dynamic.delete(c);
     this.clearSpill(c);
     this.blocked.delete(c.id);
     if (c.state === PENDING) this.decPending(c.st, c.col);
@@ -881,6 +925,9 @@ export class Engine implements EvalHost {
     for (let i = 0; i < queue.length; i++) if (indeg[i] === 0) ready.push(i);
     const processed = new Uint8Array(queue.length);
     let done = 0;
+    // The order and the cycles are known before the first formula is calculated. So OFFSET and INDIRECT never read a cell
+    // in a cycle before it has its error.
+    const order: Compiled[] = [];
     const finish = (i: number) => {
       done++;
       for (const { to } of succ[i]) if (--indeg[to.pos] === 0) ready.push(to.pos);
@@ -891,7 +938,7 @@ export class Engine implements EvalHost {
         if (processed[i]) continue;
         processed[i] = 1;
         const n = queue[i];
-        if (n.kind === FORMULA && (n as Compiled).state === PENDING) this.compute(n as Compiled);
+        if (n.kind === FORMULA) order.push(n as Compiled);
         finish(i);
       }
       if (done >= queue.length) break;
@@ -903,7 +950,7 @@ export class Engine implements EvalHost {
         for (const i of remaining) {
           processed[i] = 1;
           const n = queue[i];
-          if (n.kind === FORMULA && (n as Compiled).state === PENDING) this.compute(n as Compiled);
+          if (n.kind === FORMULA) order.push(n as Compiled);
           done++;
         }
         break;
@@ -921,6 +968,7 @@ export class Engine implements EvalHost {
       }
       for (const i of cyclic) finish(i);
     }
+    for (const c of order) if (c.state === PENDING) this.compute(c);
     for (const c of dirty)
       if (c.state === PENDING) {
         c.state = CLEAN;
@@ -930,8 +978,16 @@ export class Engine implements EvalHost {
     if (this.spillChanged.length && depth < 8) {
       const next = this.spillChanged;
       this.spillChanged = [];
+      this.followed = true;
       this.recalc(next, depth + 1);
     } else this.spillChanged = [];
+    if (depth < 8 && this.endReaders.size) {
+      const again = this.readPastEnd();
+      if (again.length) {
+        this.followed = true;
+        this.recalc(again, depth + 1);
+      }
+    }
     return { evaluated: this.evalCount, ms: performance.now() - t0 };
   }
 
@@ -982,6 +1038,7 @@ export class Engine implements EvalHost {
     }
     if (budget !== this.settledBudget && this.limited.size) this.unsettled = true;
     this.settledBudget = budget;
+    this.followDynamic();
     if (!this.unsettled && (this.limited.size || this.reads <= this.budget)) return stats;
     const t0 = performance.now();
     const place = new Map(this.src.sheetIds().map((id, i) => [id, i]));
@@ -1050,10 +1107,25 @@ export class Engine implements EvalHost {
       if (!change.length) break;
       this.recalc(change, 1);
     }
+    this.followed = true;
+    this.spent = 0;
+    this.followDynamic();
     for (const c of this.costly) c.allowed = undefined;
     this.settling = false;
     this.unsettled = false;
     return { evaluated: this.evalCount, ms: stats.ms + performance.now() - t0 };
+  }
+
+  /**
+   * Calculates the formulas with OFFSET or INDIRECT again after cells changed in a later pass. The graph does not know
+   * that they read those cells.
+   */
+  private followDynamic() {
+    for (let i = 0; i < 4 && this.followed && this.dynamic.size; i++) {
+      this.followed = false;
+      this.recalc([...this.dynamic].map(({ st, k }) => ({ st, k })), 1);
+    }
+    this.followed = false;
   }
 
   /** Tarjan's SCC (iterative) over queue positions; returns positions on cycles. */
@@ -1138,6 +1210,7 @@ export class Engine implements EvalHost {
     c.cost = 0;
     c.priced = [];
     c.tooLarge = false;
+    this.endReaders.delete(c);
     this.current = c;
     this.nested++;
     let stopped = !c.linked;
