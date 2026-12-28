@@ -17,7 +17,7 @@ export interface EvalHost {
   /** Optional fast bulk read of a rectangle. */
   readRect?(sheetId: string, r1: number, c1: number, r2: number, c2: number, whole?: RefValue): Matrix;
   /** Notes that the result of the formula depends on where the used cells of a sheet end. */
-  readsEnd?(sheetId: string): void;
+  readsEnd?(ref: RefValue, down: boolean, right: boolean): void;
   /** Notes a range that was read through lists, so that cells without a result count. */
   noteRead?(ref: RefValue): void;
   /** Lists that formulas share: the values of columns, running totals, sorted numbers and the rows of each value. */
@@ -94,11 +94,13 @@ export function toMatrix(v: Value, ctx: FnCtx): Matrix {
 }
 
 /** Only very large (whole column/row) references end at the used cells, so explicit ranges keep their shape. */
-const isWhole = (ref: RefValue) => ref.r2 - ref.r1 > 100_000 || ref.c2 - ref.c1 > 1_000;
+const wholeDown = (ref: RefValue) => ref.r2 - ref.r1 > 100_000;
+const wholeRight = (ref: RefValue) => ref.c2 - ref.c1 > 1_000;
+const isWhole = (ref: RefValue) => wholeDown(ref) || wholeRight(ref);
 
 /** Tells the engine that the result depends on where the used cells of a sheet end. */
 export function dependsOnEnd(ref: RefValue, ctx: FnCtx) {
-  if (isWhole(ref)) ctx.host.readsEnd?.(ref.sheetId);
+  if (isWhole(ref)) ctx.host.readsEnd?.(ref, wholeDown(ref), wholeRight(ref));
 }
 
 /** `end` is false when more blank cells at the end would not change the result, or the caller finds that out. */
@@ -108,9 +110,7 @@ export function clampRef(ref: RefValue, ctx: FnCtx, end = true): RefValue {
   const b = ctx.host.usedBounds(ref.sheetId);
   const r2 = Math.min(ref.r2, Math.max(b.rows - 1, ref.r1));
   const c2 = Math.min(ref.c2, Math.max(b.cols - 1, ref.c1));
-  const bigR = ref.r2 - ref.r1 > 100_000;
-  const bigC = ref.c2 - ref.c1 > 1_000;
-  return new RefValue(ref.sheetId, ref.r1, ref.c1, bigR ? r2 : ref.r2, bigC ? c2 : ref.c2);
+  return new RefValue(ref.sheetId, ref.r1, ref.c1, wholeDown(ref) ? r2 : ref.r2, wholeRight(ref) ? c2 : ref.c2);
 }
 
 export function refToMatrix(ref: RefValue, ctx: FnCtx): Matrix {

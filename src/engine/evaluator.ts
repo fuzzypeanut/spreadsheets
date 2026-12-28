@@ -404,35 +404,102 @@ const FILLS_LIKE_ARGUMENTS = new Set(['IF', 'IFS', 'IFERROR', 'IFNA', 'SWITCH', 
   'ISNA', 'ISEVEN', 'ISODD', 'ARRAYFORMULA', 'XLOOKUP', 'INDEX', 'ROW', 'COLUMN', 'TRANSPOSE', 'FILTER', 'SORT', 'SORTBY', 'TAKE', 'DROP', 'TOCOL', 'TOROW', 'WRAPROWS',
   'WRAPCOLS', 'UNIQUE']);
 
-/** Whether the result of a formula could fill more than one cell. */
-export function canFill(node: Node, name: (name: string) => Rect | undefined): boolean {
-  const shape = (n: Node | undefined): Rect | undefined => (n?.t === 'ref' ? { r1: n.ref.r1, c1: n.ref.c1, r2: n.ref.r2, c2: n.ref.c2 } : n?.t === 'name' ? name(n.name) : undefined);
+/** Functions that give a position, which is 1 or more, and those that never give less than 0. */
+const POSITIONS = new Set(['MATCH', 'XMATCH', 'ROW', 'COLUMN', 'ROWS', 'COLUMNS']);
+const COUNTS = new Set(['COUNT', 'COUNTA', 'COUNTBLANK', 'COUNTIF', 'COUNTIFS', 'LEN', 'ABS']);
+
+/** What is known about the value that a name of LET or LAMBDA has. */
+interface Local {
+  fills: boolean;
+  /** The lowest number that it can be. */
+  least: number;
+  shape?: Rect;
+}
+
+/**
+ * Whether the result of a formula could fill more than one cell. `value` calculates a small part of it that reads single
+ * cells: INDEX gives a whole column for row 0, and one cell for any other.
+ */
+export function canFill(node: Node, name: (name: string) => Rect | undefined, value?: (node: Node) => Scalar): boolean {
+  type Locals = Map<string, Local>;
   const line = (r: Rect | undefined, down: boolean) => !!r && (down ? r.c1 === r.c2 : r.r1 === r.r2);
-  switch (node.t) {
-    case 'ref': case 'name': {
-      const r = shape(node);
-      return !r || r.r1 !== r.r2 || r.c1 !== r.c2;
-    }
-    case 'un': case 'pct': return canFill(node.a, name);
-    case 'bin': return node.op === ':' || canFill(node.a, name) || canFill(node.b, name);
-    case 'arr': return node.rows.length > 1 || node.rows[0]?.length > 1;
-    case 'spill': case 'call': return true;
-    case 'fn': {
-      const def = FUNCTIONS.get(node.name) ?? FUNCTIONS.get(node.name.replace(/^_XLFN\.|^_XLWS\./, '')), args = node.args;
-      if (node.name === 'LET') return canFill(args[args.length - 1], () => undefined);
-      // A name of LET can hold a LAMBDA.
-      if (!def || FILLS.has(def.name)) return true;
-      if (def.name === 'INDEX') {
-        // A row or column of 0 stands for all of them.
-        const one = (n: Node | undefined) => (n?.t === 'num' && n.v >= 1) || (n?.t === 'fn' && (n.name === 'MATCH' || n.name === 'XMATCH'));
-        if (one(args[1]) && (args.length === 2 ? line(shape(args[0]), true) || line(shape(args[0]), false) : one(args[2]))) return false;
+  const shape = (n: Node | undefined, locals: Locals): Rect | undefined => {
+    if (n?.t === 'ref') return { r1: n.ref.r1, c1: n.ref.c1, r2: n.ref.r2, c2: n.ref.c2 };
+    if (n?.t !== 'name') return undefined;
+    const local = locals.get(n.name.toUpperCase());
+    return local ? local.shape : name(n.name);
+  };
+  /** The lowest number that a part can be. An error or a text is not a row or column. */
+  const least = (n: Node, locals: Locals): number => {
+    switch (n.t) {
+      case 'num': return n.v;
+      case 'name': return locals.get(n.name.toUpperCase())?.least ?? -Infinity;
+      case 'fn': return locals.has(n.name) ? -Infinity : POSITIONS.has(n.name) ? 1 : COUNTS.has(n.name) ? 0 : -Infinity;
+      case 'bin': {
+        const a = least(n.a, locals), b = least(n.b, locals);
+        return n.op === '+' ? a + b : n.op === '*' && a >= 0 && b >= 0 ? a * b : -Infinity;
       }
-      if (def.name === 'XLOOKUP' && [true, false].some((down) => line(shape(args[1]), down) && line(shape(args[2]), down)))
-        return [args[0], ...args.slice(3)].some((a) => canFill(a, name));
-      return (def.kind === 'scalar' || FILLS_LIKE_ARGUMENTS.has(def.name)) && args.some((a) => canFill(a, name));
     }
-  }
-  return false;
+    return -Infinity;
+  };
+  const small = (n: Node, locals: Locals): boolean => {
+    switch (n.t) {
+      case 'num': case 'str': case 'bool': return true;
+      case 'ref': return n.ref.r1 === n.ref.r2 && n.ref.c1 === n.ref.c2;
+      case 'un': case 'pct': return small(n.a, locals);
+      case 'bin': return n.op !== ':' && small(n.a, locals) && small(n.b, locals);
+      case 'fn': {
+        const def = FUNCTIONS.get(n.name);
+        return !!def && !def.volatile && !locals.has(n.name) && (def.kind === 'scalar' || n.name === 'ROW' || n.name === 'COLUMN') && n.args.every((a) => small(a, locals));
+      }
+    }
+    return false;
+  };
+  const one = (n: Node | undefined, locals: Locals): boolean => {
+    if (!n || fills(n, locals)) return false;
+    if (least(n, locals) >= 1) return true;
+    const x = value && small(n, locals) ? value(n) : undefined;
+    return typeof x === 'number' && x >= 1;
+  };
+  const fills = (n: Node, locals: Locals): boolean => {
+    switch (n.t) {
+      case 'ref': case 'name': {
+        const local = n.t === 'name' && locals.get(n.name.toUpperCase());
+        if (local) return local.fills;
+        const r = shape(n, locals);
+        return !r || r.r1 !== r.r2 || r.c1 !== r.c2;
+      }
+      case 'un': case 'pct': return fills(n.a, locals);
+      case 'bin': return n.op === ':' || fills(n.a, locals) || fills(n.b, locals);
+      case 'arr': return n.rows.length > 1 || n.rows[0]?.length > 1;
+      case 'spill': case 'call': return true;
+      case 'fn': {
+        const def = FUNCTIONS.get(n.name) ?? FUNCTIONS.get(n.name.replace(/^_XLFN\.|^_XLWS\./, '')), args = n.args;
+        // A name of LET can hold a LAMBDA, which counts as something that fills.
+        if (!def || locals.get(n.name)?.fills) return true;
+        if (n.name === 'LET') {
+          const inner = new Map(locals);
+          for (let i = 0; i < args.length - 1; i += 2) {
+            const local = localName(args[i]), x = args[i + 1];
+            if (!local) return true;
+            inner.set(local, { fills: fills(x, inner), least: least(x, inner), shape: shape(x, inner) });
+          }
+          return fills(args[args.length - 1], inner);
+        }
+        if (FILLS.has(def.name)) return true;
+        if (def.name === 'INDEX' && one(args[1], locals)) {
+          const r = shape(args[0], locals);
+          // A row or column of 0 stands for all of them.
+          if (args.length === 2 ? line(r, true) || line(r, false) : one(args[2], locals)) return false;
+        }
+        if (def.name === 'XLOOKUP' && [true, false].some((down) => line(shape(args[1], locals), down) && line(shape(args[2], locals), down)))
+          return [args[0], ...args.slice(3)].some((a) => fills(a, locals));
+        return (def.kind === 'scalar' || FILLS_LIKE_ARGUMENTS.has(def.name)) && args.some((a) => fills(a, locals));
+      }
+    }
+    return false;
+  };
+  return fills(node, new Map());
 }
 
 /** Infer a display format for a formula result from its top-level function. */

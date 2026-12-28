@@ -78,6 +78,8 @@ interface SheetState {
   subtotals: Map<number, Set<number>>; // column → rows
   /** Formulas without a result because of the limit: those that it stopped, and those that read one. */
   marks: Map<number, MarkedRows>; // column → rows
+  /** Cells with a value or a formula of their own, which no array can fill. Only kept once it was needed. */
+  occupied?: Map<number, MarkedRows>; // column → rows
   /** Per column: pending formula count and a version bumped when values change. */
   pcols: Map<number, number>;
   cver: Map<number, number>;
@@ -408,6 +410,31 @@ export class Engine implements EvalHost {
   private inArea(sheetId: string, rect: Rect): boolean {
     return this.areas.some((a) => a.st.id === sheetId && rectsIntersect(a.rect, rect));
   }
+  /** Whether an empty cell of a rectangle is in one of the areas. An array cannot fill the others. */
+  private emptyInArea(sheetId: string, rect: Rect): boolean {
+    for (const { st, rect: a } of this.areas) {
+      if (st.id !== sheetId || !rectsIntersect(a, rect)) continue;
+      const occupied = this.occupied(st), r1 = Math.max(a.r1, rect.r1), r2 = Math.min(a.r2, rect.r2);
+      for (let col = Math.max(a.c1, rect.c1); col <= Math.min(a.c2, rect.c2); col++) if (!occupied.get(col)?.full(r1, r2)) return true;
+    }
+    return false;
+  }
+  private occupied(st: SheetState): Map<number, MarkedRows> {
+    if (!st.occupied) {
+      st.occupied = new Map();
+      for (const [k, cell] of this.src.sheetCells(st.id) ?? []) this.occupy(st, k, cell);
+    }
+    return st.occupied;
+  }
+  private occupy(st: SheetState, k: number, cell: RawCell | undefined) {
+    const col = k % MAX_COLS, on = !!cell && (cell.f !== undefined || (cell.v !== undefined && cell.v !== null));
+    let rows = st.occupied!.get(col);
+    if (!rows) {
+      if (!on) return;
+      st.occupied!.set(col, (rows = new MarkedRows()));
+    }
+    rows.set(Math.floor(k / MAX_COLS), on);
+  }
   /** Whether the limit kept a cell of a rectangle from its result, or perhaps from being filled by an array. */
   uncalculated(sheetId: string, rect: Rect): boolean {
     if (!this.marks) return false;
@@ -415,7 +442,7 @@ export class Engine implements EvalHost {
     if (marks.size <= rect.c2 - rect.c1) {
       for (const [col, rows] of marks) if (col >= rect.c1 && col <= rect.c2 && rows.any(rect.r1, rect.r2)) return true;
     } else for (let col = rect.c1; col <= rect.c2; col++) if (marks.get(col)?.any(rect.r1, rect.r2)) return true;
-    return this.inArea(sheetId, rect);
+    return this.emptyInArea(sheetId, rect);
   }
   noteRead(ref: RefValue) {
     if (this.marks && !this.missed) this.missed = this.uncalculated(ref.sheetId, ref);
@@ -625,10 +652,10 @@ export class Engine implements EvalHost {
     const cols = own && own.c2 + 1 === area.cols ? area.nextCols : area.cols;
     return { rows: Math.max(b.rows, rows), cols: Math.max(b.cols, cols) };
   }
-  readsEnd(sheetId: string) {
+  readsEnd({ sheetId }: RefValue, down: boolean, right: boolean) {
     if (!this.current) return;
     // An array without a result could reach further than the used cells.
-    if (this.areas.some(({ st, rect }) => st.id === sheetId && (rect.r2 === MAX_ROWS - 1 || rect.c2 === MAX_COLS - 1))) this.missed = true;
+    if (this.areas.some(({ st, rect }) => st.id === sheetId && ((down && rect.r2 === MAX_ROWS - 1) || (right && rect.c2 === MAX_COLS - 1)))) this.missed = true;
     const { rows, cols } = this.usedBounds(sheetId), end = `${rows},${cols}`;
     if (this.ends.get(sheetId) !== end) {
       this.ends.set(sheetId, end);
@@ -739,6 +766,7 @@ export class Engine implements EvalHost {
       s.lists.clear();
       s.subtotals.clear();
       s.marks.clear();
+      s.occupied = undefined;
       s.pcols.clear();
       s.cver.clear();
     }
@@ -784,6 +812,7 @@ export class Engine implements EvalHost {
       const raw = this.src.sheetCells(sheetId)?.get(k);
       const old = s.formulas.get(k);
       if (old) this.uncompile(old);
+      if (s.occupied) this.occupy(s, k, raw);
       if (raw?.f !== undefined) this.compile(sheetId, row, col, raw.f);
       else {
         s.values.delete(k);
@@ -1095,7 +1124,8 @@ export class Engine implements EvalHost {
 
   /**
    * Decides which formulas are calculated when the workbook is too expensive: in the order of sheets, rows and columns,
-   * until the limit is reached. The order of edits and calculations does not matter, so reopening gives the same result.
+   * until the limit is reached. The order of the edits does not decide it, so reopening gives the same result. Only at the
+   * edge of the limit can a few formulas differ, because what a stopped formula would read is not known exactly.
    * The calculation before this stops at a quarter of the limit. So little work is lost when it took another order.
    */
   private settle(stats: RecalcStats): RecalcStats {
@@ -1240,22 +1270,25 @@ export class Engine implements EvalHost {
   private openAreas(): { st: SheetState; rect: Rect }[] {
     const out: { st: SheetState; rect: Rect }[] = [];
     for (const st of this.sheets.values()) {
-      const cells = this.src.sheetCells(st.id);
-      const filled = (k: number) => {
-        const x = cells?.get(k);
-        return !!x && (x.f !== undefined || (x.v !== undefined && x.v !== null));
-      };
-      let areas: Rect[] = [];
-      for (const c of [...this.fillers].filter((x) => x.st === st).sort((a, b) => a.col - b.col || a.row - b.row)) {
-        // Only the neighbours are looked at. An array cannot pass them.
-        const r2 = c.row + 1 >= MAX_ROWS || filled(c.k + MAX_COLS) ? c.row : MAX_ROWS - 1;
-        const c2 = c.col + 1 >= MAX_COLS || filled(c.k + 1) ? c.col : MAX_COLS - 1;
+      const value = (c: Compiled) => (n: Node) => evaluateAt(this, n, st.id, c.row, c.col);
+      const fillers = [...this.fillers].filter((c) => c.st === st && canFill(c.ast!, (name) => this.src.getName(name)?.rect, value(c)));
+      if (!fillers.length) continue;
+      const occupied = this.occupied(st), used = [...occupied.keys()].sort((a, b) => a - b), { rows } = this.src.usedBounds(st.id);
+      let areas: Rect[] = [], steps = 0;
+      for (const c of fillers.sort((a, b) => a.col - b.col || a.row - b.row)) {
+        // An array cannot pass the first cell in its row or column that has something in it.
+        const below = occupied.get(c.col)?.next(c.row + 1, rows - 1);
+        let right = occupied.get(c.col + 1)?.has(c.row) ? c.col + 1 : undefined;
+        for (let i = 0; right === undefined && i < used.length && steps < 5_000_000; i++, steps++) if (used[i] > c.col && occupied.get(used[i])!.has(c.row)) right = used[i];
+        const r2 = (below ?? MAX_ROWS) - 1, c2 = (right ?? MAX_COLS) - 1;
         if (r2 === c.row && c2 === c.col) continue;
         const last = areas[areas.length - 1];
         if (last && last.c1 === c.col && last.c2 === c2 && last.r2 >= c.row - 1) last.r2 = Math.max(last.r2, r2);
         else areas.push({ r1: c.row, c1: c.col, r2, c2 });
       }
-      if (areas.length > 32) areas = [areas.reduce((a, b) => ({ r1: Math.min(a.r1, b.r1), c1: Math.min(a.c1, b.c1), r2: Math.max(a.r2, b.r2), c2: Math.max(a.c2, b.c2) }))];
+      // Every read looks at all areas, so there cannot be many. Neighbours are put together.
+      const size = Math.ceil(areas.length / 32);
+      if (size > 1) areas = Array.from({ length: Math.ceil(areas.length / size) }, (_, i) => areas.slice(i * size, (i + 1) * size).reduce((a, b) => ({ r1: Math.min(a.r1, b.r1), c1: Math.min(a.c1, b.c1), r2: Math.max(a.r2, b.r2), c2: Math.max(a.c2, b.c2) })));
       out.push(...areas.map((rect) => ({ st, rect })));
     }
     return out;
@@ -1391,7 +1424,7 @@ export class Engine implements EvalHost {
     if (missed && !(result instanceof LimitError && !result.owner)) result = UNCALCULATED;
     // An array that needs cells which another one could fill may not fit.
     else if (this.areas.length && Array.isArray(result) && (result.length > 1 || result[0]?.length > 1)
-      && this.inArea(c.st.id, { r1: c.row, c1: c.col, r2: c.row + result.length - 1, c2: c.col + result[0].length - 1 })) result = UNCALCULATED;
+      && this.emptyInArea(c.st.id, { r1: c.row, c1: c.col, r2: c.row + result.length - 1, c2: c.col + result[0].length - 1 })) result = UNCALCULATED;
     this.mark(c, result instanceof LimitError);
     if (result instanceof LimitError && !result.owner) result.owner = c;
     // While the limit is shared out, a formula that was stopped keeps what it read when it was not.

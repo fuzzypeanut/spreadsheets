@@ -40,7 +40,7 @@ export class ChangeLog {
   }
 }
 
-/** Rows of a column that are marked, counted in blocks. */
+/** A set of rows of a column, counted in blocks. */
 export class MarkedRows {
   private rows = new Set<number>();
   private blocks = [new Map<number, number>(), new Map<number, number>()];
@@ -67,6 +67,33 @@ export class MarkedRows {
       } else if (this.rows.has(r++)) return true;
     }
     return false;
+  }
+  has(row: number): boolean {
+    return this.rows.has(row);
+  }
+  /** Whether all rows of an interval are in it. */
+  full(r1: number, r2: number): boolean {
+    if (r2 - r1 >= this.rows.size) return false;
+    for (let r = r1; r <= r2; ) {
+      if (!(r & 1023) && r + 1023 <= r2) {
+        if (this.blocks[1].get(r >> 10) !== 1024) return false;
+        r += 1024;
+      } else if (!(r & 31) && r + 31 <= r2) {
+        if (this.blocks[0].get(r >> 5) !== 32) return false;
+        r += 32;
+      } else if (!this.rows.has(r++)) return false;
+    }
+    return true;
+  }
+  /** The first row from `row` to `end` that is in it. */
+  next(row: number, end: number): number | undefined {
+    for (let r = row; r <= end; ) {
+      if (!(r & 1023) && !this.blocks[1].get(r >> 10)) r += 1024;
+      else if (!(r & 31) && !this.blocks[0].get(r >> 5)) r += 32;
+      else if (this.rows.has(r)) return r;
+      else r++;
+    }
+    return undefined;
   }
 }
 
