@@ -35,8 +35,14 @@ A small file can describe a very large area. A file is also refused when a sheet
 more than 250,000 rows or 16,384 columns, when all merged areas together or all array
 formulas together cover more than 1,000,000 cells, or when its cells are so far apart
 that the rows, each counted up to its last cell, hold more than 50,000,000 positions.
-Styles on whole rows or columns, and rules, names and links for a whole sheet, have
-no such limit.
+Empty cells with formatting count as cells here. Many cells can point to one long text
+or share one long formula, so a file is refused as well when its cells together hold more
+than 50,000,000 characters. Styles on whole rows or columns, and rules, names and links
+for a whole sheet, have no such limit.
+
+When formulas read more than 50,000,000 other formula cells in all, the workbook opens but
+is not calculated. Every formula then shows `#NUM!` until a change brings it below that
+number. This holds for every workbook, not only for imported ones.
 
 Text is cut at 32,768 bytes and reported. The server checks every limit again when the
 workbook is saved, including the size of the whole document.

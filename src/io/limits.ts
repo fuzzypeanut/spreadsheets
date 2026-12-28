@@ -6,7 +6,7 @@ export interface ReadModel {
   sheets?: { id: number }[];
   worksheets: {
     id: number;
-    cols?: { max: number }[] | null;
+    cols?: { min: number; max: number }[] | null;
     rows?: { number: number; cells: { address?: string }[] }[] | null;
     mergeCells?: string[] | null;
   }[];
@@ -45,8 +45,10 @@ export function checkModel(model: ReadModel) {
       }
       positions += last;
     }
-    if (lastRow > MAX_ROWS || cols?.some(({ max }) => max > MAX_COLS)) throw tooLarge();
-    if (positions > MAX_POSITIONS) throw new Error('The cells in this file are too far apart. Move cells in columns far to the right closer to the others and import the file again.');
+    // ExcelJS makes every column up to `min` too, also when `max` is smaller.
+    if (lastRow > MAX_ROWS || cols?.some(({ min, max }) => min > MAX_COLS || max > MAX_COLS)) throw tooLarge();
+    if (cols?.some(({ min, max }) => min > max)) throw new Error('The file has column settings that cannot be read. The file was not imported.');
+    if (positions > MAX_POSITIONS) throw new Error(`The cells in this file are too far apart. Its rows, each counted up to its last cell, hold more than ${count(MAX_POSITIONS)} positions. Empty cells with formatting count too. Clear the formatting of cells far to the right, or move them closer to the others, and import the file again.`);
   }
   // ExcelJS uses the sheet numbers as positions in a list. They have no other meaning, so small ones do as well.
   const ids = new Map((model.sheets ?? []).map(({ id }, index) => [id, index + 1]));

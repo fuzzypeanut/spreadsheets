@@ -52,6 +52,8 @@ const MAX_TEXT = 32_768; // bytes
 const MAX_SOURCE = 16_384;
 /** Cells of all array formulas in a file. */
 const MAX_ARRAY = 1_000_000;
+/** Characters in all cells of a file. Many cells can point to one long text or share one long formula. */
+const MAX_CHARACTERS = 50_000_000;
 const MAX_NAME_DEPTH = 64;
 /** Characters that named formulas may add to all formulas of a file. */
 const MAX_EXPANSION = 16_000_000;
@@ -104,6 +106,21 @@ export async function importXLSX(data: ArrayBuffer, title: string): Promise<{ do
   const stored: { s: Sheet; r: number; c: number; v: CellValue }[] = [];
   let cellCount = 0;
   let arrayCells = 0;
+  let characters = 0;
+  // Cells with the same text share it, so that each text is put together and measured only once.
+  const joined = new Map<object, string>();
+  const join = (runs: { text: string }[]) => {
+    let text = joined.get(runs);
+    if (text === undefined) joined.set(runs, (text = runs.map((t) => t.text).join('')));
+    return text;
+  };
+  const fitted = new Map<string, string>();
+  const fit = (text: string) => {
+    if (text.length < 1000) return fitText(text, lost);
+    let short = fitted.get(text);
+    if (short === undefined) fitted.set(text, (short = fitText(text, lost)));
+    return short;
+  };
   const countCell = () => {
     if (++cellCount > MAX_CELLS) throw new Error(`The file has more than ${MAX_CELLS.toLocaleString('en-US')} used cells. The file was not imported.`);
   };
@@ -173,10 +190,10 @@ export async function importXLSX(data: ArrayBuffer, title: string): Promise<{ do
         else if (typeof v === 'object') {
           const o = v as { richText?: { text: string }[]; text?: string | { richText?: { text: string }[] }; hyperlink?: string; error?: string };
           if (o.hyperlink !== undefined) {
-            out.v = typeof o.text === 'string' ? o.text : o.text?.richText?.map((t) => t.text).join('') ?? String(o.hyperlink);
+            out.v = typeof o.text === 'string' ? o.text : (o.text?.richText ? join(o.text.richText) : String(o.hyperlink));
             lost.add('Hyperlinks were imported as plain text.');
           } else if (o.richText) {
-            out.v = o.richText.map((t) => t.text).join('');
+            out.v = join(o.richText);
             notes.add('Rich text inside cells was flattened to plain text.');
           } else if (o.error) out.f = o.error;
         }
@@ -185,7 +202,9 @@ export async function importXLSX(data: ArrayBuffer, title: string): Promise<{ do
           if (out.v !== undefined) stored.push({ s, r, c, v: out.v });
           delete out.v;
         }
-        if (typeof out.v === 'string') out.v = fitText(out.v, lost);
+        if (typeof out.v === 'string') out.v = fit(out.v);
+        characters += (out.f?.length ?? 0) + (typeof out.v === 'string' ? out.v.length : 0);
+        if (characters > MAX_CHARACTERS) throw new Error(`The cells in this file hold more than ${MAX_CHARACTERS.toLocaleString('en-US')} characters. The file was not imported.`);
         const st = importStyle(cell, lost, theme);
         if (st) out.s = st;
         if (out.v !== undefined || out.f !== undefined || out.s) {
