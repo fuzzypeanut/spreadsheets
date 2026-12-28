@@ -2,12 +2,47 @@ Reviewed notice of @mdi/js 7.4.47. Its LICENSE only links to the licenses. It pu
 "their respective licenses", and code under MIT. The module contains path data of 65 icons and no code of the package.
 By the authors in meta.json of @mdi/svg 7.4.47, 41 of them are from Google's Material icons (Apache-2.0) and 24 from
 contributors to Material Design Icons. The package names no other license for any of them and declares Apache-2.0.
-A section starts with a rule and a line "name version (license)". Another version, or another icon, needs a new review.
+A section starts with a rule and a line "name version (license)". Another version needs a new review. So does another
+icon: the build fails until it is in this list.
+Reviewed exports: mdiAccountMultipleOutline, mdiArrowDown, mdiArrowDownDropCircleOutline, mdiArrowUp, mdiBorderAll,
+mdiBorderBottom, mdiBorderHorizontal, mdiBorderInside, mdiBorderLeft, mdiBorderNone, mdiBorderOutside, mdiBorderRight,
+mdiBorderTop, mdiBorderVertical, mdiChartBar, mdiCheck, mdiCheckboxMarkedOutline, mdiChevronRight, mdiClose,
+mdiCloudAlertOutline, mdiCloudCheckOutline, mdiCloudSyncOutline, mdiCommentPlusOutline, mdiCommentTextMultipleOutline,
+mdiCurrencyUsd, mdiDecimalDecrease, mdiDecimalIncrease, mdiDeleteOutline, mdiEyeOutline, mdiFilterVariant,
+mdiFormatAlignBottom, mdiFormatAlignCenter, mdiFormatAlignLeft, mdiFormatAlignMiddle, mdiFormatAlignRight,
+mdiFormatAlignTop, mdiFormatBold, mdiFormatClear, mdiFormatColorFill, mdiFormatColorText, mdiFormatItalic,
+mdiFormatPaint, mdiFormatStrikethrough, mdiFormatUnderline, mdiFunctionVariant, mdiHistory, mdiLockOutline,
+mdiMagnify, mdiMenu, mdiMenuDown, mdiMinus, mdiPencilOutline, mdiPercentOutline, mdiPlus, mdiRedo, mdiSigma,
+mdiSortAlphabeticalAscending, mdiSortAlphabeticalDescending, mdiTableLarge, mdiTableMergeCells, mdiTextBoxOutline,
+mdiUndo, mdiWeatherNight, mdiWeatherSunny, mdiWrap.
 ------------------------------------------------------------------------------
 @mdi/js 7.4.47 (Apache-2.0)
 Material Design Icons by Pictogrammers (https://pictogrammers.com), with icons by Google and by contributors:
 Austin Andrews, Colton Wiscombe, Doug C. Hardester, frankgrinaert, GreenTurtwig, MC的wither菌, Michael Irigoyen,
-Michael Richins and Simran. The icons in this module are used under the Apache License 2.0.
+Michael Richins and Simran. The LICENSE of the package says:
+
+Pictogrammers Free License
+--------------------------
+
+This icon collection is released as free, open source, and GPL friendly by
+the [Pictogrammers](http://pictogrammers.com/) icon group. You may use it
+for commercial projects, open source projects, or anything really.
+
+# Icons: Apache 2.0 (https://www.apache.org/licenses/LICENSE-2.0)
+Some of the icons are redistributed under the Apache 2.0 license. All other
+icons are either redistributed under their respective licenses or are
+distributed under the Apache 2.0 license.
+
+# Fonts: Apache 2.0 (https://www.apache.org/licenses/LICENSE-2.0)
+All web and desktop fonts are distributed under the Apache 2.0 license. Web
+and desktop fonts contain some icons that are redistributed under the Apache
+2.0 license. All other icons are either redistributed under their respective
+licenses or are distributed under the Apache 2.0 license.
+
+# Code: MIT (https://opensource.org/licenses/MIT)
+The MIT license applies to all non-font and non-icon files.
+
+The package declares Apache-2.0. The text of the Apache License 2.0 follows.
 
                                  Apache License
                            Version 2.0, January 2004
