@@ -121,7 +121,8 @@ body {
   height: 100%;
 }
 
-button {
+/* The library's buttons take their colors from the platform's design system. */
+:where(button:not(.fp-button)) {
   font: inherit;
   color: inherit;
 }

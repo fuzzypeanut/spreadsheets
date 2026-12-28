@@ -469,9 +469,15 @@
     input.setSelectionRange(caret, caret);
   }
 
+  const leaveHelp = $props.id();
+  // Tab moves between cells, so Escape lets the next Tab leave the grid (WCAG 2.1.2). The cell editor's description says so.
+  let leaving = false;
+
   function onKeyDown(e: KeyboardEvent) {
     const ed = app.editor;
     if (!ed) {
+      if (e.key === 'Tab' && leaving) return;
+      if (e.key !== 'Shift') leaving = e.key === 'Escape';
       if (e.key === 'Delete' || e.key === 'Backspace') {
         if (app.selectedChart) {
           app.deleteChart(app.selectedChart);
@@ -698,12 +704,15 @@
     {/if}
   </div>
 
+  <span id={leaveHelp} hidden>Tab moves to the next cell. To leave the grid, press Escape and then Tab.</span>
   <textarea
     bind:this={input}
     class="cell-input"
     class:editing
     data-testid="cell-editor"
     aria-label="Cell editor"
+    aria-describedby={leaveHelp}
+    onblur={() => (leaving = false)}
     spellcheck="false"
     autocomplete="off"
     style={editing

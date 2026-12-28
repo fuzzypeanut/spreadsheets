@@ -32,6 +32,36 @@ test.describe('cell editing and formulas', () => {
     expect(await shown(page, 'A5')).toBe('00123');
   });
 
+  test('the keyboard reaches the toolbar and leaves the grid and dialogs', async ({ page }) => {
+    await open(page);
+    await page.getByTestId('doc-title').focus();
+    await page.keyboard.press('Tab');
+    await expect(page.getByTestId('menu-file')).toBeFocused();
+    const cell = page.getByTestId('cell-editor');
+    await cell.focus();
+    await page.keyboard.press('Tab');
+    await expect(cell).toBeFocused();
+    await expect(cell).toHaveAccessibleDescription(/Escape and then Tab/);
+    await page.keyboard.press('Escape');
+    await page.keyboard.press('Shift+Tab');
+    await expect(cell).not.toBeFocused();
+    await cell.focus();
+    await page.keyboard.press('Escape');
+    await page.keyboard.press('Tab');
+    await expect(page.getByRole('button', { name: 'Add sheet' })).toBeFocused();
+
+    await page.getByTestId('menu-file').click();
+    await page.getByRole('menuitem', { name: 'Rename' }).click();
+    const dialog = page.getByRole('dialog', { name: 'Rename spreadsheet' });
+    await expect(dialog).toBeVisible();
+    for (let i = 0; i < 6; i++) {
+      await page.keyboard.press(i < 3 ? 'Tab' : 'Shift+Tab');
+      expect(await dialog.evaluate((el) => el.contains(document.activeElement))).toBe(true);
+    }
+    await page.keyboard.press('Escape');
+    await expect(cell).toBeFocused();
+  });
+
   test('keyboard navigation, Tab/Enter and F2 editing', async ({ page }) => {
     await open(page);
     await clickCell(page, 'B2');

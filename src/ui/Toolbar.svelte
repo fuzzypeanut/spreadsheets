@@ -117,7 +117,7 @@
   <button class="tb" title="Format as percent" aria-label="Format as percent" disabled={ro} onclick={() => app.setFormat('0.00%')}><Icon path={I.percent} /></button>
   <button class="tb" title="Decrease decimal places" aria-label="Decrease decimal places" disabled={ro} onclick={() => app.changeDecimals(-1)}><Icon path={I.decDecrease} /></button>
   <button class="tb" title="Increase decimal places" aria-label="Increase decimal places" disabled={ro} onclick={() => app.changeDecimals(1)}><Icon path={I.decIncrease} /></button>
-  <button class="tb txt" title="More formats" aria-label="More formats" disabled={ro} onclick={(e) => menuAt(e, numberFormatItems(app))}>123<Icon path={I.caret} size={16} /></button>
+  <button class="tb txt" title="More formats" aria-label="123, more formats" disabled={ro} onclick={(e) => menuAt(e, numberFormatItems(app))}>123<Icon path={I.caret} size={16} /></button>
   <span class="div"></span>
   <select class="sel font" aria-label="Font" title="Font" disabled={ro} value={st.font ?? 'Arial'} onchange={(e) => app.setStyle({ font: (e.currentTarget as HTMLSelectElement).value === 'Arial' ? undefined : (e.currentTarget as HTMLSelectElement).value }, 'Font')}>
     {#each FONTS as f}<option value={f} style="font-family:{f}">{f}</option>{/each}
@@ -212,7 +212,7 @@
     flex: none;
   }
   .tb.narrow {
-    min-width: 16px;
+    min-width: 24px;
     padding: 0;
   }
   .tb.txt {
