@@ -1,9 +1,8 @@
 import {describe,expect,it} from 'vitest';
 import {Workbook} from '../src/model/workbook';
-import type {WorkbookJSON} from '../src/model/types';
+import type {Op,WorkbookJSON} from '../src/model/types';
 import {withCells,type WorkbookDelta} from '../src/native/delta';
 import {hostedServices,type Request} from '../src/native/services';
-
 const failure=(status:number)=>Object.assign(new Error('HTTP '+status),{status});
 const cellsOf=(content:WorkbookJSON)=>Object.fromEntries(content.sheets[0].cells.map(([row,col,cell])=>[row+':'+col,cell.v]));
 const put=(content:WorkbookJSON,row:number,v:string)=>
@@ -13,7 +12,7 @@ const put=(content:WorkbookJSON,row:number,v:string)=>
 function service() {
   let content=Workbook.blank().toJSON();
   const edits:{revision:number;actor:string;delta:WorkbookDelta}[]=[];
-  const state={beforeEdit:()=>{},attempts:0,syncs:[] as number[],outage:false};
+  const state={beforeEdit:()=>{},beforeSync:()=>{},attempts:0,syncs:[] as number[],outage:false};
   const revision=()=>edits.length+1;
   const commit=(actor:string,delta:WorkbookDelta)=>{
     content=withCells(content,delta);
@@ -24,6 +23,7 @@ function service() {
     const query=new URLSearchParams(path.split('?')[1]);
     if (state.outage) throw init?.method==='PUT'?failure(0):new TypeError('Failed to fetch');
     if (query.get('operation')==='sync') {
+      state.beforeSync();
       const since=Number(query.get('since'));
       state.syncs.push(since);
       return {revision:revision(),role:'editor',peers:[],reset:false,edits:edits.slice(since-1,since+2)};
@@ -84,6 +84,36 @@ describe('native workbook collaboration',()=>{
     server.peer(2,'theirs');
     await services.persistence.save('book',mine);
     expect(server.stored()).toEqual({'1:0':'mine','2:0':'theirs'});
+  });
+
+  it('stops catching up with members who never pause, and saves from there once they do',async()=>{
+    const server=service();
+    const {services,session,content}=await open(server.request);
+    session.leave();
+    let mine=put(content(),1,'mine');
+    services.collaboration!.join('book',{id:'me',name:'You'},{onOps(){},canReceive:()=>false,rebaseCells:(ops:Op[])=>{
+      for (const op of ops) if (op.t==='cell') mine=withCells(mine,{cells:[{sheet:op.s,entries:[[op.r,op.c,op.cell]]}]});
+      return true;
+    }} as never);
+    let others=0;
+    // Four edits for every reply that holds three: the editor falls further behind with each request.
+    server.state.beforeSync=()=>{
+      if (server.state.syncs.length>500) throw new Error('The catch-up has no bound.');
+      for (let edit=0;edit<4;edit++) server.peer(10+others++%50,'peer '+others);
+    };
+    server.state.beforeEdit=()=>{server.state.beforeEdit=()=>{};server.peer(10,'first');};
+    const error=await services.persistence.save('book',mine).catch((problem:unknown)=>problem);
+    expect(services.transient!(error)).toBe(true);
+    expect(server.stored()['1:0']).toBeUndefined();
+    const reached=server.state.syncs.at(-1)!;
+    server.state.beforeSync=()=>{};
+    const before=server.state.syncs.length;
+    for (let round=0;round<10 && server.stored()['1:0']===undefined;round++) {
+      await services.persistence.save('book',mine).catch((problem:unknown)=>{if (!services.transient!(problem)) throw problem;});
+    }
+    expect(server.state.syncs[before]).toBeGreaterThan(reached);
+    expect(server.stored()).toEqual(cellsOf(mine));
+    expect(server.stored()['1:0']).toBe('mine');
   });
 
   it('fetches the rest at once when a reply does not hold every new edit',async()=>{

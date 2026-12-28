@@ -14,8 +14,11 @@ interface SyncState {
   peers:{actor:string;selection:{sheetId:string;row:number;col:number;r2:number;c2:number}}[];
   edits:{revision:number;actor:string;delta:WorkbookDelta}[];
 }
-// Every refused attempt means another member's edit was saved, so a busy workbook still advances.
-const SAVE_ATTEMPTS=20;
+// One save asks at most this often for the edits of others. Each refused attempt asks at least once, so this also
+// bounds the attempts. What was fetched is kept, and the next save continues from there.
+const CATCH_UP_REQUESTS=60;
+// `transient` accepts this status: the edit does not conflict, and the editor keeps its draft and saves again.
+const busy=()=>Object.assign(new Error('Other members are changing this workbook. Your edits are kept and will be saved.'),{status:429});
 interface WorkbookChunk extends Summary {offset:number; nextOffset:number|null; contentChunk:string}
 
 async function loadWorkbook(request:Request,path:string):Promise<Saved> {
@@ -122,10 +125,11 @@ export function hostedServices(request: Request, actor: string, organization:str
   };
   // Applies the edits other members saved since the revision held here to the open workbook and its saved base.
   // False when one of them overlaps the pending edit or changes more than cells.
-  const catchUp = async (id:string,delta:WorkbookDelta):Promise<boolean> => {
+  const catchUp = async (id:string,delta:WorkbookDelta,budget:{requests:number}):Promise<boolean> => {
     const accept=(remote:WorkbookDelta,base:WorkbookJSON) =>
       disjoint(delta,remote) && !!open.get(id)?.rebaseCells?.(cellOps(remote),base);
     for (;;) {
+      if (budget.requests--<=0) throw busy();
       const from=revisions.get(id)!;
       const base=savedWorkbooks.get(id)!;
       const state=await request<SyncState>(path(id)+'&operation=sync&since='+from);
@@ -146,7 +150,7 @@ export function hostedServices(request: Request, actor: string, organization:str
       }
     }
   };
-  const save = async (id:string,doc:WorkbookJSON,attempt=1):Promise<void> => {
+  const save = async (id:string,doc:WorkbookJSON,budget={requests:CATCH_UP_REQUESTS}):Promise<void> => {
     const previous=savedWorkbooks.get(id);
     const revision=revisions.get(id);
     if (!previous || revision===undefined) throw new Error('Open the workbook before saving.');
@@ -171,8 +175,8 @@ export function hostedServices(request: Request, actor: string, organization:str
       if (status && status<500) pending.delete(id);
       if (status!==412) throw error;
       // The edit held for a retry was never saved: its cells are still part of doc.
-      if (retry) return save(id,doc,attempt);
-      if (attempt<SAVE_ATTEMPTS && await catchUp(id,delta)) return save(id,withCells(savedWorkbooks.get(id)!,delta),attempt+1);
+      if (retry) return save(id,doc,budget);
+      if (await catchUp(id,delta,budget)) return save(id,withCells(savedWorkbooks.get(id)!,delta),budget);
       throw new SaveConflict('This workbook changed in another window. Download a recovery copy before reopening it.');
     }
   };
