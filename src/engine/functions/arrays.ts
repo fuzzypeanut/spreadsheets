@@ -1,6 +1,6 @@
 // Functions that reshape arrays. LET, LAMBDA and their helpers are listed here and evaluated in evaluator.ts.
 import {
-  def, compareScalars, err, isError, LimitError, toBool, toMatrix, toNumber, toScalar, type FnCtx, type Matrix, type Scalar, type Value,
+  def, compareScalars, err, isError, LimitError, SORT_WORK, toBool, toMatrix, toNumber, toScalar, type FnCtx, type Matrix, type Scalar, type Value,
 } from './registry';
 
 const C = 'Lookup';
@@ -79,6 +79,7 @@ def(C, 'SORTBY', 'SORTBY(array, by_array1, [order1], ...)', 'Sorts an array by t
     keys.push({ list: by.flat(), order });
   }
   const source = byRow ? m : transpose(m);
+  ctx.host.charge?.(source.length * SORT_WORK);
   const order = source.map((_, i) => i).sort((a, b) => {
     for (const { list, order: sign } of keys) {
       const x = list[a], y = list[b];

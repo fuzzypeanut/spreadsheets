@@ -104,7 +104,7 @@ function arith(op: string, a: Scalar, b: Scalar): Scalar {
 /** Work for each value of an array, each call of a function for one, and each call of a LAMBDA, compared with reading a cell. */
 const ARRAY_WORK = 4;
 const LIFT_WORK = 8;
-const CALL_WORK = 60;
+const CALL_WORK = 100;
 
 /** Element-wise application with broadcasting of single rows/columns. */
 function lift2(a: Scalar | Matrix, b: Scalar | Matrix, ctx: EvalCtx, f: (x: Scalar, y: Scalar) => Scalar): Scalar | Matrix {

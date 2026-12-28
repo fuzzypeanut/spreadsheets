@@ -200,6 +200,9 @@ export function collectNumbers(args: Value[], ctx: FnCtx, opts: { countBoolsInRa
 
 /** Work for each cell when a list is sorted or indexed, compared with reading the cell. */
 export const LIST_WORK = 8;
+/** The same for sorting rows, and for a look at a cell with a pattern or as a key of a set. */
+export const SORT_WORK = 20;
+export const SEARCH_WORK = 4;
 
 /** Totals of a range, when the engine keeps them. */
 export function totalsOf(v: Value, ctx: FnCtx): Totals | undefined {
@@ -232,6 +235,7 @@ export function flatten(args: Value[], ctx: FnCtx): Scalar[] {
     if (a instanceof RefValue || Array.isArray(a)) for (const row of toMatrix(a, ctx)) for (const s of row) out.push(s);
     else out.push(a);
   }
+  ctx.host.charge?.(out.length * SEARCH_WORK);
   return out;
 }
 

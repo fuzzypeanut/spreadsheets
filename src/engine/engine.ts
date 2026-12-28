@@ -251,13 +251,20 @@ function colName(c: number): string {
 
 type Seed = { st: SheetState; k: number };
 
-/** Links between ranges and blocks of cells. They take memory, and each formula of a hostile file can need hundreds. */
-const MAX_LINKS = 2_000_000;
-/**
- * Cells that all formulas together may read by themselves, without a list that they share. Other work counts as a number
- * of cells. This many take a few seconds, so that a file made to be slow still opens in ten to twenty.
- */
-const MAX_READS = 220_000_000;
+/** What the formulas of a workbook can use together. Tests lower the numbers. */
+export const LIMITS = {
+  /** Links between ranges and blocks of cells. They take memory, and each formula of a hostile file can need hundreds. */
+  links: 2_000_000,
+  /**
+   * Cells that formulas may read by themselves, without a list that they share. Other work counts as a number of cells,
+   * and so does every formula. The calculation blocks the page, so this many have to end within about ten seconds.
+   */
+  reads: 240_000_000,
+  /** What every formula counts, for parsing it and for its place in the graph. */
+  formula: 480,
+  /** Cells of all ranges with shared lists. */
+  shared: 4_000_000,
+};
 /** A formula that reads no more than this is always calculated and does not count. */
 const FREE_READS = 1000;
 /** Work for each cell of a matrix, compared with reading it from a list. */
@@ -265,9 +272,18 @@ const MATRIX_WORK = 2;
 /** Formulas with volatile functions are calculated again with every edit, so what they read counts more. */
 const VOLATILE_WORK = 8;
 const FREE_LINKS = 8;
-/** Cells of all ranges with shared lists. */
-const MAX_SHARED = 4_000_000;
 const TOO_MANY_RANGES = 'The formulas of this workbook refer to too many different ranges. This one was not calculated.';
+
+/** Cells that wait for each other through OFFSET, INDIRECT or arrays before the calculation goes on without nesting. */
+const MAX_NESTED = 40;
+/** Stops the formulas that wait for a cell. They are calculated again after it. */
+class Suspended {
+  /** The formula that is needed first, then those that wait for it, from the innermost. */
+  readonly chain: Compiled[];
+  constructor(needed: Compiled) {
+    this.chain = [needed];
+  }
+}
 
 export class Engine implements EvalHost {
   private sheets = new Map<string, SheetState>();
@@ -288,6 +304,8 @@ export class Engine implements EvalHost {
   private repriced = false;
   private bounds = '';
   private families: Map<string, number> | undefined;
+  /** How many formulas are being calculated, each because the one before needs it. */
+  private nested = 0;
   /** The formula that is being calculated. */
   private current: Compiled | undefined;
   /** Formulas that read more than FREE_READS cells, and the sum of what they read. */
@@ -298,6 +316,7 @@ export class Engine implements EvalHost {
   /** Which formulas are calculated has to be decided again. */
   private unsettled = false;
   private settling = false;
+  private settledBudget = 0;
   /** Cells read since the decision started. */
   private spent = 0;
   private spillBounds = new Map<string, { rows: number; cols: number }>();
@@ -420,7 +439,7 @@ export class Engine implements EvalHost {
         }
       all.sort((a, b) => b.f.users - a.f.users || (a.id < b.id ? -1 : 1));
       let cells = 0;
-      for (const { id, f, cells: n } of all) if (cells + n <= MAX_SHARED) {
+      for (const { id, f, cells: n } of all) if (cells + n <= LIMITS.shared) {
         cells += n;
         this.families.set(id, f.users);
       }
@@ -429,6 +448,11 @@ export class Engine implements EvalHost {
   }
   shares(ref: RefValue): boolean {
     return this.sharing(this.st(ref.sheetId), ref) > 0;
+  }
+
+  /** Cells that all formulas together may read. */
+  private get budget(): number {
+    return Math.max(LIMITS.reads / 10, LIMITS.reads - this.formulaCount() * LIMITS.formula);
   }
 
   private price({ st, ref, weight, shared }: PricedRange): number {
@@ -455,14 +479,14 @@ export class Engine implements EvalHost {
     if (c.volatile) cells *= VOLATILE_WORK;
     c.cost += cells;
     if (c.cost <= FREE_READS) return;
-    if (this.settling && (this.spent += cells) > 2 * MAX_READS) throw new LimitError();
+    if (this.settling && (this.spent += cells) > 2 * this.budget) throw new LimitError();
     // A formula that is too expensive for an empty workbook must not take the time of the others.
-    if (c.cost > MAX_READS) {
+    if (c.cost > this.budget) {
       c.tooLarge = true;
       throw new LimitError();
     }
     if (c.allowed) return;
-    if (c.allowed === false || this.reads + c.cost > (this.settling ? MAX_READS : MAX_READS / 4)) throw new LimitError();
+    if (c.allowed === false || this.reads + c.cost > (this.settling ? this.budget : this.budget / 4)) throw new LimitError();
   }
 
   /** Number of formulas that are not calculated, because they or the workbook are too expensive. */
@@ -687,7 +711,7 @@ export class Engine implements EvalHost {
         if (n) c.refs.push({ st: this.st(n.sheetId), rect: n.rect });
       }
       const need = this.missingLinks(c);
-      if (need > FREE_LINKS && this.links + need > MAX_LINKS) {
+      if (need > FREE_LINKS && this.links + need > LIMITS.links) {
         c.linked = false;
         this.unlinked.add(c);
       } else this.connect(c);
@@ -740,6 +764,8 @@ export class Engine implements EvalHost {
     }
     c.links = [];
     if (c.ranges.size) this.families = undefined;
+    // Its links are free for others now.
+    if (this.unlinked.size) this.unsettled = true;
     c.ranges.clear();
     c.linked = false;
     this.repriced = true;
@@ -934,6 +960,7 @@ export class Engine implements EvalHost {
    * The calculation before this stops at a quarter of the limit. So little work is lost when it took another order.
    */
   private settle(stats: RecalcStats): RecalcStats {
+    const { budget } = this;
     const bounds = this.src.sheetIds().map((id) => Object.values(this.src.usedBounds(id)).join()).join(';');
     if (this.repriced || bounds !== this.bounds) {
       this.bounds = bounds;
@@ -953,7 +980,9 @@ export class Engine implements EvalHost {
       }
       if (changed && this.limited.size) this.unsettled = true;
     }
-    if (!this.unsettled && (this.limited.size || this.reads <= MAX_READS)) return stats;
+    if (budget !== this.settledBudget && this.limited.size) this.unsettled = true;
+    this.settledBudget = budget;
+    if (!this.unsettled && (this.limited.size || this.reads <= this.budget)) return stats;
     const t0 = performance.now();
     const place = new Map(this.src.sheetIds().map((id, i) => [id, i]));
     const inOrder = (formulas: Iterable<Compiled>) => [...formulas].sort((a, b) => place.get(a.st.id)! - place.get(b.st.id)! || a.k - b.k);
@@ -968,7 +997,7 @@ export class Engine implements EvalHost {
       for (const c of inOrder(all)) {
         const fresh = c.refs.map(({ st, rect: r }) => ({ key: `${st.id}|${r.r1},${r.c1},${r.r2},${r.c2}`, n: r.r1 === r.r2 && r.c1 === r.c2 ? 0 : countBlocks(r) })).filter(({ key }) => !seen.has(key));
         const need = fresh.reduce((n, x) => n + x.n, 0);
-        const fits = need <= FREE_LINKS || links + need <= MAX_LINKS;
+        const fits = need <= FREE_LINKS || links + need <= LIMITS.links;
         if (fits) {
           links += need;
           for (const { key } of fresh) seen.add(key);
@@ -988,17 +1017,18 @@ export class Engine implements EvalHost {
     // What a stopped formula would have read is only known in part. The others show by how much that is too low.
     let ratio = 1;
     let share = 1 / 64;
-    for (let round = 0; round < 50 && this.spent <= 2 * MAX_READS; round++) {
-      const order = inOrder(this.costly);
+    let order: Compiled[] = [];
+    for (let round = 0; round < 50 && this.spent <= 2 * this.budget; round++) {
+      if (order.length !== this.costly.size || !order.every((c) => this.costly.has(c))) order = inOrder(this.costly);
       const batch: Compiled[] = [];
       let reads = 0, expected = 0, end = order.length, full = false;
       for (let i = 0; i < order.length && !full; i++) {
         const c = order[i];
         if (c.tooLarge) continue;
-        if (reads + c.cost > MAX_READS) full = true;
+        if (reads + c.cost > this.budget) full = true;
         else if (!c.limited) reads += c.cost;
         else {
-          if (batch.length && expected + c.cost * ratio > (MAX_READS - reads) * share) break;
+          if (batch.length && expected + c.cost * ratio > (this.budget - reads) * share) break;
           expected += c.cost * ratio;
           batch.push(c);
         }
@@ -1077,7 +1107,27 @@ export class Engine implements EvalHost {
     return out;
   }
 
+  /**
+   * Calculates a formula. It can need others that the graph does not know, and those can need more. A long chain of them
+   * would overflow the stack, so the formulas that wait are then kept in a list and start again.
+   */
   private compute(c: Compiled) {
+    if (this.nested >= MAX_NESTED) throw new Suspended(c);
+    if (this.nested) return this.computeNow(c);
+    const waiting = [c];
+    while (waiting.length) {
+      try {
+        this.computeNow(waiting[waiting.length - 1]);
+        waiting.pop();
+      } catch (e) {
+        if (!(e instanceof Suspended)) throw e;
+        waiting.pop();
+        waiting.push(...e.chain.reverse());
+      }
+    }
+  }
+
+  private computeNow(c: Compiled) {
     if (c.state === PENDING) this.decPending(c.st, c.col);
     c.state = COMPUTING;
     this.evalCount++;
@@ -1089,6 +1139,7 @@ export class Engine implements EvalHost {
     c.priced = [];
     c.tooLarge = false;
     this.current = c;
+    this.nested++;
     let stopped = !c.linked;
     let result: Value;
     try {
@@ -1098,10 +1149,19 @@ export class Engine implements EvalHost {
         if (result === null) result = 0;
       }
     } catch (e) {
+      if (e instanceof Suspended) {
+        // It stays in the state COMPUTING, so that a cell that needs it finds the cycle.
+        this.evalCount--;
+        c.cost = cost;
+        e.chain.push(c);
+        throw e;
+      }
       stopped ||= e instanceof LimitError;
       result = isError(e) ? e : err('#ERROR!', `Calculation failed: ${(e as Error).message}`);
+    } finally {
+      this.nested--;
+      this.current = outer;
     }
-    this.current = outer;
     if (result instanceof LimitError && !result.owner) {
       // Some functions return the error for their own size limits.
       if (!stopped) c.tooLarge = true;

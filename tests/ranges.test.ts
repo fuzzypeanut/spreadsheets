@@ -1,11 +1,12 @@
 // Formulas that read the same or growing ranges share their work. The results must not show it.
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it } from 'vitest';
+import { LIMITS } from '../src/engine/engine';
 import { evaluate } from '../src/engine/evaluator';
 import { parseFormula, shiftFormula } from '../src/engine/parser';
 import { toMatrix, type EvalHost } from '../src/engine/functions/registry';
 import { isError, LimitError, type Scalar } from '../src/engine/types';
 import { exportXLSX } from '../src/io/xlsx';
-import { importExport } from '../src/io/files';
+import { files } from '../src/io/files';
 import { copyData, pasteOps, sortOps } from '../src/model/commands';
 import type { Cell, Op } from '../src/model/types';
 import { Workbook } from '../src/model/workbook';
@@ -43,7 +44,7 @@ const FORMULAS = [
   'SUM(A$1:A1)', 'SUM(B$1:C$90)', 'SUM(5,A$1:A1,B$1:B$90)', 'AVERAGE(A$1:A1)', 'MIN(A$2:A2)', 'MAX(A$1:B1)', 'COUNT(A$1:A1)', 'COUNTA(A$1:A1)', 'COUNTBLANK(A$1:A1)', 'MEDIAN(B$1:B1)', 'MEDIAN(B:B)', 'LARGE(B$1:B1,2)', 'SMALL(B$1:B$90,3)',
   'RANK(B1,B$1:B$90)', 'RANK(B1,B$1:B1,1)', 'RANK.AVG(B1,B$1:B$90)', 'PERCENTILE(B$1:B1,0.3)', 'QUARTILE(B$1:B$90,1)', 'PERCENTRANK(B$1:B$90,B1)', 'PERCENTILE.EXC(B$1:B$90,0.4)', 'SUBTOTAL(9,B$1:B1)', 'STDEV(B$1:B1)',
   'COUNTIF(A$1:A$90,A1)', 'COUNTIF(A$1:A1,A1)', 'COUNTIF(A$1:A$90,">"&B1)', 'COUNTIF(A$1:A$90,"<=4")', 'COUNTIF(A$1:A$90,"<>"&A1)', 'COUNTIF(A$1:A$90,"")', 'COUNTIF(A$1:A$90,"a*")', 'COUNTIF(A$1:B$90,3)', 'COUNTIFS(A$1:A$90,A1,B$1:B$90,">2")',
-  'SUMIF(A$1:A$90,A1,B$1:B$90)', 'SUMIF(A$1:A1,A1,B$1)', 'SUMIF(B$1:B$90,">"&B1)', 'SUMIFS(B$1:B$90,A$1:A$90,A1)', 'AVERAGEIF(A$1:A$90,A1,B$1:B$90)', 'MAXIFS(B$1:B$90,A$1:A$90,A1)', 'MATCH(A1,A$1:A$90,0)', 'MATCH(B1,B$1:B$90)', 'XMATCH(A1,A$1:A$90,0,-1)',
+  'SUMIF(A$1:A$90,A1,B$1:B$90)', 'SUMIF(A$1:A1,A1,B$1:B1)', 'SUMIF(B$1:B$90,">"&B1)', 'SUMIFS(B$1:B$90,A$1:A$90,A1)', 'AVERAGEIF(A$1:A$90,A1,B$1:B$90)', 'MAXIFS(B$1:B$90,A$1:A$90,A1)', 'MATCH(A1,A$1:A$90,0)', 'MATCH(B1,B$1:B$90)', 'XMATCH(A1,A$1:A$90,0,-1)',
   'VLOOKUP(A1,A$1:C$90,3,FALSE)', 'VLOOKUP(B1,B:C,2)', 'XLOOKUP(A1,A$1:A$90,C$1:C$90)', 'XLOOKUP(B1,B$1:B$90,C$1:C$90,"none",-1)', 'SUM(Other!A$1:A1)', 'COUNTIF(Other!A:A,A1)',
 ];
 
@@ -100,9 +101,9 @@ describe('shared ranges', () => {
     expect(wrong).toEqual([]);
     expect(big.value(id, rows - 1, 7)).toBe(sorted[rows / 2 - 1] + sorted[rows / 2]);
     big.apply([{ t: 'cell', s: id, r: 3, c: 10, cell: { v: 1 } }]);
-    expect(big.lastStats.evaluated).toBe(0);
+    expect(big.lastStats!.evaluated).toBe(0);
     big.apply([{ t: 'cell', s: id, r: rows - 1, c: 0, cell: { v: 'new' } }]);
-    expect(big.lastStats.evaluated).toBe(rows);
+    expect(big.lastStats!.evaluated).toBe(rows);
     expect([big.value(id, rows - 1, 5), big.value(id, rows - 41, 5)]).toEqual([1, 499]);
   }, 60_000);
 });
@@ -132,9 +133,31 @@ describe('cycles through ranges', () => {
   });
 });
 
+describe('long chains that only a calculation finds', () => {
+  const rows = 5000;
+  const chain = (f: (r: number) => string, more: Record<string, string> = {}) => book({ ...Object.fromEntries(Array.from({ length: rows }, (_, i) => ['D' + (i + 1), f(i + 1)])), ...more });
+  it('calculates them to the end', () => {
+    // OFFSET and INDIRECT name their cells only when they are calculated.
+    const wb = chain((r) => (r === 1 ? '=1' : `=OFFSET(A$1,${r - 2},3)+1`), { A9: `=INDIRECT("D${rows}")*2`, F9: `=SUM(OFFSET(A1,0,3,${rows},1))` });
+    expect([v(wb, 'D' + rows), v(wb, 'A9'), v(wb, 'F9')]).toEqual([rows, rows * 2, (rows * (rows + 1)) / 2]);
+    set(wb, 'D1', 11);
+    expect([v(wb, 'D' + rows), v(wb, 'A9')]).toEqual([rows + 10, (rows + 10) * 2]);
+  });
+  it('calculates them from the other end, and with ordinary references', () => {
+    const wb = chain((r) => (r === rows ? '=1' : `=OFFSET(A$1,${r},3)+1`), { ...Object.fromEntries(Array.from({ length: rows }, (_, i) => ['E' + (i + 1), i ? `=E${i}+1` : '=D1'])), A1: `=INDIRECT("E${rows}")` });
+    expect([v(wb, 'D1'), v(wb, 'E' + rows), v(wb, 'A1')]).toEqual([rows, rows * 2 - 1, rows * 2 - 1]);
+  });
+  it('reports a cycle', () => {
+    const wb = chain((r) => `=OFFSET(A$1,${r === 1 ? rows - 1 : r - 2},3)+1`, { A9: '=1+1' });
+    expect([v(wb, 'D1'), v(wb, 'D2500'), v(wb, 'D' + rows), v(wb, 'A9')]).toEqual(['#REF!', '#REF!', '#REF!', 2]);
+  });
+});
+
 describe('a workbook that is too expensive', () => {
-  /** Every formula multiplies whole columns, which nothing can share. The rows after `expensive` are cheap. */
-  const heavy = (expensive: number, rows = 20_000) => {
+  const normal = { ...LIMITS };
+  afterEach(() => void Object.assign(LIMITS, normal));
+  /** Every formula multiplies a whole column, which nothing can share. The rows after `expensive` are cheap. */
+  const heavy = (expensive: number, rows = 1000) => {
     const doc = Workbook.blank().toJSON(), [s] = doc.sheets;
     s.meta.dims = { rows, cols: 26 };
     s.cells = [];
@@ -142,22 +165,23 @@ describe('a workbook that is too expensive', () => {
     s.cells.push([0, 2, { f: 'B1+1' }], [1, 2, { f: `B${expensive}+1` }], [2, 2, { f: `IFERROR(B${expensive},"none")` }], [3, 2, { f: 'COUNT(A:A)' }]);
     return Workbook.fromJSON(doc);
   };
-  const values = (wb: Workbook) => Array.from({ length: 3000 }, (_, r) => code(wb.value(wb.sheets[0].id, r, 1)));
+  const values = (wb: Workbook) => Array.from({ length: 800 }, (_, r) => code(wb.value(wb.sheets[0].id, r, 1)));
 
   it('shows the error in the formulas after the limit and calculates everything else, also after an edit and in the file', async () => {
-    const wb = heavy(3000), s = wb.sheets[0].id;
+    Object.assign(LIMITS, { reads: 2_000_000, formula: 0 });
+    const wb = heavy(800), s = wb.sheets[0].id;
     const limited = wb.engine.limitedCount;
     expect(limited).toBeGreaterThan(100);
-    expect(limited).toBeLessThan(2900);
+    expect(limited).toBeLessThan(750);
     const first = values(wb);
-    expect(first.slice(0, 3000 - limited).every((x) => x === 2000)).toBe(true);
-    expect(first.slice(3000 - limited).every((x) => x === '#NUM!')).toBe(true);
-    expect([v(wb, 'B3001'), v(wb, 'C1'), v(wb, 'C2'), v(wb, 'C3'), v(wb, 'C4')]).toEqual([1, 2001, '#NUM!', 'none', 20_000]);
+    expect(first.slice(0, 800 - limited).every((x) => x === 100)).toBe(true);
+    expect(first.slice(800 - limited).every((x) => x === '#NUM!')).toBe(true);
+    expect([v(wb, 'B801'), v(wb, 'C1'), v(wb, 'C2'), v(wb, 'C3'), v(wb, 'C4')]).toEqual([1, 101, '#NUM!', 'none', 1000]);
     expect(wb.value(s, 1, 2)).toBeInstanceOf(LimitError);
 
     // An edit elsewhere starts nothing. One in the data leads to the same formulas as opening the file again.
     wb.apply([{ t: 'cell', s, r: 0, c: 9, cell: { v: 1 } }]);
-    expect(wb.lastStats.evaluated).toBe(0);
+    expect(wb.lastStats?.evaluated).toBe(0);
     wb.apply([{ t: 'cell', s, r: 4, c: 1, cell: null }, { t: 'cell', s, r: 9, c: 0, cell: { v: 0 } }]);
     expect(values(wb)).toEqual(values(Workbook.fromJSON(wb.toJSON())));
 
@@ -166,13 +190,35 @@ describe('a workbook that is too expensive', () => {
     expect(pasteOps(wb, s, { r1: 1, c1: 2, r2: 1, c2: 2 }, clip, 'values')).toEqual([]);
     expect(pasteOps(wb, s, { r1: 5, c1: 5, r2: 5, c2: 5 }, clip, 'all')).toHaveLength(1);
     expect((await exportXLSX(wb)).report.lost.join()).toContain('not calculated');
-    expect((await importExport.exportFile(wb, 'csv')).report.lost.join()).toContain('not calculated');
+    expect((await files.exportWorkbook(wb, 'csv')).report.lost.join()).toContain('not calculated');
 
     // With fewer formulas everything is calculated again.
-    wb.apply(Array.from({ length: 2800 }, (_, i): Op => ({ t: 'cell', s, r: i + 100, c: 1, cell: null })));
-    expect([wb.engine.limitedCount, v(wb, 'B3000'), v(wb, 'C2')]).toEqual([0, 2000, 2001]);
-    expect((await importExport.exportFile(wb, 'csv')).report.lost.join()).not.toContain('not calculated');
-  }, 120_000);
+    wb.apply(Array.from({ length: 750 }, (_, i): Op => ({ t: 'cell', s, r: i + 10, c: 1, cell: null })));
+    expect([wb.engine.limitedCount, v(wb, 'B800'), v(wb, 'C2')]).toEqual([0, 99, 100]);
+    expect((await files.exportWorkbook(wb, 'csv')).report.lost.join()).not.toContain('not calculated');
+  });
+
+  it('calculates the first formulas when there are too many different ranges, also after an edit and in the file', () => {
+    LIMITS.links = 300;
+    const wb = book({ A1: 1, A2: 2, A3: 3, A50: 4, ...Object.fromEntries(Array.from({ length: 80 }, (_, i) => ['B' + (i + 1), `=SUM(A${i + 2}:A${200 + i * 3})`])), C1: '=COUNT(B1:B80)', C2: '=SUM(A1:A2)' }), s = wb.sheets[0].id;
+    const all = (w: Workbook) => Array.from({ length: 80 }, (_, r) => code(w.value(s, r, 1)));
+    const limited = wb.engine.limitedCount;
+    expect(limited).toBeGreaterThan(10);
+    expect(limited).toBeLessThan(75);
+    expect(all(wb).slice(0, 4)).toEqual([9, 7, 4, 4]);
+    expect(all(wb).filter((x) => x === '#NUM!')).toHaveLength(limited);
+    expect([v(wb, 'C1'), v(wb, 'C2')]).toEqual([80 - limited, 3]);
+    wb.apply([{ t: 'cell', s, r: 2, c: 1, cell: null }, { t: 'cell', s, r: 49, c: 0, cell: { v: 10 } }]);
+    expect(all(wb)).toEqual(all(Workbook.fromJSON(wb.toJSON())));
+    wb.apply(Array.from({ length: 70 }, (_, i): Op => ({ t: 'cell', s, r: i + 5, c: 1, cell: null })));
+    expect([wb.engine.limitedCount, v(wb, 'B80')]).toEqual([0, 0]);
+  });
+
+  it('keeps the results when there is no room for shared lists', () => {
+    LIMITS.shared = 0;
+    const wb = book({ A1: 3, A2: 1, A3: 3, ...Object.fromEntries(Array.from({ length: 9 }, (_, i) => ['B' + (i + 1), `=SUM(A$1:A${i + 1})+COUNTIF(A$1:A$9,3)*100+MEDIAN(A$1:A$9)`])) });
+    expect([v(wb, 'B1'), v(wb, 'B9')]).toEqual([206, 210]);
+  });
 
   it('still pastes other errors as values', () => {
     const wb = book({ A1: '=1/0' }), s = wb.sheets[0].id;

@@ -2,7 +2,7 @@
 import { roundDecimal, roundHalfAway } from '../format';
 import {
   def, alias, collectNumbers, err, isError, makeCriteria, numResult, toMatrix, toNumber, toScalar, flatten, compareScalars, withoutSubtotals,
-  RefValue, FUNCTIONS, FormulaError, LimitError, LIST_WORK, clampRef, criterionValues, ordered, compareRounded, totalsOf, type FnCtx, type Matrix, type Order, type Scalar, type Value,
+  RefValue, FUNCTIONS, FormulaError, LimitError, LIST_WORK, clampRef, criterionValues, ordered, hasWild, SEARCH_WORK, compareRounded, totalsOf, type FnCtx, type Matrix, type Order, type Scalar, type Value,
 } from './registry';
 import { textToNumber } from '../format';
 
@@ -242,7 +242,7 @@ function columnMatches(pairs: [Value, Value][], ctx: FnCtx, indexed = false): Ma
   }
   if (!at && indexed) return undefined;
   for (const { ref, crit } of columns) {
-    host.charge!((at?.length ?? h) * 2);
+    host.charge!((at?.length ?? h) * (typeof crit === 'string' && hasWild(crit) ? SEARCH_WORK : 2));
     const pred = makeCriteria(crit), cell = cellsOf(ref, ctx), found: number[] = [];
     if (at) {
       for (const i of at) if (pred(cell(i))) found.push(i);

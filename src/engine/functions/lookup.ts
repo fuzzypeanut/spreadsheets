@@ -3,7 +3,7 @@ import { tokenize } from '../parser';
 import { colToName, MAX_COLS, MAX_ROWS, quoteSheet } from '../types';
 import {
   def, err, isError, toMatrix, toNumber, toScalar, toText, toBool, compareScalars, wildcardToRegExp, clampRef, hasWild,
-  LimitError, LIST_WORK, RefValue, FUNCTIONS, type FnImpl, type FnCtx, type Matrix, type Scalar, type Value,
+  LimitError, LIST_WORK, SEARCH_WORK, SORT_WORK, RefValue, FUNCTIONS, type FnImpl, type FnCtx, type Matrix, type Scalar, type Value,
 } from './registry';
 
 const C = 'Lookup';
@@ -54,7 +54,7 @@ function columnVector(range: RefValue, ctx: FnCtx): Vector | null {
   const values = r2 < r.r1 ? [] : lists.column(r.c1, r.r1, r2);
   const at = (i: number) => (r.r1 + i > r2 ? null : values[r.r1 + i]);
   const ref = new RefValue(r.sheetId, r.r1, r.c1, r.r2, r.c1);
-  const vector: Vector = { length: r.rows, vertical: true, at, ref, charge: () => ctx.host.chargeRange!(ref) };
+  const vector: Vector = { length: r.rows, vertical: true, at, ref, charge: () => ctx.host.chargeRange!(ref, SEARCH_WORK) };
   if (ctx.host.shares!(range))
     vector.shared = (needle, eq, last) => {
       ctx.host.chargeRange!(range, LIST_WORK, true);
@@ -439,6 +439,7 @@ def(C, 'FILTER', 'FILTER(range, condition1, [condition2, ... or value_if_empty])
 
 def(C, 'SORT', 'SORT(range, [sort_column], [is_ascending], ...)', 'Sorts the rows of a range.', 1, Infinity, 'raw', (args, ctx) => {
   const m = toMatrix(args[0], ctx).map((r) => [...r]);
+  ctx.host.charge?.(m.length * SORT_WORK);
   // Excel's fourth argument, a boolean, sorts columns instead of rows.
   if (args.length === 4) {
     const byColumn = toScalar(args[3], ctx);
