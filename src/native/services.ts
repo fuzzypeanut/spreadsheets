@@ -310,9 +310,10 @@ export function hostedServices(request: Request, actor: string, organization:str
         const result:Revision={id:String(changed.revision),docId:id,label:'Revision '+changed.revision,author:'You',createdAt:Date.now()};
         return result;
       },
-      async restore(id,version) {
+      async restore(id,version,ready) {
         await change<Summary>(request,path(id)+'&operation=restore&version='+encodeURIComponent(version),'PUT',undefined,revisions.get(id));
         const saved=await loadWorkbook(request,path(id));
+        if (!ready()) return undefined;
         revisions.set(id,saved.revision);
         savedWorkbooks.set(id,saved.content);
         pending.delete(id);

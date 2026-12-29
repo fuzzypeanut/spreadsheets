@@ -70,7 +70,8 @@ export interface RevisionService {
   list(docId: string): Promise<Revision[]>;
   create(docId: string, snapshot: WorkbookJSON, label: string, author: string): Promise<Revision>;
   get(docId: string, revisionId: string): Promise<WorkbookJSON | null>;
-  restore?(docId: string, revisionId: string): Promise<WorkbookJSON>;
+  /** Nothing when `ready` refuses. The workbook that is open then stays the base of the next save. */
+  restore?(docId: string, revisionId: string, ready: () => boolean): Promise<WorkbookJSON | undefined>;
 }
 
 export type AccessLevel = 'owner' | 'editor' | 'commenter' | 'viewer';
