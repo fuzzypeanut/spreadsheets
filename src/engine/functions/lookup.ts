@@ -228,6 +228,7 @@ def(C, 'XLOOKUP', 'XLOOKUP(search_key, lookup_range, result_range, [missing_valu
         if (r.rows < vec.length && r.rows !== vec.length) return err('#VALUE!', 'Result range size does not match lookup range.');
         return new RefValue(r.sheetId, r.r1 + i, r.c1, r.r1 + i, r.c2);
       }
+      if (r.cols < vec.length) return err('#VALUE!', 'Result range size does not match lookup range.');
       return new RefValue(r.sheetId, r.r1, r.c1 + i, r.r2, r.c1 + i);
     }
     const m = toMatrix(ret, ctx);

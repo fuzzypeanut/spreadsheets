@@ -20,6 +20,20 @@
   let problem = $state('Could not open this workbook.');
   /** Set after a failed attempt to load. The editor keeps trying by itself. */
   let tryNow = $state<(() => void) | undefined>();
+  /** Set from a click on "Try again" until that attempt has failed. */
+  let trying = $state(false);
+  /** An attempt that the member asked for has failed. Without this, a quick refusal looks as if nothing had happened. */
+  let stillAway = $state(false);
+  const waiting = (now: () => void) => {
+    tryNow = now;
+    if (trying) stillAway = true;
+    trying = false;
+  };
+  const tryAgain = () => {
+    if (trying) return;
+    trying = true;
+    tryNow?.();
+  };
 
   $effect(() => {
     if (!services.native) document.documentElement.dataset.theme = app.theme;
@@ -36,7 +50,7 @@
     (async () => {
       try {
         // The page may have been reloaded because the service is away. Keep loading until it is back.
-        if (initialId) await untilAvailable(() => app.openDocument(initialId), () => mounted, now => { tryNow = now; });
+        if (initialId) await untilAvailable(() => app.openDocument(initialId), () => mounted, waiting);
         else if (example) await app.openExample(example);
         else if (m) await app.openDocument(m[1]);
         else {
@@ -74,8 +88,8 @@
 </script>
 
 {#if services.native && !ready}
-  <p role="status">{tryNow ? 'The workbook could not be loaded yet. Spreadsheets keeps trying.' : 'Loading workbook…'}</p>
-  {#if tryNow}<button onclick={tryNow}>Try again</button>{/if}
+  <p role="status">{trying || !tryNow ? 'Loading workbook…' : stillAway ? 'The workbook still could not be loaded. Spreadsheets keeps trying.' : 'The workbook could not be loaded yet. Spreadsheets keeps trying.'}</p>
+  {#if tryNow}<button class="retry" aria-disabled={trying} onclick={tryAgain}>Try again</button>{/if}
 {:else if services.native && !app.docId}
   <p role="alert">{problem}</p><button onclick={()=>services.returnToLibrary?.()}>Return to Spreadsheets</button>
 {:else}
@@ -112,6 +126,7 @@
 {/if}
 
 <style>
+  .retry[aria-disabled='true'] {opacity:.6;}
   .limited {margin:0;padding:6px 12px;background:var(--selected);}
   .app {
     display: flex;

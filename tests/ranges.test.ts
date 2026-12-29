@@ -156,6 +156,38 @@ describe('cycles through ranges', () => {
   });
 });
 
+describe('functions that read more than the range in the formula', () => {
+  const cells = { A1: 1, A2: 2, A3: 1, B1: 10, B2: 20, B3: 30, D1: 1, E1: 2, F1: 1, D2: 5, E2: 6, F2: 7 };
+  const check = (formulas: Record<string, string>, expected: Record<string, unknown>, edits: [string, number][], after: Record<string, unknown>) => {
+    const wb = book({ ...cells, ...formulas }), names = Object.keys(formulas), values = (w: Workbook) => Object.fromEntries(names.map((k) => [k, v(w, k)]));
+    expect(values(wb)).toEqual(expected);
+    for (const [k, x] of edits) set(wb, k, x);
+    expect(values(wb)).toEqual(after);
+    expect(values(Workbook.fromJSON(wb.toJSON()))).toEqual(after);
+  };
+  it('follow the cells below and beside a shorter sum range', () => {
+    check({ H1: '=SUMIF(A1:A3,1,B1)', H2: '=AVERAGEIF(A1:A3,1,B1)', H3: '=SUMIFS(B1,A1:A3,1)', H4: '=AVERAGEIFS(B1,A1:A3,1)', H5: '=MAXIFS(B1,A1:A3,1)', H6: '=MINIFS(B2,A2:A3,1)', H7: '=SUMIF(D1:F1,1,D2)', H8: '=SUMIF(A:A,1,B1)', H9: '=H1+1' },
+      { H1: 40, H2: 20, H3: 40, H4: 20, H5: 30, H6: 30, H7: 12, H8: 40, H9: 41 }, [['B3', 50], ['F2', 8]],
+      { H1: 60, H2: 30, H3: 60, H4: 30, H5: 50, H6: 50, H7: 13, H8: 60, H9: 61 });
+  });
+  it('follow them when the size is only known during the calculation', () => {
+    check({ H1: '=LET(x,B1,SUMIF(A1:A3,1,x))', H2: '=SUM(B1:INDEX(A1:C3,3,2))', H3: '=SUM(D1:INDEX(F1:F2,2))', H4: '=H1+H3' },
+      { H1: 40, H2: 60, H3: 22, H4: 62 }, [['B3', 50], ['E2', 16]], { H1: 60, H2: 80, H3: 32, H4: 92 });
+  });
+  it('follow a named cell, and refuse a short result range of XLOOKUP', () => {
+    const wb = book({ ...cells, H1: '=XLOOKUP(2,D1:F1,D2)', H2: '=XLOOKUP(2,D1:F1,D2:F2)' });
+    expect([v(wb, 'H1'), v(wb, 'H2')]).toEqual(['#VALUE!', 6]);
+    wb.apply([{ t: 'name', name: 'FIRST', def: { name: 'FIRST', sheetId: wb.sheets[0].id, rect: { r1: 0, c1: 1, r2: 0, c2: 1 } } }]);
+    set(wb, 'H3', '=SUMIF(A1:A3,1,FIRST)');
+    set(wb, 'B3', 50);
+    expect(v(wb, 'H3')).toBe(60);
+  });
+  it('report a cycle through the cells below', () => {
+    const wb = book({ ...cells, B2: '=SUMIF(A1:A3,2,B1)', B4: '=SUMIF(A1:A3,1,B1)' });
+    expect([v(wb, 'B2'), v(wb, 'B4')]).toEqual(['#REF!', 40]);
+  });
+});
+
 describe('whole columns', () => {
   it('end at the last used row, also when an array spills further after they were read', () => {
     const cells = { A1: 1, A2: 2, B1: '=COUNTIF(A:A,"<>1")', B2: '=XLOOKUP(2,A:A,D1:D3,"none")', B3: '=SUMPRODUCT((A:A=0)*1)', B4: '=COUNTIFS(A:A,"<>1",A:A,"<>2")', B5: '=COUNTIF(A:A,2)', B6: '=B1+1', F1: '=SEQUENCE(E1)', E1: 9, D1: 'a', D2: 'b', D3: 'c' };

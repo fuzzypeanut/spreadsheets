@@ -271,7 +271,9 @@ function matchedNumbers(target: Value, pairs: [Value, Value][], ctx: FnCtx): num
   const found = columnMatches(pairs, ctx);
   if (!found) return undefined;
   ctx.host.charge!(found.at.length);
-  const cell = cellsOf(new RefValue(target.sheetId, target.r1, target.c1, target.r1 + found.h - 1, target.c1), ctx);
+  const shaped = new RefValue(target.sheetId, target.r1, target.c1, target.r1 + found.h - 1, target.c1);
+  ctx.host.readsBeyond?.(shaped);
+  const cell = cellsOf(shaped, ctx);
   const out: number[] = [];
   for (const i of found.at) {
     let v = cell(i);
@@ -312,7 +314,9 @@ function countMatches(range: Value, criterion: Value, ctx: FnCtx): number | unde
 /** Resolve the sum range for SUMIF: same shape as the criteria range, anchored at its top-left. */
 function shapeLike(target: Value, h: number, w: number, ctx: FnCtx): Matrix {
   if (target instanceof RefValue) {
-    return toMatrix(new RefValue(target.sheetId, target.r1, target.c1, target.r1 + h - 1, target.c1 + w - 1), ctx);
+    const shaped = new RefValue(target.sheetId, target.r1, target.c1, target.r1 + h - 1, target.c1 + w - 1);
+    ctx.host.readsBeyond?.(shaped);
+    return toMatrix(shaped, ctx);
   }
   return toMatrix(target, ctx);
 }

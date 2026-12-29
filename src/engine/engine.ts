@@ -652,6 +652,16 @@ export class Engine implements EvalHost {
     const cols = own && own.c2 + 1 === area.cols ? area.nextCols : area.cols;
     return { rows: Math.max(b.rows, rows), cols: Math.max(b.cols, cols) };
   }
+  readsBeyond({ sheetId, r1, c1, r2, c2 }: RefValue) {
+    const c = this.current;
+    if (!c || this.volatile.has(c.id)) return;
+    const end = Math.min(r2, MAX_ROWS - 1), right = Math.min(c2, MAX_COLS - 1);
+    if (c.refs.some(({ st, rect }) => st.id === sheetId && rect.r1 <= r1 && rect.c1 <= c1 && rect.r2 >= end && rect.c2 >= right)) return;
+    // The size is only known now, for example through a name in LET. The formula is then followed like one with OFFSET.
+    this.volatile.add(c.id);
+    this.dynamic.add(c);
+    this.followed = true;
+  }
   readsEnd({ sheetId }: RefValue, down: boolean, right: boolean) {
     if (!this.current) return;
     // An array without a result could reach further than the used cells.
@@ -859,6 +869,12 @@ export class Engine implements EvalHost {
       for (const name of deps.names) {
         const n = this.src.getName(name);
         if (n) c.refs.push({ st: this.st(n.sheetId), rect: n.rect });
+      }
+      const area = (x: RefInfo | string) => (typeof x === 'string' ? this.resolveName(x) : resolveRef(x, ctx));
+      for (const { target, like } of deps.shaped) {
+        const t = area(target), l = area(like);
+        if (!(t instanceof RefValue) || !(l instanceof RefValue) || (t.rows >= l.rows && t.cols >= l.cols)) continue;
+        c.refs.push({ st: this.st(t.sheetId), rect: new RefValue(t.sheetId, t.r1, t.c1, Math.min(MAX_ROWS, t.r1 + l.rows) - 1, Math.min(MAX_COLS, t.c1 + l.cols) - 1) });
       }
       const need = this.missingLinks(c);
       if (need > FREE_LINKS && this.links + need > LIMITS.links) {
