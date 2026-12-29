@@ -123,8 +123,13 @@ sleep 2
 docker stats --no-stream --format '{{.MemUsage}}' "$project-spreadsheets" | awk '{ used=$1; sub(/MiB$/,"",used); exit !($1 ~ /MiB$/ && used+0 < 64) }' ||
     { docker stats --no-stream "$project-spreadsheets"; exit 1; }
 echo "PASS the service gives the memory of large requests back"
+database >/dev/null <<<"INSERT INTO workbook_upload (organization,actor,id,updated_at) SELECT 'org-first', gen_random_uuid(), gen_random_uuid(), now() - age
+    FROM unnest(ARRAY[interval '2 days', interval '1 hour']) age"
 docker restart "$project-spreadsheets" >/dev/null
 fixture persisted
+for _ in $(seq 10); do [[ $(database <<<"SELECT count(*) FROM workbook_upload WHERE updated_at < now() - interval '30 minutes'") == 1 ]] && break; sleep 1; done
+[[ $(database <<<"SELECT count(*) FROM workbook_upload WHERE updated_at < now() - interval '30 minutes'") == 1 ]]
+echo "PASS an upload that nobody finished is removed after a day"
 # A successful diagnosis writes one content-free receipt. Denials add none.
 compose exec -T postgres sh -ec 'export PGUSER=postgres PGPASSWORD="$(cat /run/fp/admin-password)"
     psql -X -v ON_ERROR_STOP=1 -d fp_spreadsheets -At' <<'SQL' | grep -Fx '1|1'
