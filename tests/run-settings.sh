@@ -58,45 +58,45 @@ for role in viewer commenter; do
         WHERE title='Shared' ON CONFLICT (organization, workbook_id, recipient) DO UPDATE SET role=excluded.role" | database >/dev/null
     script=content fixture readers "$role"
 done
-database <<<"BEGIN; LOCK TABLE workbook; SELECT pg_sleep(16); COMMIT" >/dev/null &
-lock=$!
-sleep 1
+# Locks the table until $1 requests wait for it, and for $2 more seconds. It returns when the lock is there.
+hold() {
+    database <<SQL &
+BEGIN;
+LOCK TABLE workbook;
+DO \$\$ BEGIN
+    FOR half_second IN 1..120 LOOP
+        PERFORM pg_stat_clear_snapshot();
+        EXIT WHEN (SELECT count(*) FROM pg_stat_activity WHERE datname=current_database() AND wait_event_type='Lock') >= $1;
+        PERFORM pg_sleep(0.5);
+    END LOOP;
+END \$\$;
+SELECT 'waiting ' || count(*) FROM pg_stat_activity WHERE datname=current_database() AND wait_event_type='Lock';
+DO \$\$ BEGIN PERFORM pg_sleep($2); END \$\$;
+COMMIT;
+SQL
+    lock=$!
+    until [[ $(database <<<"SELECT count(*) FROM pg_locks WHERE relation='workbook'::regclass AND mode='AccessExclusiveLock' AND granted") == 1 ]]; do sleep 0.3; done
+}
+# Longer than the service waits for a lock.
+hold 1 13 >/dev/null
 script=content fixture locked
 wait "$lock"
 echo "PASS a request that waits long for a lock is refused for now"
 # Clients leave while their statements wait for a lock, which then ends in an error. All connections must work afterwards.
 abandoned() {
-    database <<SQL &
-BEGIN;
-LOCK TABLE workbook;
-DO \$\$ BEGIN
-    FOR half_second IN 1..60 LOOP
-        PERFORM pg_stat_clear_snapshot();
-        EXIT WHEN (SELECT count(*) FROM pg_stat_activity WHERE datname=current_database() AND wait_event_type='Lock') >= 8;
-        PERFORM pg_sleep(0.5);
-    END LOOP;
-END \$\$;
-SELECT 'waiting ' || count(*) FROM pg_stat_activity WHERE datname=current_database() AND wait_event_type='Lock';
-DO \$\$ BEGIN PERFORM pg_sleep($1); END \$\$;
-COMMIT;
-SQL
-    local lock=$!
-    sleep 2
+    hold 8 "$1"
     script=content fixture abandoned
     wait "$lock"
 }
-# Longer than the service waits for a lock.
 abandoned 12 | grep -Fx 'waiting 8'
 sleep 2
 abandoned 0 | grep -Fx 'waiting 8'
 echo "PASS all database connections work again after requests that nobody waited for"
 # The database stops while a request waits in it, and goes on later.
-database <<<"BEGIN; LOCK TABLE workbook; SELECT pg_sleep(8); COMMIT" >/dev/null &
-lock=$!
-sleep 1
+hold 1 8 >/dev/null
 script=content fixture stopped &
 stopped=$!
-sleep 4
+until [[ $(database <<<"SELECT count(*) FROM pg_stat_activity WHERE datname=current_database() AND wait_event_type='Lock'") == 1 ]]; do sleep 0.3; done
 docker pause "$project-postgres-1" >/dev/null
 ended=0
 wait "$stopped" || ended=$?
@@ -139,6 +139,9 @@ sleep 2
 docker stats --no-stream --format '{{.MemUsage}}' "$project-spreadsheets" | awk '{ used=$1; sub(/MiB$/,"",used); exit !($1 ~ /MiB$/ && used+0 < 64) }' ||
     { docker stats --no-stream "$project-spreadsheets"; exit 1; }
 echo "PASS the service gives the memory of large requests back"
+# PostgreSQL serves all applications. When one of its processes runs out of memory, it ends the connections of all of them.
+! docker logs "$project-postgres-1" 2>&1 | grep 'terminated by signal' || exit 1
+echo "PASS PostgreSQL has enough memory for large contents saved at the same time"
 database >/dev/null <<<"INSERT INTO workbook_upload (organization,actor,id,updated_at) SELECT 'org-first', gen_random_uuid(), gen_random_uuid(), now() - age
     FROM unnest(ARRAY[interval '2 days', interval '1 hour']) age"
 docker restart "$project-spreadsheets" >/dev/null

@@ -294,6 +294,22 @@ pub static WORK: Budget = Budget::new(176 * MIB);
 /// Answers with stored content, until the client has taken them. A request that needs both reserves here before `WORK`.
 pub static ANSWERS: Budget = Budget::new(64 * MIB);
 
+/// PostgreSQL takes up to about 90 times the length of a dense JSON text to build its value. One server has the databases of
+/// all applications, and all of them stop when it runs out of memory. So a service lets it build one large value at a time.
+static TURN: Semaphore = Semaphore::const_new(1);
+/// Smaller values can be built on all connections at once.
+const SMALL: usize = 256 * 1024;
+
+/// A request that stores a value of this length takes its turn after its memory and before its database connection, and
+/// keeps it until its transaction has ended.
+pub async fn turn(bytes: usize) -> Result<Option<SemaphorePermit<'static>>, Unavailable> {
+    if bytes <= SMALL { return Ok(None); }
+    match tokio::time::timeout(Duration::from_secs(10), TURN.acquire()).await {
+        Ok(Ok(turn)) => Ok(Some(turn)),
+        _ => Err(Unavailable::Busy),
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Unavailable { Busy, TooLarge }
 
@@ -666,6 +682,17 @@ mod tests {
         drop(body);
         assert_eq!((SENT.free.available_permits(), SENT.waiting.load(Ordering::Relaxed)), (200, 0));
         assert!(SENT.members.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn one_large_value_is_stored_at_a_time() {
+        let soon = Duration::from_millis(50);
+        let first = turn(SMALL + 1).await.ok().unwrap();
+        assert!(first.is_some());
+        assert!(turn(SMALL).await.ok().unwrap().is_none());
+        assert!(tokio::time::timeout(soon, turn(SMALL + 1)).await.is_err());
+        drop(first);
+        assert!(tokio::time::timeout(soon, turn(SMALL + 1)).await.is_ok_and(|turn| turn.is_ok()));
     }
 
     #[test]

@@ -133,6 +133,7 @@ pub(super) async fn workbooks(
         Some(id) if loads => Some(reading::reserve(&app,&who,id,None,bytes.len()).await?),
         _ => None,
     };
+    let _turn = match &room { Some(room) => room.turn().await?, None => None };
     let request = unique_header(&headers, "idempotency-key").and_then(|x| Uuid::parse_str(x).ok()).ok_or(INVALID)?;
     let mut digest = Sha256::new();
     digest.update(serde_json::to_vec(&json!([action, selected.id, selected.version, expected])).map_err(|_| INVALID)?);

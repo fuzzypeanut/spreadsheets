@@ -16,12 +16,12 @@ pub(super) const MAX_STORED: i32 = 40 * 1024 * 1024;
 pub(super) fn memory(content: usize) -> usize { content * 3 + book::cells_of(content) + 64 * 1024 }
 
 /// Memory for the content that one request works on.
-pub(super) struct Room { _permit: Permit, bytes: usize }
+pub(super) struct Room { _permit: Permit, bytes: usize, content: usize }
 
 /// For content that comes with the request. Must run before the request takes a database connection.
 pub(super) async fn room(who: &Claims, content: usize) -> Result<Room,Fault> {
     let bytes = memory(content).min(WORK.total());
-    Ok(Room {_permit:WORK.reserve(Some(who.sub),bytes).await?,bytes})
+    Ok(Room {_permit:WORK.reserve(Some(who.sub),bytes).await?,bytes,content})
 }
 
 /// For a stored workbook, or one of its earlier versions, together with `more` bytes of changes.
@@ -33,6 +33,9 @@ pub(super) async fn reserve(app: &App, who: &Claims, id: Uuid, version: Option<i
 }
 
 impl Room {
+    /// For a request that stores the content. It keeps the turn until its transaction has ended.
+    pub(super) async fn turn(&self) -> Result<Option<tokio::sync::SemaphorePermit<'static>>,Fault> { Ok(json::turn(self.content).await?) }
+
     /// The workbook is locked now. It may have grown since the memory was reserved.
     pub(super) async fn fits(&self, db: &mut PgConnection, who: &Claims, id: Uuid, version: Option<i64>, more: usize) -> Result<(),Fault> {
         let needed = memory(size(db,who,id,version).await? + more).min(WORK.total());

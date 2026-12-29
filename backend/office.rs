@@ -66,7 +66,8 @@ impl office::Provider for App {
         -> Result<office::Resource,office::Fault>
     {
         // At most two transfers run at once, so the others still get a database connection while this one waits.
-        let _room = reading::room(who,source.map_or(4096,<[u8]>::len)).await?;
+        let room = reading::room(who,source.map_or(4096,<[u8]>::len)).await?;
+        let _turn = room.turn().await?;
         let empty = if source.is_some() { String::new() } else {
             json!({"format":"fuzzypeanut-sheets","version":1,"title":title,"names":[],"sheets":[{
                 "id":format!("s_{}",Uuid::new_v4().simple()),"name":"Sheet1","cells":[],"meta":{

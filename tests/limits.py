@@ -4,6 +4,7 @@ from concurrent.futures import ThreadPoolExecutor
 import json
 import ssl
 import sys
+import time
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 from uuid import uuid4
@@ -33,9 +34,14 @@ def send(path, body=None, method="GET", who=actor, revision=None):
 def together(count, call):
     """Every call ends with an answer: either the result or a refusal that asks to try again."""
     with ThreadPoolExecutor(count) as pool:
-        answers = [task.result() for task in [pool.submit(call, number) for number in range(count)]]
+        def timed(number):
+            started = time.monotonic()
+            return call(number), round(time.monotonic() - started, 1)
+        ended = list(pool.map(timed, range(count)))
+    # The time tells who refused: Authorization after about 1.3 seconds, the memory after 2, the limit for a request after 60.
+    print("  ", " ".join(f"{answer[0]}:{seconds}s" for answer, seconds in ended), flush=True)
+    answers = [answer for answer, _ in ended]
     statuses = [status for status, _ in answers]
-    print("  ", statuses, flush=True)
     assert set(statuses) <= {200, 201, 400, 412, 413, 503}, statuses
     return answers
 
@@ -86,7 +92,8 @@ def dense():
     for count in (1, 4):
         for operation in ("", "?operation=validate"):
             answers = together(count, lambda number: send("workbooks" + operation, filled(LARGEST), "POST", (actor, other)[number % 2]))
-            assert not {200, 201} & {status for status, _ in answers}
+            # There is memory to read all of them, so none is refused for now.
+            assert {status for status, _ in answers} == {400}
     ready()
     print("PASS bodies with very many small values are refused and the service stays available", flush=True)
 
