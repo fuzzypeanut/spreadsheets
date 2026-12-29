@@ -229,7 +229,7 @@ export class App {
       onAccess: (role)=>{
         if (role) {
           this.access=role;
-          if (this.readOnly) {this.localDraft?.close();this.localDraft=undefined;this.recoveredDraft=undefined;}
+          if (this.readOnly) {if (this.panel==='history') this.panel=null; this.localDraft?.close();this.localDraft=undefined;this.recoveredDraft=undefined;}
           else if (!this.localDraft) this.startDraft(id);
           return;
         }
@@ -375,8 +375,11 @@ export class App {
   }
 
   async discardDraft() {
-    await this.recoveredDraft?.discard();
+    const draft=this.recoveredDraft;
+    if (!draft) return;
     this.recoveredDraft=undefined;
+    try { await draft.discard(); }
+    catch { this.recoveredDraft=draft; return; }
     await this.nextDraft();
   }
 
@@ -390,7 +393,12 @@ export class App {
     this.setWorkbook(Workbook.fromJSON(draft.content));
     this.scheduleSave();
     await this.flushSave();
-    if (this.saving==='saved') await this.discardDraft();
+    if (this.saving!=='saved') return;
+    // The offer can have changed while this one was being saved.
+    await draft.discard();
+    if (this.recoveredDraft!==draft) return;
+    this.recoveredDraft=undefined;
+    await this.nextDraft();
   }
 
   downloadDraft() {
@@ -423,7 +431,19 @@ export class App {
       await this.flushSave();
       if (this.saving !== 'saved') return;
       try {
-        const restored = await this.services.revisions.restore(this.docId, rev.id);
+        const generation = this.editGeneration;
+        // The text of an open cell editor is an edit too. If its cell refuses it, the member decides about it first.
+        const restored = await this.services.revisions.restore(this.docId, rev.id, () => this.commitEdit('none'));
+        if (!restored) {
+          this.notify('The version was restored. Correct or cancel the text in the open cell to see it.', 'error');
+          return;
+        }
+        if (generation !== this.editGeneration) {
+          // An edit made in the meantime is not part of the restored version. It stays in its draft and is offered.
+          this.localDraft?.close();
+          this.localDraft = undefined;
+          this.startDraft(this.docId);
+        }
         this.setWorkbook(Workbook.fromJSON(restored));
         this.notify('Version restored as a new revision');
       } catch {

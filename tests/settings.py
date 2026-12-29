@@ -66,9 +66,9 @@ def token(org, who, **extra):
     now = int(time.time())
     header = encoded(b'{"alg":"EdDSA","typ":"JWT"}')
     claims = encoded(json.dumps(dict(iss="fixture-issuer", aud="fp.authorization", sub=who, scope="authorization:check",
-        iat=now, nbf=now, exp=now+5, jti=str(uuid4()), organization_id=org, action=action,
+        jti=str(uuid4()), organization_id=org, action=action,
         resource_owner="org.fuzzypeanut.spreadsheets",resource_type="platform.route",resource_id="personal",
-        capability_version="1.0.0", **extra)).encode())
+        capability_version="1.0.0", **{**dict(iat=now, nbf=now, exp=now+5), **extra})).encode())
     payload = f"{header}.{claims}"
     from tempfile import NamedTemporaryFile
     with NamedTemporaryFile(dir=root) as message:
@@ -77,11 +77,11 @@ def token(org, who, **extra):
         signed = run("openssl","pkeyutl","-sign","-rawin","-inkey","issuer.pem","-in",message.name)
     return payload + "." + encoded(signed)
 
-def request(path="settings/personal", fields=None, who=actor, expected=200, admin=False, org="org-first", method=None, revision=None, key=None):
+def request(path="settings/personal", fields=None, who=actor, expected=200, admin=False, org="org-first", method=None, revision=None, key=None, timeout=60, proof={}):
     method = method or ("GET" if fields is None else "PUT")
     tls = ssl.create_default_context(cafile=root/"ca.crt")
     tls.load_cert_chain(root/"tls.crt",root/"tls.key")
-    headers = {"Authorization":"Bearer "+token(org, who, **({"delegated_by":"admin-gateway"} if admin else {})),"Content-Type":"application/json"}
+    headers = {"Authorization":"Bearer "+token(org, who, **({"delegated_by":"admin-gateway"} if admin else {}), **proof),"Content-Type":"application/json"}
     if method != "GET":
         headers["Idempotency-Key"] = key or str(uuid4())
     if revision is not None:
@@ -89,7 +89,7 @@ def request(path="settings/personal", fields=None, who=actor, expected=200, admi
     target = url.rsplit("/",1)[0] + "/" + path
     try:
         answer = urlopen(Request(target, method=method, headers=headers,
-                                 data=json.dumps(fields,separators=(",",":")).encode() if fields else None), context=tls, timeout=5)
+                                 data=json.dumps(fields,separators=(",",":")).encode() if fields else None), context=tls, timeout=timeout)
     except HTTPError as error:
         answer = error
     with answer:
@@ -128,6 +128,10 @@ def settings():
     request(fields=dict(requestId=str(uuid4()),revision=1,values={key:False}),expected=400)
     assert request(who=other)["values"] == {}
     request(org="org-second",expected=403)
+    # A proof that is not valid for Authorization says nothing about the member.
+    now = int(time.time())
+    for proof in (dict(exp=now-1), dict(iat=now+30, nbf=now+30, exp=now+35)):
+        assert request(proof=proof, expected=503)["code"] == "SPREADSHEETS_UNAVAILABLE"
     report = "settings/diagnosis/" + actor
     request(report,expected=403)
     request(report,admin=True,who=other,expected=403)

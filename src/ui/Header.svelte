@@ -90,7 +90,7 @@
     {#each app.peers.slice(0, 4) as p}
       <span class="peer" style="background:{p.user.color ?? '#9334e6'}" title="{p.user.name} is viewing">{p.user.name.slice(0, 1)}</span>
     {/each}
-    <button class="icon" title="Version history" aria-label="Version history" onclick={() => (app.panel = app.panel === 'history' ? null : 'history')}><Icon path={history} size={22} /></button>
+    {#if !app.readOnly}<button class="icon" title="Version history" aria-label="Version history" onclick={() => (app.panel = app.panel === 'history' ? null : 'history')}><Icon path={history} size={22} /></button>{/if}
     <button class="icon" title="Comments" aria-label="Comments" onclick={() => (app.panel = app.panel === 'comments' ? null : 'comments')}><Icon path={comments} size={22} /></button>
     {#if !app.services.native || app.services.theme}<button class="icon" title={app.theme === 'dark' ? 'Light theme' : 'Dark theme'} aria-label="Toggle theme" data-testid="theme-toggle" onclick={() => app.setTheme(app.theme === 'dark' ? 'light' : 'dark')}>
       <Icon path={app.theme === 'dark' ? sun : moon} size={22} />

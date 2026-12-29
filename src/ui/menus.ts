@@ -57,7 +57,7 @@ export function buildMenus(app: App): { label: string; items: () => MenuItem[] }
         },
         sep,
         { label: 'Rename', disabled: ro, action: () => (app.dialog = { kind: 'prompt', title: 'Rename spreadsheet', label: 'Name', value: app.wb.title, ok: (v) => app.rename(v) }) },
-        { label: 'Version history', action: () => (app.panel = 'history') },
+        { label: 'Version history', disabled: ro, action: () => (app.panel = 'history') },
       ],
     },
     {

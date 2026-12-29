@@ -76,8 +76,12 @@ async function editor() {
             const saved = window.writes.at(-1)?.values ?? {};
             return {revision:window.writes.length, values:saved};
           }
-          if (path.startsWith('/workbooks?')) return {id, revision:1, title:'Existing', content, role:'owner',
-            starred:false, preview:[], updatedAt:'2026-01-01T00:00:00Z', items:[], entries:[]};
+          if (path.includes('history=true')) {
+            const entry = revision => ({revision, changedAt:'2026-01-01T00:00:00Z', actor:'one'});
+            return path.includes('before=8') ? {items:[entry(1)], before:null, paused:true} : {items:[9, 8].map(entry), before:8, paused:!!window.crowded};
+          }
+          if (path.startsWith('/workbooks?')) return {id, revision:1, title:'Existing', content, role:window.role ?? 'owner',
+            starred:false, preview:[], updatedAt:'2026-01-01T00:00:00Z', items:[], entries:[], peers:[], edits:[]};
           return {items:[], entries:[]};
         },
       });
@@ -116,6 +120,28 @@ async function editor() {
   assert.ok(notice && notice.y >= 0 && notice.y + notice.height <= 800, 'The warning is outside the window: ' + JSON.stringify(notice));
   if (process.env.FP_TEST_SCREENSHOT) await page.screenshot({path:process.env.FP_TEST_SCREENSHOT});
   await draftOnClose(page);
+  // Members who may not edit do not get the version history, also when the role changes while the panel is open.
+  const history = page.getByRole('button', {name:'Version history'});
+  await history.click();
+  const versions = page.getByRole('complementary', {name:'Version history'});
+  await versions.getByText('Revision 8').waitFor();
+  assert.equal(await versions.getByText(/not always kept/).count(), 0);
+  await page.evaluate(() => { window.crowded = true; });
+  await history.click();
+  await history.click();
+  await versions.getByRole('status').getByText(/version before a large change is not always kept/).waitFor();
+  await versions.getByRole('button', {name:'Show older versions'}).click();
+  await versions.getByText('Revision 1').waitFor();
+  assert.deepEqual(await versions.getByText(/^Revision /).allTextContents(), ['Revision 9', 'Revision 8', 'Revision 1']);
+  assert.equal(await versions.getByRole('button', {name:'Show older versions'}).count(), 0);
+  console.log('PASS the version history shows older pages, and says when it has no space before large changes');
+  await page.evaluate(() => { window.role = 'viewer'; });
+  await page.getByRole('complementary', {name:'Version history'}).waitFor({state:'detached'});
+  assert.equal(await history.count(), 0);
+  await page.evaluate(() => { window.role = 'editor'; });
+  await history.waitFor();
+  await page.evaluate(() => { window.role = undefined; });
+  console.log('PASS only the owner and editors get the version history');
   console.log('PASS workspace theme, saved choice, return to the workspace theme and a visible offline warning in the editor');
 }
 // The Shell unmounts the editor before it reloads the page. The newest edit must be in the draft when that is done,
@@ -153,6 +179,74 @@ async function draftOnClose(page) {
   const draft = await readFile(await download.path(), 'utf8');
   for (const cell of [/"v":42/, /"v":77/]) assert.match(draft, cell);
   console.log('PASS an edit made just before the editor closes is in the local draft, with the text of an open cell editor');
+}
+// A page that is still open writes on in its draft. Another page of the same member does not offer that draft, and where
+// the browser cannot tell that the page is open, restoring what was offered keeps the newer edits.
+async function draftOfOpenPage() {
+  const first = await open();
+  const second = await first.context().newPage();
+  await second.route('https://fixture.test/**', route => route.request().url().endsWith('main.js')
+    ? route.fulfill({path:'/dist/main.js',contentType:'text/javascript'})
+    : route.fulfill({contentType:'text/html',body:'<main></main>'}));
+  await second.goto('https://fixture.test/');
+  const start = (page, down) => page.evaluate(async down => {
+    window.down = down;
+    await window.instance?.unmount();
+    const {mount} = await import('/main.js');
+    const id = '6f0c1c52-7f0e-4a53-9d0c-0f6f4f1d2b11';
+    window.instance = await mount(document.querySelector('main'), {
+      organization:'example', location:'/workbook/' + id, user:{actorId:'one'}, navigate:()=>true,
+      async request(path, options) {
+        if (path.startsWith('/settings/')) return {revision:0, values:{}};
+        if (window.down && options?.method === 'PUT') throw Object.assign(new Error('unavailable'), {status:503});
+        const content = {format:'fuzzypeanut-sheets', version:1, title:'Existing', names:[], sheets:[{id:'sheet', name:'Ledger', cells:[],
+          meta:{merges:[], condFormats:[], validations:[], charts:[], comments:[], rowSizes:[], colSizes:[], hiddenRows:[], hiddenCols:[],
+            gridlines:true, dims:{rows:100, cols:10}, frozen:{rows:0, cols:0}}}]};
+        return {id, revision:1, title:'Existing', content, role:'owner', key:'A'.repeat(43), items:[], entries:[], peers:[], edits:[]};
+      },
+    });
+  }, down);
+  const written = () => second.evaluate(async () => {
+    const db = await new Promise(done => { indexedDB.open('fp.spreadsheets.encrypted-drafts', 1).onsuccess = event => done(event.target.result); });
+    const all = db.transaction('drafts').objectStore('drafts').getAll();
+    await new Promise(done => { all.onsuccess = done; });
+    db.close();
+    return all.result.map(entry => entry.iv.join()).join(' ');
+  });
+  const changed = async before => {
+    for (let tries = 0; tries < 50; tries++) {
+      const now = await written();
+      if (now && now !== before) return now;
+      await first.waitForTimeout(100);
+    }
+    throw new Error('the draft was not written');
+  };
+  await start(first, true);
+  const grid = await first.getByTestId('grid-canvas').boundingBox();
+  await first.mouse.click(grid.x + 96, grid.y + 34);
+  await first.keyboard.type('42');
+  await first.keyboard.press('Enter');
+  const offered = await changed('');
+  const restore = second.getByRole('button', {name:'Restore draft'});
+  await start(second, false);
+  await second.getByTestId('grid-canvas').waitFor();
+  await second.waitForTimeout(1500);
+  assert.equal(await restore.count(), 0, 'a page offers the draft of another page that is still open');
+  await second.evaluate(() => Object.defineProperty(navigator, 'locks', {value:undefined}));
+  await start(second, false);
+  await restore.waitFor();
+  await first.keyboard.type('77');
+  await first.keyboard.press('Enter');
+  const newer = await changed(offered);
+  await restore.click();
+  await second.waitForTimeout(3000);
+  assert.ok((await written()).includes(newer), 'restoring an older draft deleted the newer edits of a page that is still open');
+  const [download] = await Promise.all([second.waitForEvent('download'), second.getByRole('button', {name:'Download draft'}).click()]);
+  assert.match(await readFile(await download.path(), 'utf8'), /"v":77/);
+  await second.getByRole('button', {name:'Discard draft'}).click();
+  await second.getByRole('button', {name:'Discard draft'}).waitFor({state:'detached'});
+  assert.equal(await written(), '', 'the member discarded the draft, and it is still there');
+  console.log('PASS the draft of an open page is not offered, restoring an older draft keeps newer edits, and a discarded draft is gone');
 }
 // A stored workbook that cannot be read ends with a message. No blank workbook takes its place, and nothing is written.
 async function malformed() {
@@ -236,6 +330,7 @@ try {
   await mount(second, true, 'two');
   assert.notEqual(await read(second), "dark");
   await editor();
+  await draftOfOpenPage();
   await malformed();
   await unavailable();
   console.log('PASS migration once, cross-browser preferences, offline warning and cache isolation');

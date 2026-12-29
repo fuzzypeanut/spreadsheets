@@ -131,7 +131,7 @@
           {"name":"version","in":"query","schema":{"type":"integer","minimum":1}},
           {"name":"before","in":"query","schema":{"type":"integer","minimum":1}}
         ],
-        "responses":{"200":{"description":"Owned workbook data, listing or revision history"},"404":{"description":"Workbook unavailable in the current scope"}}
+        "responses":{"200":{"description":"Owned workbook data, listing or revision history"},"403":{"description":"Only the owner and editors may read the history and earlier revisions"},"404":{"description":"Workbook unavailable in the current scope"}}
       },
       "post":{
         "summary":"Create, duplicate, validate, or post a workbook discussion change",

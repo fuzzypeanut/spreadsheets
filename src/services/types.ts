@@ -67,10 +67,16 @@ export interface Revision {
 
 /** Named snapshots of a document. */
 export interface RevisionService {
-  list(docId: string): Promise<Revision[]>;
+  /** Whether the document listed last has no space for a version from before a large change. */
+  paused?: boolean;
+  /** Whether the document listed last has versions before the listed ones. */
+  more?: boolean;
+  /** The newest versions, or the next ones before the version `before`. */
+  list(docId: string, before?: string): Promise<Revision[]>;
   create(docId: string, snapshot: WorkbookJSON, label: string, author: string): Promise<Revision>;
   get(docId: string, revisionId: string): Promise<WorkbookJSON | null>;
-  restore?(docId: string, revisionId: string): Promise<WorkbookJSON>;
+  /** Nothing when `ready` refuses. The workbook that is open then stays the base of the next save. */
+  restore?(docId: string, revisionId: string, ready: () => boolean): Promise<WorkbookJSON | undefined>;
 }
 
 export type AccessLevel = 'owner' | 'editor' | 'commenter' | 'viewer';

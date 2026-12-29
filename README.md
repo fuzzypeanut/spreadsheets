@@ -136,6 +136,28 @@ Copies are exported only in the native `.json` format (`application/json`), up t
 
 Pull requests use the platform revision in `compat/suite.json`. Weekly and manually dispatched CI test the same application against the newest platform `v*` tag's contracts and deployment fixtures (main until the first tag). The SDK and design system stay pinned. These checks do not authorize a release or change the suite manifest.
 
+## Access and earlier versions
+
+Viewers and commenters read only the present workbook. The version history, earlier versions, the content of earlier edits and the discussions of removed sheets are for the owner and editors, because they can hold content that was removed before the workbook was shared. A large workbook is read in parts of one revision, which the service keeps for that member for ten minutes.
+
+Every accepted edit is stored at once, with its change only. After 16 edits, or sooner when they are large, the service stores the whole workbook again. The version history keeps such a whole workbook, with the up to 16 edits that follow it,
+
+- after an interval of five minutes, an hour from 64 MiB of such copies and a day from 256 MiB,
+- when the workbook has new work of another member: after a minute, or at once when 1000 or more cells were replaced since the last copy,
+- always before a large change: a restore, a whole save, a removed sheet with content, or an edit that replaces 1000 cells.
+
+Each of the three kinds has its own share for each workbook: 1 GiB, or a quarter of what all copies of the owner's workbooks have left of 20 GiB, and always at least 64 MiB. When a share is full, the oldest copy gives way to the new one. Copies from before large changes stay for 30 days. If they fill their share earlier, the history panel says so, and copies at intervals go on. Beside the history, the newest 16 MiB of edits stay for editors that were away. Sizes are those that PostgreSQL stores, after compression.
+
+A member can store workbooks of 10 GiB, not counting copies. A server administrator changes this in the setting "Workbook space of each member". At the limit, workbooks can still be read, edited and deleted, but no new ones stored. Deleted workbooks count, because their content stays in the database: deleting does not free space.
+
+## Memory
+
+The service stays within the 384 MiB of its manifest. It checks a workbook while it reads the text and builds no general JSON tree. Before a request loads content, it reserves memory from budgets that all requests share (`backend/json.rs`, the same file as in Documents and Presentations). One member gets at most half of a budget. A request that gets no memory within two seconds is refused with 503 and can be tried again. A new workbook, or a change that makes one larger, is refused with `WORKBOOK_DENSE` when PostgreSQL would need more than about 1.2 GB to build its JSON value (`MAX_WORK` in `backend/book.rs`). 450,000 cells with a value and a style of two attributes each fit. A workbook that is already stored above this opens, exports and can become smaller. `tests/limits.py`, which `tests/run-settings.sh` runs, sends the largest accepted requests one by one and at the same time.
+
 ## Settings
 
 The hosted editor keeps each member's theme on the server ([PRD 0071](prds/Done/0071-spreadsheets-settings.md)). Without a choice, or with **View > Theme > Match workspace**, the editor follows the workspace theme. After building the images, `tests/run-settings.sh` checks the settings service against PostgreSQL and Authorization, and `tests/settings-browser.mjs` checks migration and offline use in Chromium. The commands are in `.github/workflows/ci.yml`.
+
+## Deleting an organization's data
+
+An uninstall keeps the data. [maintenance/README.md](maintenance/README.md) describes the operation that deletes one organization's data, for the platform's purge. `bash tests/purge.sh` checks it against every migration, and fails when a migration adds a table that the operation does not know.
