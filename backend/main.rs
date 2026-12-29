@@ -136,7 +136,8 @@ async fn checked_actor(app: &App, headers: &HeaderMap) -> Result<Claims, Fault> 
     // The Authorization authority validates the signature and exact claims of this same proof.
     match app.authorization.authorization(ACTION, &resource, token).await {
         Ok(true) => Ok(claims),
-        Ok(false) | Err(fuzzypeanut_sdk::Error::Api { status: 401 | 403, .. }) => Err(DENIED),
+        // 401 is about the proof and not about the member: it was too old, or Authorization does not follow its key or clock yet.
+        Ok(false) | Err(fuzzypeanut_sdk::Error::Api { status: 403, .. }) => Err(DENIED),
         Err(_) => Err(UNAVAILABLE),
     }
 }

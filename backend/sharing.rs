@@ -27,7 +27,7 @@ async fn directory(app: &App, who: &Claims, id: Uuid, operation: Value) -> Resul
     app.authorization.request(Method::POST, "/api/v1/authorization/sharing-directory", &proof, Some(&body), None)
         .await.map_err(|error| match error {
             fuzzypeanut_sdk::Error::Api { status:400, .. } => INVALID,
-            fuzzypeanut_sdk::Error::Api { status:401 | 403, .. } => DENIED,
+            fuzzypeanut_sdk::Error::Api { status:403, .. } => DENIED,
             _ => UNAVAILABLE,
         })
 }
@@ -81,7 +81,7 @@ async fn match_groups(app: &App, who: &Claims, candidates: &[String]) -> Result<
         let decision: GroupDecision = app.authorization.request(
             Method::POST, "/api/v1/authorization/group-membership/check", &who.delegation, Some(&check), None,
         ).await.map_err(|error| match error {
-            fuzzypeanut_sdk::Error::Api {status: 401 | 403, ..} => DENIED,
+            fuzzypeanut_sdk::Error::Api {status: 403, ..} => DENIED,
             _ => UNAVAILABLE,
         })?;
         if decision.policy_revision <= 0 ||
