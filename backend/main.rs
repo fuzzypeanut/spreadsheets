@@ -76,6 +76,7 @@ const FULL: Fault = Fault(StatusCode::PAYLOAD_TOO_LARGE, "STORAGE_LIMIT", "The s
 const REPLAY: Fault = Fault(StatusCode::CONFLICT, "REQUEST_CONFLICT", "This request identifier was already used.");
 
 const LIMIT: Fault = Fault(StatusCode::PAYLOAD_TOO_LARGE, "WORKBOOK_LIMIT", "This workbook exceeds the current storage limit.");
+const DENSE: Fault = Fault(StatusCode::PAYLOAD_TOO_LARGE, "WORKBOOK_DENSE", "This workbook has too many cells with formats or other details to be stored. Remove some, or divide it into several workbooks.");
 
 impl IntoResponse for Fault {
     fn into_response(self) -> Response {

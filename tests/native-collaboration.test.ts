@@ -132,6 +132,7 @@ describe('the limit of the stored workbooks',()=>{
     const refusal=(code:string)=>hostedServices((async()=>{throw Object.assign(new Error('Refused.'),{status:413,code});}) as Request,'me','household',()=>true);
     const doc=Workbook.blank().toJSON();
     await expect(refusal('STORAGE_LIMIT').createWorkbook!(doc)).rejects.toThrow(/space for your workbooks is full.*Deleting workbooks does not free space.*administrator/);
+    await expect(refusal('WORKBOOK_DENSE').createWorkbook!(doc)).rejects.toThrow(/too many cells with formats.*divide it/);
     await expect(refusal('WORKBOOK_LIMIT').createWorkbook!(doc)).rejects.toThrow('Refused.');
   });
 });

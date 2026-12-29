@@ -150,7 +150,41 @@ def mixed():
     print("PASS many large requests at the same time leave the service available", flush=True)
 
 
-STEPS = dict(numbers=numbers, dense=dense, dense_import=dense_import, imported=imported, opened=opened, edited=edited, mixed=mixed)
+def refused(path, method, body=None, revision=None):
+    status, answer = send(path, body, method, revision=revision)
+    assert (status, answer["code"]) == (413, "WORKBOOK_DENSE"), (status, answer)
+
+
+def heavy(objects):
+    """A workbook of a few MiB for which the database needs very much memory."""
+    text = json.dumps(workbook([[0, 0, dict(v=1, s=dict(x=[]))]], "Dense"), separators=(",", ":"))
+    return text.replace('"x":[]', '"x":[%s0]' % ('{"a":1},' * objects)).encode()
+
+
+def crowded():
+    path, _ = upload(heavy(1_990_000))
+    refused(path, "POST")
+    status, book = send("workbooks", b'{"title":"Dense","content":%s}' % heavy(1), "POST")
+    assert status == 201, book
+    write("dense", book["id"])
+    print("PASS a workbook that takes too much memory in the database is refused", flush=True)
+
+
+def outgrown():
+    """The caller made the stored workbook larger than the limit, as one from an earlier release can be."""
+    path = "workbooks?id=" + (root/"dense").read_text()
+    edit = lambda column, cell: json.dumps(dict(cells=[dict(sheet="sheet", entries=[[0, column, cell]])])).encode()
+    assert send(path + "&operation=chunk")[0] == 200
+    refused(path + "&operation=edit", "PUT", edit(1, dict(v=1)), 1)
+    refused(path + "&operation=duplicate", "POST", revision=1)
+    status, answer = send(path + "&operation=edit", edit(0, dict(v=2)), "PUT", revision=1)
+    assert status == 200, answer
+    assert send(path)[1]["content"]["sheets"][0]["cells"] == [[0, 0, dict(v=2)]]
+    ready()
+    print("PASS a stored workbook above the limit opens and can become smaller, but not larger", flush=True)
+
+
+STEPS = dict(numbers=numbers, dense=dense, dense_import=dense_import, imported=imported, opened=opened, edited=edited, mixed=mixed, crowded=crowded)
 if __name__ == "__main__":
     for step in sys.argv[1:] or STEPS:
-        STEPS[step]()
+        {**STEPS, "outgrown": outgrown}[step]()

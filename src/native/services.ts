@@ -115,9 +115,12 @@ export function change<T>(request: Request, path: string, method: string, value?
 }
 
 /** The text for a refusal that trying again cannot change, or OTHERWISE. */
-export const explained=(error:unknown,otherwise:string)=>(error as {code?:string})?.code==='STORAGE_LIMIT'
-  ? 'The space for your workbooks is full, so no new one can be stored. Deleting workbooks does not free space. An administrator can raise the limit.'
-  : otherwise;
+export const explained=(error:unknown,otherwise:string)=>{
+  const code=(error as {code?:string})?.code;
+  if (code==='STORAGE_LIMIT') return 'The space for your workbooks is full, so no new one can be stored. Deleting workbooks does not free space. An administrator can raise the limit.';
+  if (code==='WORKBOOK_DENSE') return 'This workbook has too many cells with formats or other details to be stored. Remove some, or divide it into several workbooks.';
+  return otherwise;
+};
 
 export class SaveConflict extends Error {}
 export function hostedServices(request: Request, actor: string, organization:string, navigate: (path: string) => boolean): Services {
@@ -231,7 +234,13 @@ export function hostedServices(request: Request, actor: string, organization:str
         savedWorkbooks.set(id,saved.content);
         return saved.content;
       },
-      save,
+      async save(id,doc) {
+        try { await save(id,doc); }
+        catch(error) {
+          const reason=explained(error,'');
+          throw reason ? new Error(reason) : error;
+        }
+      },
       async remove(id) { await change(request,path(id),'DELETE',undefined,revisions.get(id)); },
     },
     async createWorkbook(doc) {

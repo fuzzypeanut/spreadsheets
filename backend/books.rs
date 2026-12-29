@@ -124,9 +124,11 @@ pub(super) async fn workbooks(
         Some(id) if action == "sharing" => Some(sharing::prepare(&app,&who,id,&bytes).await?),
         _ => None,
     };
-    let loads = matches!(action,"edit" | "rename" | "duplicate") || (action == "comment" && comments::adds(&bytes));
+    // Only a workbook that is stored already can take more work than the limit. Its replacement is compared with it.
+    let dense = action == "save" && selected.id.is_some() && book::Length::of(&bytes).work()>book::MAX_WORK;
+    let loads = dense || matches!(action,"edit" | "rename" | "duplicate") || (action == "comment" && comments::adds(&bytes));
     let room = match selected.id {
-        _ if matches!(action,"create" | "save") => Some(reading::room(&who,bytes.len()).await?),
+        _ if !dense && matches!(action,"create" | "save") => Some(reading::room(&who,bytes.len()).await?),
         Some(id) if action == "restore" => {
             Some(reading::reserve(&app,&who,id,Some(selected.version.filter(|revision| *revision>0).ok_or(INVALID)?),0).await?)
         }
@@ -229,7 +231,7 @@ pub(super) async fn workbooks(
         let name = title(book.title.as_deref())?.to_owned();
         let preview = book.preview();
         // Stored numbers are written out already, those of this edit are not.
-        if book.length()?+written.saturating_sub(bytes.len())>MAX_CONTENT { return Err(LIMIT); }
+        book.fits(written.saturating_sub(bytes.len()),|| Ok(stored.book()?.length()?.work()))?;
         let due = revision-base>=edits::CHECKPOINT_INTERVAL || stored.pending()+written>=edits::CHECKPOINT_BYTES;
         let content = if due { Some(book.text()?) } else { None };
         drop(book);
@@ -273,9 +275,12 @@ pub(super) async fn workbooks(
             }
             _ => {
                 let data: Write = serde_json::from_slice(&bytes).map_err(|_| INVALID)?;
-                (data.title,Book::accept(data.content.get().as_bytes())?)
+                let work = match &restored { Some(stored) => stored.book()?.length()?.work(), None => 0 };
+                (data.title,Book::accept_up_to(data.content.get().as_bytes(),work)?)
             }
         };
+        // A new workbook, or an earlier version in the place of a smaller one.
+        if matches!(action,"restore" | "duplicate") && book.length()?.work()>book::MAX_WORK { return Err(DENSE); }
         let name = name.trim();
         if name.is_empty() || name.chars().count() > 256 || name.chars().any(char::is_control) { return Err(INVALID); }
         book.title = Some(name.to_owned());

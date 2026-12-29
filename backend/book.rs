@@ -83,17 +83,75 @@ fn lost(old: &RawValue, new: Option<&RawValue>) -> usize {
     counts.into_iter().map(|count| count.max(0) as usize).sum()
 }
 
-/// Counts what would be written.
-struct Length(usize);
+/// What PostgreSQL needs to build the JSON value of a workbook, in units of about 110 bytes. One server has the databases of all
+/// applications, and all of them stop when it runs out of memory. A sheet of CELLS cells with a value and a style of
+/// two attributes each fits. The densest content that is accepted takes about 1200 MB. A stored workbook can be above
+/// this. It still opens, and changes that do not add to it are saved.
+pub(super) const MAX_WORK: usize = 11_000_000;
+
+/// Counts what would be written, and the work of PostgreSQL with it.
+#[derive(Default)]
+pub(super) struct Length {
+    bytes: usize, blanks: usize, parts: usize, text: bool, escape: bool,
+    depth: usize,
+    /// The pairs of each object that is open. Accepted content is never as deep as this.
+    pairs: [usize;32],
+}
+
+impl Length {
+    pub(super) fn of(text: &[u8]) -> Self { let mut length = Self::default(); length.add(text); length }
+    fn add(&mut self, data: &[u8]) {
+        self.bytes += data.len();
+        for byte in data {
+            if self.text {
+                match byte {
+                    _ if self.escape => self.escape = false,
+                    b'\\' => self.escape = true,
+                    b'"' => self.text = false,
+                    _ => {}
+                }
+            } else {
+                // Measured: an empty object takes 660 bytes, an empty list 275, a pair in an object 250 and a number 140.
+                match byte {
+                    b'"' => self.text = true,
+                    b'{' | b'[' => {
+                        self.parts += if *byte==b'{' { 5 } else { 2 };
+                        self.depth += 1;
+                        if let Some(pairs) = self.pairs.get_mut(self.depth) { *pairs = 0; }
+                    }
+                    b'}' | b']' => self.depth = self.depth.saturating_sub(1),
+                    b',' => self.parts += 1,
+                    b':' => {
+                        self.parts += 1;
+                        if let Some(pairs) = self.pairs.get_mut(self.depth) {
+                            *pairs += 1;
+                            // PostgreSQL doubles the space for the pairs here, and the pairs so far do not cover that. From
+                            // the 65th on they do.
+                            if matches!(*pairs,5 | 9 | 17 | 33) { self.parts += *pairs*5/8; }
+                        }
+                    }
+                    // The database writes them, members do not.
+                    b' ' => self.blanks += 1,
+                    _ => {}
+                }
+            }
+        }
+    }
+    pub(super) fn work(&self) -> usize { self.parts + (self.bytes-self.blanks) / 20 }
+}
 impl std::io::Write for Length {
-    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> { self.0 += data.len(); Ok(data.len()) }
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> { self.add(data); Ok(data.len()) }
     fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
 }
 
 impl<'a> Book<'a> {
     /// A workbook from a member. Nothing in it is unchecked afterwards.
-    pub(super) fn accept(text: &'a [u8]) -> Result<Self,Fault> {
+    pub(super) fn accept(text: &'a [u8]) -> Result<Self,Fault> { Self::accept_up_to(text,MAX_WORK) }
+
+    /// The same for a workbook that takes the place of one with this much work.
+    pub(super) fn accept_up_to(text: &'a [u8], work: usize) -> Result<Self,Fault> {
         if validation::values(text)?>MAX_CONTENT { return Err(LIMIT); }
+        if Length::of(text).work()>work.max(MAX_WORK) { return Err(DENSE); }
         let mut book = Self::stored(text).ok_or(INVALID)?;
         for sheet in &mut book.sheets {
             for cell in &sheet.cells { validation::cell(cell.data)?; }
@@ -183,14 +241,22 @@ impl<'a> Book<'a> {
     }
 
     /// The size of the text that `text` returns.
-    pub(super) fn length(&self) -> Result<usize,Fault> {
-        let mut length = Length(0);
+    pub(super) fn length(&self) -> Result<Length,Fault> {
+        let mut length = Length::default();
         serde_json::to_writer(&mut length,self).map_err(|_| UNAVAILABLE)?;
-        Ok(length.0)
+        Ok(length)
+    }
+
+    /// Whether the workbook can be stored after an edit, when the database writes `more` bytes than `text` has. `before`
+    /// returns the work of the workbook without the edit. It is only asked when it matters.
+    pub(super) fn fits(&self, more: usize, before: impl FnOnce() -> Result<usize,Fault>) -> Result<(),Fault> {
+        let length = self.length()?;
+        if length.bytes+more>MAX_CONTENT { return Err(LIMIT); }
+        if length.work()>MAX_WORK && length.work()>before()? { Err(DENSE) } else { Ok(()) }
     }
 
     pub(super) fn text(&self) -> Result<String,Fault> {
-        let mut text = Vec::with_capacity(self.length()?);
+        let mut text = Vec::with_capacity(self.length()?.bytes);
         serde_json::to_writer(&mut text,self).map_err(|_| UNAVAILABLE)?;
         String::from_utf8(text).map_err(|_| UNAVAILABLE)
     }
@@ -296,7 +362,7 @@ mod tests {
     fn edited(text: &str, deltas: &[&str]) -> Result<Value,Fault> {
         let mut book = Book::accept(text.as_bytes())?;
         for delta in deltas { book.edit(Delta::accept(delta.as_bytes())?.0)?; }
-        assert_eq!(book.text()?.len(),book.length()?);
+        assert_eq!(book.text()?.len(),book.length()?.bytes);
         Ok(serde_json::from_str(&book.text()?).unwrap())
     }
 
@@ -393,6 +459,44 @@ mod tests {
         // A name that goes away counts with its bytes, and is no large change.
         let named = cells("[]").replacen(r#""names":[]"#,r#""names":[{"name":"Total","sheetId":"x"}]"#,1);
         assert_eq!(replaced(&named,r#"{"cells":[],"names":[]}"#),(30,false));
+    }
+
+    #[test]
+    fn refuses_a_workbook_that_takes_too_much_memory_in_the_database() {
+        let list = |count: usize, item: &str| format!("[{}0]",item.repeat(count));
+        let styled = |list: &str| cells(&format!(r#"[[0,0,{{"v":1,"s":{{"x":{list}}}}}]]"#));
+        // Objects take more than numbers.
+        assert!(accepted(&styled(&list(3_900_000,"1,"))) && accepted(&styled(&list(1_000_000,r#"{"a":1},"#))));
+        let dense = styled(&list(1_990_000,r#"{"a":1},"#));
+        assert!(!accepted(&dense) && !accepted(&styled(&list(1_900_000,"{},"))));
+        // Objects take more than their pairs, just after the space for the pairs was doubled.
+        let object = |count: usize| format!("{{{}}},",(0..count).map(|key| format!(r#""{key}":1"#)).collect::<Vec<_>>().join(","));
+        for (pairs,most) in [(5,560_000),(9,324_000),(17,174_000),(33,90_000)] {
+            assert!(accepted(&styled(&list(most,&object(pairs)))),"{pairs}");
+            assert!(!accepted(&styled(&list(most+most/20,&object(pairs)))),"{pairs}");
+        }
+        // The largest sheet of ordinary cells.
+        let largest = (0..CELLS).map(|cell| format!(r#"[{},{},{{"v":{},"s":{{"b":1,"i":1}}}}]"#,cell/10,cell%10,cell/10)).collect::<Vec<_>>().join(",");
+        assert!(accepted(&cells(&format!("[{largest}]"))));
+        // The blanks that the database writes do not count.
+        assert_eq!(Length::of(br#"{"a": [1, 2]}"#).work(),Length::of(br#"{"a":[1,2]}"#).work());
+        // Brackets in a text are no lists.
+        assert_eq!(Length::of(br#"{"a":"[{\"[","b":[1,2]}"#).parts,5+2+2+2);
+        // An edit counts with the whole workbook.
+        let text = styled(&list(1_000_000,r#"{"a":1},"#));
+        let edit = |text: &str, entry: &str| {
+            let delta = format!(r#"{{"cells":[{{"sheet":"x","entries":[{entry}]}}]}}"#);
+            let mut book = Book::stored(text.as_bytes()).unwrap();
+            let before = book.length().ok().unwrap().work();
+            assert!(book.edit(Delta::stored(delta.as_bytes()).unwrap()).is_ok());
+            book.fits(0,|| Ok(before)).is_ok()
+        };
+        let more = format!(r#"[1,0,{{"s":{{"x":{}}}}}]"#,list(600_000,r#"{"a":1},"#));
+        assert!(!edit(&text,&more) && edit(&text,r#"[1,0,{"v":1}]"#));
+        // One that was stored before there was a limit can become smaller, and a whole save can replace it with a smaller one.
+        assert!(!edit(&dense,r#"[1,0,{"v":1}]"#) && edit(&dense,r#"[0,0,{"v":1}]"#));
+        let work = Length::of(dense.as_bytes()).work();
+        assert!(Book::accept_up_to(dense.as_bytes(),work).is_ok() && Book::accept_up_to(dense.as_bytes(),work-1).is_err());
     }
 
     #[test]

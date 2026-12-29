@@ -183,6 +183,8 @@ SQL
 ) == 'false|false' ]]
 echo "PASS the application itself cannot delete copies"
 script=limits fixture
+database >/dev/null <<<"UPDATE workbook SET content=jsonb_set(content,'{sheets,0,cells,0,2,s,x}',('['||repeat('{\"a\":1},',1500000)||'0]')::jsonb) WHERE title='Dense'"
+script=limits fixture outgrown
 # Connections and buffers give the memory back.
 sleep 2
 docker stats --no-stream --format '{{.MemUsage}}' "$project-spreadsheets" | awk '{ used=$1; sub(/MiB$/,"",used); exit !($1 ~ /MiB$/ && used+0 < 64) }' ||

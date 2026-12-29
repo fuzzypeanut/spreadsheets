@@ -152,7 +152,7 @@ A member can store workbooks of 10 GiB, not counting copies. A server administra
 
 ## Memory
 
-The service stays within the 384 MiB of its manifest. It checks a workbook while it reads the text and builds no general JSON tree. Before a request loads content, it reserves memory from budgets that all requests share (`backend/json.rs`, the same file as in Documents and Presentations). One member gets at most half of a budget. A request that gets no memory within two seconds is refused with 503 and can be tried again. `tests/limits.py`, which `tests/run-settings.sh` runs, sends the largest accepted requests one by one and at the same time.
+The service stays within the 384 MiB of its manifest. It checks a workbook while it reads the text and builds no general JSON tree. Before a request loads content, it reserves memory from budgets that all requests share (`backend/json.rs`, the same file as in Documents and Presentations). One member gets at most half of a budget. A request that gets no memory within two seconds is refused with 503 and can be tried again. A new workbook, or a change that makes one larger, is refused with `WORKBOOK_DENSE` when PostgreSQL would need more than about 1.2 GB to build its JSON value (`MAX_WORK` in `backend/book.rs`). 450,000 cells with a value and a style of two attributes each fit. A workbook that is already stored above this opens, exports and can become smaller. `tests/limits.py`, which `tests/run-settings.sh` runs, sends the largest accepted requests one by one and at the same time.
 
 ## Settings
 
