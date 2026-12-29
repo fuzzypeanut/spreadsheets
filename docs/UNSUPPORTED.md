@@ -35,11 +35,51 @@ README should be treated as unsupported until a test says otherwise.
 - `FILTER` with no matches and no `if_empty` value returns `#N/A` (Google) rather than `#CALC!` (Excel).
 - Whole-column references (`A:A`) are evaluated over the used area, so
   `COUNTBLANK(A:A)` counts blanks only up to the last used row.
+- **Large sheets can block the page.** The calculation runs in the page and cannot
+  be cancelled. On a busy 2023 laptop, opening a sheet with 150,000 formulas, or
+  inserting a row in it, stopped the page for about 2 seconds. With 440,000 simple
+  formulas it was 3 to 4 seconds, and with 440,000 slow ones mostly 6 to 13 and at
+  most 20 seconds.
+- **Some formulas are slow on every row of a long table**, because each one reads
+  its whole range: `SUMIF` with `>` or `<`, `SUMPRODUCT` with a comparison, and
+  `STDEV` over a growing range. With 20,000 of them the page can stop for 4 to 7
+  seconds. Beyond a fixed amount of work the remaining formulas show `#NUM!`, and
+  so does every formula that reads one of them, also through `IFERROR` or
+  `COUNT`. A notice above the sheet says how many there are. With 20,000 rows, `SUMPRODUCT` with a
+  comparison reaches this after about 900 formulas and `SUMIF` with `>` after
+  about 4,600. Shorter ranges help, and so does `SUMIF` with a value instead of
+  `SUMPRODUCT`.
+- `SUMIF`, `AVERAGEIF`, `SUMIFS`, `AVERAGEIFS`, `MAXIFS` and `MINIFS` accept a
+  range to calculate that is smaller than the first criteria range. They then read
+  as many cells as that criteria range has, from the first cell on. A formula that
+  stands in those cells itself shows `#REF!` as a circular reference, as with the
+  whole range written out. LibreOffice still calculates `SUMIF` there when the
+  criterion does not select the formula's own cell, and shows `#VALUE!` for
+  `SUMIFS`, `AVERAGEIFS` and `MAXIFS` when the sizes differ. To repair such a
+  formula, move it to a column that it does not read, or shorten the criteria
+  range so that it ends above the formula.
+- **Some inverse functions are slow**: `BETA.INV`, `T.INV`, `F.INV` and `RATE` search
+  for their result, and one call takes about as long as reading 1,000 cells. The
+  limit above does not count that. `=BETA.INV($D$1:$D$700,3,$D50)` filled down 700
+  rows makes 490,000 calls and stopped the page for 8.7 seconds on a busy 2023
+  laptop.
 - Row heights grow automatically for wrapped text when it is entered or wrapped;
   they do not shrink automatically.
 - Number formats: fraction formats (`# ?/?`) and literal text in the middle of
   digit placeholders (phone-number style) are approximated.
-- `#SPILL!` is used for blocked dynamic arrays (Excel behaviour).
+- `#SPILL!` is used for blocked dynamic arrays (Excel behaviour). When two arrays
+  want the same cells, the order of the edits decides which one is shown, and the
+  other shows `#SPILL!`. Reopening the sheet can swap them.
+- `#SPILL!` can stay after the array that was in the way is gone or has become
+  shorter. Enter the formula again or reopen the sheet to calculate it.
+- **Beside an array formula over the limit, more cells than necessary can show
+  `#NUM!`.** A range counts as not calculated when it has an empty cell that the
+  array could still fill. This includes formulas that give one value but could
+  give several as far as the sheet can tell, such as `INDEX(FILTER(...),1)`
+  beside a table with blank cells. With more than 32 such areas on a sheet,
+  neighbouring areas are treated as one, so empty cells between them count too.
+  Filling the blank cells or using shorter ranges helps. With 20,000 rows of such
+  formulas, an edit takes 0.1 to 0.8 seconds, also in cells they do not read.
 
 ## Integration adapters (development only)
 

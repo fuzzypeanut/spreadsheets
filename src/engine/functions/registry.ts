@@ -16,6 +16,8 @@ export interface EvalHost {
   spillArea?(sheetId: string, row: number, col: number): RefValue | undefined;
   /** Optional fast bulk read of a rectangle. */
   readRect?(sheetId: string, r1: number, c1: number, r2: number, c2: number, whole?: RefValue): Matrix;
+  /** Notes a range that is larger than those in the formula, so that its other cells count as well. */
+  readsBeyond?(ref: RefValue): void;
   /** Notes that the result of the formula depends on where the used cells of a sheet end. */
   readsEnd?(ref: RefValue, down: boolean, right: boolean): void;
   /** Notes a range that was read through lists, so that cells without a result count. */
