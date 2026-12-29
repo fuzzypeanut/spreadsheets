@@ -90,6 +90,22 @@ abandoned 12 | grep -Fx 'waiting 8'
 sleep 2
 abandoned 0 | grep -Fx 'waiting 8'
 echo "PASS all database connections work again after requests that nobody waited for"
+# The database stops while a request waits in it, and goes on later.
+database <<<"BEGIN; LOCK TABLE workbook; SELECT pg_sleep(8); COMMIT" >/dev/null &
+lock=$!
+sleep 1
+script=content fixture stopped &
+stopped=$!
+sleep 4
+docker pause "$project-postgres-1" >/dev/null
+ended=0
+wait "$stopped" || ended=$?
+docker unpause "$project-postgres-1" >/dev/null
+wait "$lock"
+[[ $ended == 0 ]]
+sleep 2
+abandoned 0 | grep -Fx 'waiting 8'
+echo "PASS a request ends when the database does not answer, and the service works again afterwards"
 # While the service finds out about groups, it holds no lock on the content.
 grouped() {
     database <<SQL &

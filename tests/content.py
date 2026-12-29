@@ -119,6 +119,14 @@ def abandoned():
         list(pool.map(ask, range(8)))
 
 
+def stopped():
+    """The caller stops the database while this request waits in it."""
+    started = time.monotonic()
+    request("workbooks", expected=503, timeout=100)
+    waited = time.monotonic() - started
+    assert 50 < waited < 80, waited
+
+
 def locked():
     """The caller holds a lock on the table for longer than the service waits."""
     started = time.monotonic()
@@ -174,4 +182,4 @@ def audit():
 
 
 if __name__ == "__main__":
-    {"abandoned": abandoned, "audit": audit, "audited": audited, "groups": groups, "star": star, "locked": locked, "prepare": prepare, "readers": lambda: readers(sys.argv[2])}[sys.argv[1]]()
+    {"abandoned": abandoned, "audit": audit, "audited": audited, "groups": groups, "star": star, "stopped": stopped, "locked": locked, "prepare": prepare, "readers": lambda: readers(sys.argv[2])}[sys.argv[1]]()

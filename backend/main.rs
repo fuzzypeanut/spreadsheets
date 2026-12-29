@@ -188,6 +188,17 @@ async fn tidy(connection: &mut sqlx::PgConnection) -> std::result::Result<bool, 
     Ok(true)
 }
 
+/// Every request ends, also when the database or its connection never answers. It is longer than the wait for a lock and the
+/// arrival of a large body on a slow line. Repeating a change is safe, because its request ID is applied once.
+const REQUEST: std::time::Duration = std::time::Duration::from_secs(60);
+
+async fn limited(request: axum::extract::Request, next: axum::middleware::Next) -> Response {
+    tokio::time::timeout(REQUEST, next.run(request)).await.unwrap_or_else(|_| {
+        eprintln!("Spreadsheets: a request was ended after {} seconds", REQUEST.as_secs());
+        UNAVAILABLE.into_response()
+    })
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     rustls::crypto::ring::default_provider().install_default().map_err(|_| anyhow::anyhow!("TLS provider unavailable"))?;
@@ -233,6 +244,7 @@ async fn main() -> Result<()> {
         .layer(DefaultBodyLimit::max(MAX_CONTENT + 4096))
         .layer(axum::middleware::from_fn(|request, next| json::admit(MAX_CONTENT + 4096, request, next,
             |reason| Fault::from(reason).into_response())))
+        .layer(axum::middleware::from_fn(limited))
         .with_state(Arc::new(App { db, authorization, principal: config.workload_identity, readiness: readiness_key, organization: config.organization, draft_key }));
     axum_server::bind_rustls(SocketAddr::from(([0,0,0,0],8080)), RustlsConfig::from_config(Arc::new(tls)))
         .serve(app.into_make_service()).await?;
