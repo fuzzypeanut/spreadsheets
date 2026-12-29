@@ -90,6 +90,33 @@ abandoned 12 | grep -Fx 'waiting 8'
 sleep 2
 abandoned 0 | grep -Fx 'waiting 8'
 echo "PASS all database connections work again after requests that nobody waited for"
+# While the service finds out about groups, it holds no lock on the content.
+grouped() {
+    database <<SQL &
+BEGIN;
+LOCK TABLE workbook_group_grant;
+DO \$\$ BEGIN
+    FOR half_second IN 1..60 LOOP
+        PERFORM pg_stat_clear_snapshot();
+        EXIT WHEN EXISTS (SELECT FROM pg_stat_activity WHERE datname=current_database() AND wait_event_type='Lock');
+        PERFORM pg_sleep(0.5);
+    END LOOP;
+END \$\$;
+SELECT 'waiting ' || count(*) FROM pg_stat_activity WHERE datname=current_database() AND wait_event_type='Lock';
+SELECT 'locked ' || (SELECT count(*) FROM workbook WHERE title='Shared') - (SELECT count(*) FROM (SELECT id FROM workbook WHERE title='Shared' FOR UPDATE SKIP LOCKED) free);
+COMMIT;
+SQL
+    local lock=$!
+    sleep 2
+    script=content fixture star
+    wait "$lock"
+}
+found=$(grouped)
+[[ $found == *"waiting 1"*"locked 0"* ]] || { echo "$found"; exit 1; }
+echo "PASS no lock on a workbook waits for the groups of a member"
+database >/dev/null <<<"INSERT INTO workbook_group_grant (organization,workbook_id,group_id,role) SELECT organization, id, 'group-' || n, 'viewer' FROM workbook, generate_series(1,200) n WHERE title='Shared'"
+script=content fixture groups
+database >/dev/null <<<"DELETE FROM workbook_group_grant WHERE group_id LIKE 'group-%'"
 script=limits fixture
 # Connections and buffers give the memory back.
 sleep 2

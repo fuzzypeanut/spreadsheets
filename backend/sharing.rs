@@ -59,7 +59,8 @@ pub(super) async fn search(
 }
 
 
-use sqlx::PgConnection;
+use sqlx::{PgConnection, PgExecutor};
+use std::time::{Duration, Instant};
 
 #[derive(Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -101,26 +102,54 @@ async fn current_groups(app: &App, who: &Claims, candidates: &[String]) -> Resul
     }
 }
 
-pub(super) async fn role(app: &App, db: &mut PgConnection, who: &Claims, id: Uuid) -> Result<String, Fault> {
-    let candidates: Vec<String> = sqlx::query_scalar(
+/// The groups of a member that count for one workbook, as Authorization answered a moment ago.
+pub(super) struct Groups { matched: Vec<String>, asked: Instant }
+
+/// How long that answer counts. A request can wait for a lock after it.
+const ANSWER_VALID: Duration = Duration::from_secs(10);
+
+async fn granted(db: impl PgExecutor<'_>, who: &Claims, id: Uuid) -> Result<Vec<String>, Fault> {
+    Ok(sqlx::query_scalar(
         "SELECT group_id FROM workbook_group_grant g JOIN workbook w ON
             (w.organization,w.id)=(g.organization,g.workbook_id)
          WHERE g.organization=$1 AND g.workbook_id=$2 AND w.deleted_at IS NULL AND w.actor<>$3
          ORDER BY group_id LIMIT 16",
-    ).bind(&who.organization_id).bind(id).bind(who.sub).fetch_all(&mut *db).await?;
-    let groups = current_groups(app, who, &candidates).await?;
+    ).bind(&who.organization_id).bind(id).bind(who.sub).fetch_all(db).await?)
+}
+
+/// Asks Authorization for the groups of the member, before the caller opens a transaction. No connection or row lock waits
+/// for the answer. The grants themselves are read again by `role`, under the caller's lock.
+pub(super) async fn decide(app: &App, who: &Claims, id: Uuid) -> Result<Groups, Fault> {
+    let candidates = granted(&app.db, who, id).await?;
+    let asked = Instant::now();
+    Ok(Groups { matched: current_groups(app, who, &candidates).await?, asked })
+}
+
+pub(super) async fn role(db: &mut PgConnection, who: &Claims, id: Uuid, groups: &Groups) -> Result<String, Fault> {
+    if !groups.matched.is_empty() && groups.asked.elapsed() > ANSWER_VALID { return Err(UNAVAILABLE); }
     sqlx::query_scalar::<_, Option<String>>("SELECT workbook_role($1,$2,$3,$4)")
-        .bind(&who.organization_id).bind(id).bind(who.sub).bind(&groups)
+        .bind(&who.organization_id).bind(id).bind(who.sub).bind(&groups.matched)
         .fetch_one(&mut *db).await?.ok_or(MISSING)
 }
+
+/// For the office provider, which calls with its own transaction.
+pub(super) async fn access(app: &App, db: &mut PgConnection, who: &Claims, id: Uuid) -> Result<String, Fault> {
+    let candidates = granted(&mut *db, who, id).await?;
+    let asked = Instant::now();
+    let groups = Groups { matched: current_groups(app, who, &candidates).await?, asked };
+    role(db, who, id, &groups).await
+}
+
+/// Authorization is asked for 32 groups at a time. What is shared only with a group beyond these is not in the lists, but
+/// its link works. The lists of everybody must not fail because many groups are in use.
+const MAX_GROUPS: i64 = 1024;
 
 pub(super) async fn listing_groups(app: &App, who: &Claims) -> Result<Vec<String>, Fault> {
     let candidates: Vec<String> = sqlx::query_scalar(
         "SELECT DISTINCT g.group_id FROM workbook_group_grant g JOIN workbook w
             ON (w.organization,w.id)=(g.organization,g.workbook_id)
-         WHERE g.organization=$1 AND w.deleted_at IS NULL AND w.actor<>$2 LIMIT 129",
-    ).bind(&who.organization_id).bind(who.sub).fetch_all(&app.db).await?;
-    if candidates.len()>128 { return Err(UNAVAILABLE); }
+         WHERE g.organization=$1 AND w.deleted_at IS NULL AND w.actor<>$2 ORDER BY g.group_id LIMIT $3",
+    ).bind(&who.organization_id).bind(who.sub).bind(MAX_GROUPS).fetch_all(&app.db).await?;
     current_groups(app, who, &candidates).await
 }
 
@@ -136,14 +165,18 @@ struct Grant {
     role: GrantRole,
 }
 
-pub(super) async fn grants(app: &App, db: &mut PgConnection, who: &Claims, id: Uuid) -> Result<Value, Fault> {
-    let mut entries: Vec<Value> = sqlx::query_scalar(
+pub(super) async fn grants(db: &mut PgConnection, who: &Claims, id: Uuid) -> Result<Vec<Value>, Fault> {
+    Ok(sqlx::query_scalar(
         "SELECT jsonb_build_object('recipient', recipient,'role',role) FROM workbook_grant
          WHERE organization=$1 AND workbook_id=$2
          UNION ALL
          SELECT jsonb_build_object('groupId',group_id,'role',role) FROM workbook_group_grant
          WHERE organization=$1 AND workbook_id=$2",
-    ).bind(&who.organization_id).bind(id).fetch_all(db).await?;
+    ).bind(&who.organization_id).bind(id).fetch_all(db).await?)
+}
+
+/// Adds the names from the directory. The caller has ended its transaction.
+pub(super) async fn named(app: &App, who: &Claims, id: Uuid, mut entries: Vec<Value>) -> Result<Value, Fault> {
     for batch in entries.chunks_mut(25) {
         let recipients: Vec<_> = batch.iter().map(target).collect();
         let Ok(result) = directory(&app, &who, id, json!({"kind":"resolve","recipients":recipients})).await
@@ -160,21 +193,42 @@ pub(super) async fn grants(app: &App, db: &mut PgConnection, who: &Claims, id: U
     Ok(json!({"entries":entries}))
 }
 
-pub(super) async fn grant(app: &App, db: &mut PgConnection, who: &Claims, id: Uuid, bytes: &[u8])
-    -> Result<&'static str, Fault>
-{
-    let data: Grant = serde_json::from_slice(bytes).map_err(|_| INVALID)?;
-    let role = match data.role {
-        GrantRole::Viewer => Some("viewer"),
-        GrantRole::Commenter => Some("commenter"),
-        GrantRole::Editor => Some("editor"),
-        GrantRole::Revoked => None,
-    };
-    if role.is_some() {
-        let recipient = target(&json!({"recipient":data.recipient,"groupId":data.group_id}));
-        let decision = directory(&app, &who,id,json!({"kind":"validate","recipient":recipient})).await?;
-        if decision["eligible"] != true { return Err(DENIED); }
+impl Grant {
+    fn role(&self) -> Option<&'static str> {
+        match self.role {
+            GrantRole::Viewer => Some("viewer"),
+            GrantRole::Commenter => Some("commenter"),
+            GrantRole::Editor => Some("editor"),
+            GrantRole::Revoked => None,
+        }
     }
+}
+
+/// A change of access, with the answer whether the workbook may be shared with this person or group.
+pub(super) struct Change { grant: Grant, eligible: Result<(), Fault> }
+
+/// Asks Authorization before the transaction, so that no lock waits for the answer. It counts only for the owner, whom the
+/// caller checks under the lock.
+pub(super) async fn prepare(app: &App, who: &Claims, id: Uuid, bytes: &[u8]) -> Result<Change, Fault> {
+    let grant: Grant = serde_json::from_slice(bytes).map_err(|_| INVALID)?;
+    let owner: Option<Uuid> = sqlx::query_scalar("SELECT actor FROM workbook WHERE organization=$1 AND id=$2 AND deleted_at IS NULL")
+        .bind(&who.organization_id).bind(id).fetch_optional(&app.db).await?;
+    let eligible = if owner != Some(who.sub) { Err(DENIED) } else if grant.role().is_none() { Ok(()) } else { eligible(app, who, id, &grant).await };
+    Ok(Change { grant, eligible })
+}
+
+async fn eligible(app: &App, who: &Claims, id: Uuid, grant: &Grant) -> Result<(), Fault> {
+    let recipient = target(&json!({"recipient":grant.recipient,"groupId":grant.group_id}));
+    let decision = directory(app, who, id, json!({"kind":"validate","recipient":recipient})).await?;
+    if decision["eligible"] != true { return Err(DENIED); }
+    if let Some(group) = &grant.group_id { match_groups(app, who, std::slice::from_ref(group)).await?; }
+    Ok(())
+}
+
+pub(super) async fn grant(db: &mut PgConnection, who: &Claims, id: Uuid, change: Change) -> Result<&'static str, Fault> {
+    let Change { grant: data, eligible } = change;
+    eligible?;
+    let role = data.role();
     let tenant = &who.organization_id;
     let (changed, action) = match (data.recipient, data.group_id) {
         (Some(recipient), None) if recipient != who.sub && !recipient.is_nil() => {
@@ -196,7 +250,6 @@ pub(super) async fn grant(app: &App, db: &mut PgConnection, who: &Claims, id: Uu
         (None, Some(group)) if !group.is_empty() && group.len()<=128 &&
             group.trim()==group && !group.chars().any(char::is_control) => {
             if let Some(role) = role {
-                match_groups(app, who, std::slice::from_ref(&group)).await?;
                 let changed = sqlx::query(
                     "INSERT INTO workbook_group_grant (organization,workbook_id,group_id,role)
                      SELECT $1,$2,$3,$4 WHERE (SELECT count(*) FROM workbook_group_grant

@@ -12,11 +12,12 @@ struct Position {sheet_id:String,row:u32,col:u32,r2:u32,c2:u32}
 
 pub(super) async fn sync(app:&App,who:&Claims,id:Uuid,since:Option<i64>,presence:Option<&[u8]>) -> Result<Response,Fault> {
     let tenant=&who.organization_id;
+    let groups=sharing::decide(app,who,id).await?;
     let mut tx=app.db.begin().await?;
     let revision:i64=sqlx::query_scalar(
         "SELECT revision FROM workbook WHERE organization=$1 AND id=$2 AND deleted_at IS NULL FOR SHARE",
     ).bind(tenant).bind(id).fetch_optional(&mut *tx).await?.ok_or(MISSING)?;
-    let role=sharing::role(app,&mut tx,who,id).await?;
+    let role=sharing::role(&mut tx,who,id,&groups).await?;
     if let Some(raw)=presence {
         if raw.len()>1024 { return Err(INVALID); }
         let selection:Position=serde_json::from_slice(raw).map_err(|_| INVALID)?;

@@ -127,5 +127,17 @@ def locked():
     assert waited < 14, waited
 
 
+def star():
+    small = json.loads((root/"shared").read_text())["small"]
+    request(f"workbooks?id={small}&operation=star", method="PUT")
+
+
+def groups():
+    """The caller shared content with more groups than Authorization is asked for at once."""
+    for view in ("shared", "recent"):
+        assert request("workbooks?view=" + view, who=other)["items"]
+    print("PASS many shared groups do not end the lists of other members")
+
+
 if __name__ == "__main__":
-    {"abandoned": abandoned, "locked": locked, "prepare": prepare, "readers": lambda: readers(sys.argv[2])}[sys.argv[1]]()
+    {"abandoned": abandoned, "groups": groups, "star": star, "locked": locked, "prepare": prepare, "readers": lambda: readers(sys.argv[2])}[sys.argv[1]]()

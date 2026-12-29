@@ -58,7 +58,7 @@ impl office::Provider for App {
         let row: (String,chrono::DateTime<chrono::Utc>) = sqlx::query_as(
             "SELECT title,updated_at FROM workbook WHERE organization=$1 AND id=$2 AND deleted_at IS NULL FOR SHARE")
             .bind(&who.organization_id).bind(id).fetch_optional(&mut **tx).await?.ok_or(office::MISSING)?;
-        let role = sharing::role(self,tx,who,id).await?;
+        let role = sharing::access(self,tx,who,id).await?;
         Ok(office::Resource{id,title:row.0,updated_at:row.1,role})
     }
 

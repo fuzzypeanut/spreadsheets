@@ -67,8 +67,9 @@ pub(super) async fn workbooks(
     if matches!(selected.operation,Some(Operation::DraftKey)) {
         if method!=Method::GET { return Err(INVALID); }
         let id=selected.id.ok_or(INVALID)?;
+        let groups=sharing::decide(&app,&who,id).await?;
         let mut db=app.db.acquire().await?;
-        if !matches!(sharing::role(&app,&mut db,&who,id).await?.as_str(),"owner"|"editor") { return Err(DENIED); }
+        if !matches!(sharing::role(&mut db,&who,id,&groups).await?.as_str(),"owner"|"editor") { return Err(DENIED); }
         let master = &app.draft_key;
         let scope=serde_json::to_vec(&("spreadsheets-draft-v1",&who.organization_id,who.sub,id)).map_err(|_|INVALID)?;
         let key=ring::hmac::sign(master,&scope);
@@ -117,6 +118,12 @@ pub(super) async fn workbooks(
     if matches!(action, "delete" | "duplicate" | "restore" | "star" | "unstar") && !bytes.is_empty() { return Err(INVALID); }
     if matches!(action, "rename" | "sharing") && bytes.len()>16*1024 { return Err(INVALID); }
     if action == "edit" && bytes.len()>edits::MAX_DELTA { return Err(edits::LIMIT); }
+    // Authorization is asked before memory, a connection or a lock is taken.
+    let groups = match selected.id { Some(id) => Some(sharing::decide(&app,&who,id).await?), None => None };
+    let mut sharing = match selected.id {
+        Some(id) if action == "sharing" => Some(sharing::prepare(&app,&who,id,&bytes).await?),
+        _ => None,
+    };
     let loads = matches!(action,"edit" | "rename" | "duplicate") || (action == "comment" && comments::adds(&bytes));
     let room = match selected.id {
         _ if matches!(action,"create" | "save") => Some(reading::room(&who,bytes.len()).await?),
@@ -145,7 +152,7 @@ pub(super) async fn workbooks(
             if action != "delete" || row.0 != who.sub { return Err(MISSING); }
             "owner".to_owned()
         } else {
-            sharing::role(&app, &mut tx, &who, id).await?
+            sharing::role(&mut tx,&who,id,groups.as_ref().ok_or(UNAVAILABLE)?).await?
         };
         let allowed = match action {
             "star" | "unstar" => true,
@@ -186,7 +193,7 @@ pub(super) async fn workbooks(
     if let Some(id) = selected.id {
         if matches!(action, "sharing" | "star" | "unstar" | "comment") {
             let (logged, response) = if action == "sharing" {
-                (sharing::grant(&app, &mut tx, &who, id, &bytes).await?, json!({"saved":true}))
+                (sharing::grant(&mut tx,&who,id,sharing.take().ok_or(INVALID)?).await?, json!({"saved":true}))
             } else if action=="comment" {
                 let book=stored.as_ref().map(Stored::book).transpose()?;
                 comments::change(&mut tx,&who,id,resource_role.as_deref().ok_or(MISSING)?,book.as_ref(),&bytes).await?
@@ -367,15 +374,19 @@ async fn read(app: &App, who: &Claims, query: Selection) -> Result<Response,Faul
 /// What can be read without loading the workbook. Nothing when the requested part is no longer kept.
 async fn parts(app: &App, who: &Claims, id: Uuid, query: &Selection) -> Result<Option<Response>,Fault> {
     let org = &who.organization_id;
+    let groups = sharing::decide(app,who,id).await?;
     let memory = json::ANSWERS.reserve(Some(who.sub),ANSWER).await?;
     let mut tx = app.db.begin().await?;
     let (owner, title, revision): (Uuid,String,i64) = sqlx::query_as(
         "SELECT actor,title,revision FROM workbook WHERE organization=$1 AND id=$2 AND deleted_at IS NULL FOR SHARE")
         .bind(org).bind(id).fetch_optional(&mut *tx).await?.ok_or(MISSING)?;
-    let role = sharing::role(app, &mut tx, who, id).await?;
+    let role = sharing::role(&mut tx,who,id,&groups).await?;
     let answer = if matches!(query.operation, Some(Operation::Sharing)) {
         if role != "owner" { return Err(DENIED); }
-        sharing::grants(app, &mut tx, who, id).await?
+        let entries = sharing::grants(&mut tx,who,id).await?;
+        tx.commit().await?;
+        let answer = sharing::named(app,who,id,entries).await?;
+        return Ok(Some(Json(answer).into_response().map(|body| json::hold(body,memory))));
     } else if matches!(query.operation,Some(Operation::Comment)) {
         comments::list(&mut tx,who,id,&role,query.sheet.as_deref().ok_or(INVALID)?).await?
     } else if query.history {
@@ -415,13 +426,14 @@ const ANSWER: usize = 2 * 1024 * 1024;
 async fn content(app: &App, who: &Claims, id: Uuid, query: Selection) -> Result<Response,Fault> {
     let org = &who.organization_id;
     let whole = !matches!(query.operation,Some(Operation::Chunk));
+    let groups = sharing::decide(app,who,id).await?;
     let memory = json::ANSWERS.reserve(Some(who.sub),if whole { MAX_ANSWER } else { ANSWER }).await?;
     let room = reading::reserve(app,who,id,query.version,0).await?;
     let mut tx = app.db.begin().await?;
     let (owner, title, revision): (Uuid,String,i64) = sqlx::query_as(
         "SELECT actor,title,revision FROM workbook WHERE organization=$1 AND id=$2 AND deleted_at IS NULL FOR SHARE")
         .bind(org).bind(id).fetch_optional(&mut *tx).await?.ok_or(MISSING)?;
-    let role = sharing::role(app, &mut tx, who, id).await?;
+    let role = sharing::role(&mut tx,who,id,&groups).await?;
     if let Some(version) = query.version {
         if version<1 || version>revision { return Err(MISSING); }
         if version<revision && !reading::earlier(&role) { return Err(DENIED); }
