@@ -72,6 +72,7 @@ const MISSING: Fault = Fault(StatusCode::NOT_FOUND, "WORKBOOK_NOT_FOUND", "This 
 const UNAVAILABLE: Fault = Fault(StatusCode::SERVICE_UNAVAILABLE, "SPREADSHEETS_UNAVAILABLE", "Spreadsheets is temporarily unavailable.");
 const STALE: Fault = Fault(StatusCode::PRECONDITION_FAILED, "STALE_WORKBOOK", "Reload this workbook before making changes.");
 const REVISION: Fault = Fault(StatusCode::PRECONDITION_REQUIRED, "REVISION_REQUIRED", "The document revision is required.");
+const FULL: Fault = Fault(StatusCode::PAYLOAD_TOO_LARGE, "STORAGE_LIMIT", "The space for your workbooks is full.");
 const REPLAY: Fault = Fault(StatusCode::CONFLICT, "REQUEST_CONFLICT", "This request identifier was already used.");
 
 const LIMIT: Fault = Fault(StatusCode::PAYLOAD_TOO_LARGE, "WORKBOOK_LIMIT", "This workbook exceeds the current storage limit.");

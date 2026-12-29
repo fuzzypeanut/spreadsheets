@@ -126,3 +126,12 @@ describe('native workbook collaboration',()=>{
     expect(server.state.syncs.slice(0,4)).toEqual([1,4,7,10]);
   });
 });
+
+describe('the limit of the stored workbooks',()=>{
+  it('names the reason and the remedy when no workbook can be stored',async()=>{
+    const refusal=(code:string)=>hostedServices((async()=>{throw Object.assign(new Error('Refused.'),{status:413,code});}) as Request,'me','household',()=>true);
+    const doc=Workbook.blank().toJSON();
+    await expect(refusal('STORAGE_LIMIT').createWorkbook!(doc)).rejects.toThrow(/space for your workbooks is full.*Deleting workbooks does not free space.*administrator/);
+    await expect(refusal('WORKBOOK_LIMIT').createWorkbook!(doc)).rejects.toThrow('Refused.');
+  });
+});

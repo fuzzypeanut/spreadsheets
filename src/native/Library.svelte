@@ -3,7 +3,7 @@
   import LayoutSelector from '../../../design-system/src/LayoutSelector.svelte';
   import RecipientPicker, {type ShareRecipient} from '../../../design-system/src/RecipientPicker.svelte';
   import {Workbook} from '../model/workbook';
-  import {api, change, type Request, type Summary} from './services';
+  import {api, change, explained, type Request, type Summary} from './services';
   let {request,navigate,base}:{request:Request;navigate:(path:string)=>boolean;base:string}=$props();
   let search=$state('');
   let sort=$state('modified');
@@ -65,13 +65,13 @@
       const content=Workbook.blank().toJSON();
       const {id}=await change<Summary>(request,api,'POST',{title:content.title,content});
       navigate(path(id));
-    } catch {error='Could not create a workbook.';}
+    } catch(reason) {error=explained(reason,'Could not create a workbook.');}
   }
   async function duplicate(entry:Summary) {
     try {
       const {id}=await change<Summary>(request,resource(entry.id)+'&operation=duplicate','POST',undefined,entry.revision);
       navigate(path(id));
-    } catch {error='Could not duplicate this workbook. Refresh and try again.';}
+    } catch(reason) {error=explained(reason,'Could not duplicate this workbook. Refresh and try again.');}
   }
   async function star(entry:Summary) {
     try {

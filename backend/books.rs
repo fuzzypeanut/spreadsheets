@@ -1,5 +1,5 @@
 use super::*;
-use book::Book;
+use book::{Book, LARGE};
 use edits::Stored;
 
 #[derive(Default, Deserialize)]
@@ -133,7 +133,12 @@ pub(super) async fn workbooks(
         Some(id) if loads => Some(reading::reserve(&app,&who,id,None,bytes.len()).await?),
         _ => None,
     };
-    let _turn = match &room { Some(room) => room.turn().await?, None => None };
+    // PostgreSQL reads what these replace as well, to copy it into the history.
+    let replaced = match selected.id {
+        Some(id) if matches!(action,"save" | "restore") => reading::size(&mut *app.db.acquire().await?,&who,id,None).await?,
+        _ => 0,
+    };
+    let _turn = match &room { Some(room) => room.turn(replaced).await?, None => None };
     let request = unique_header(&headers, "idempotency-key").and_then(|x| Uuid::parse_str(x).ok()).ok_or(INVALID)?;
     let mut digest = Sha256::new();
     digest.update(serde_json::to_vec(&json!([action, selected.id, selected.version, expected])).map_err(|_| INVALID)?);
@@ -216,43 +221,38 @@ pub(super) async fn workbooks(
     let id = if action == "duplicate" { Uuid::new_v4() } else { selected.id.unwrap_or_else(Uuid::new_v4) };
     let revision = if matches!(action,"create" | "duplicate") { 1 } else { expected.ok_or(INVALID)? + 1 };
     if action == "edit" {
-        let checkpoint = current.ok_or(MISSING)?.4;
+        let base = current.ok_or(MISSING)?.4;
         let stored = stored.ok_or(MISSING)?;
         let mut book = stored.book()?;
         let (delta,written) = edits::accept(&bytes)?;
-        book.edit(delta)?;
+        let (replaced,large) = book.edit(delta)?;
         let name = title(book.title.as_deref())?.to_owned();
         let preview = book.preview();
         // Stored numbers are written out already, those of this edit are not.
         if book.length()?+written.saturating_sub(bytes.len())>MAX_CONTENT { return Err(LIMIT); }
-        let due = revision-checkpoint>=edits::CHECKPOINT_INTERVAL || stored.pending()+written>=edits::CHECKPOINT_BYTES;
+        let due = revision-base>=edits::CHECKPOINT_INTERVAL || stored.pending()+written>=edits::CHECKPOINT_BYTES;
         let content = if due { Some(book.text()?) } else { None };
         drop(book);
         drop(stored);
 
+        let kept = keep_copy(&mut tx,&who,id,replaced,large).await?;
         let size: i32 = sqlx::query_scalar("INSERT INTO workbook_edit(organization,workbook_id,revision,actor,delta)
             VALUES ($1,$2,$3,$4,$5::text::jsonb) RETURNING delta_bytes")
             .bind(org).bind(id).bind(revision).bind(who.sub).bind(std::str::from_utf8(&bytes).map_err(|_| INVALID)?)
             .fetch_one(&mut *tx).await?;
         if size as usize>edits::MAX_DELTA*4 { return Err(edits::LIMIT); }
-        sqlx::query("UPDATE workbook SET title=$4,revision=$5,preview=$6,updated_at=now() WHERE organization=$1 AND actor=$2 AND id=$3")
-            .bind(org).bind(owner).bind(id).bind(name).bind(revision).bind(preview).execute(&mut *tx).await?;
+        sqlx::query("UPDATE workbook SET title=$4,revision=$5,preview=$6,updated_at=now(),unkept=array_append(array_remove(unkept,$7),$7),
+            replaced=CASE WHEN $8 THEN 0 ELSE least(replaced+$9,1000000) END WHERE organization=$1 AND actor=$2 AND id=$3")
+            .bind(org).bind(owner).bind(id).bind(name).bind(revision).bind(preview).bind(who.sub).bind(kept).bind(replaced as i32).execute(&mut *tx).await?;
         if let Some(content) = content {
-            let size: i32 = sqlx::query_scalar("UPDATE workbook SET content=$4::text::jsonb,checkpoint_revision=revision
-                WHERE organization=$1 AND actor=$2 AND id=$3 RETURNING content_bytes")
-                .bind(org).bind(owner).bind(id).bind(content).fetch_one(&mut *tx).await?;
-            record_revision(&mut tx,&who,id,size).await?;
-            edits::compact(&mut tx,org,id,checkpoint,revision).await?;
+            checkpoint(&mut tx,&who,id,content).await?;
+            edits::compact(&mut tx,org,id,base,revision).await?;
         }
     } else if action == "delete" {
         sqlx::query("UPDATE workbook SET deleted_at=now(),revision=$4 WHERE organization=$1 AND actor=$2 AND id=$3")
             .bind(org).bind(owner).bind(id).bind(revision).execute(&mut *tx).await?;
     } else {
-        if let Some((_, revision, _, _, checkpoint))=current.as_ref() {
-            if action!="duplicate" && revision>checkpoint {
-                edits::compact(&mut tx,org,id,*checkpoint,*revision).await?;
-            }
-        }
+        let before = current.as_ref().map(|row| (row.4,row.1));
         let restored = if action == "restore" {
             let version = selected.version.ok_or(INVALID)?;
             room.as_ref().ok_or(UNAVAILABLE)?.fits(&mut tx,&who,id,Some(version),0).await?;
@@ -285,10 +285,12 @@ pub(super) async fn workbooks(
         if revision == 1 {
             insert_workbook(&mut tx,&who,id,name,content,&preview).await?;
         } else {
-            let size: i32 = sqlx::query_scalar("UPDATE workbook SET title=$4,content=$5::text::jsonb,revision=$6,checkpoint_revision=$6,
-                preview=$7,updated_at=now() WHERE organization=$1 AND actor=$2 AND id=$3 RETURNING content_bytes")
-                .bind(org).bind(owner).bind(id).bind(name).bind(content).bind(revision).bind(preview).fetch_one(&mut *tx).await?;
-            record_revision(&mut tx,&who,id,size).await?;
+            let (from, through) = before.ok_or(MISSING)?;
+            keep_copy(&mut tx,&who,id,0,action != "rename").await?;
+            if through>from { edits::compact(&mut tx,org,id,from,through).await?; }
+            sqlx::query("UPDATE workbook SET title=$4,revision=$5,preview=$6,updated_at=now() WHERE organization=$1 AND actor=$2 AND id=$3")
+                .bind(org).bind(owner).bind(id).bind(name).bind(revision).bind(preview).execute(&mut *tx).await?;
+            checkpoint(&mut tx,&who,id,content).await?;
         }
     }
     let response = json!({"id":id,"revision":revision});
@@ -297,23 +299,67 @@ pub(super) async fn workbooks(
     Ok(reply(action,response))
 }
 
-/// A new workbook of this member, with its first revision.
+/// A new workbook of this member.
 pub(super) async fn insert_workbook(db: &mut sqlx::PgConnection, who: &Claims, id: Uuid, title: &str, content: String,
     preview: &Value) -> Result<(),Fault>
 {
-    let size: i32 = sqlx::query_scalar("INSERT INTO workbook (organization,actor,id,title,content,revision,preview)
-        VALUES ($1,$2,$3,$4,$5::text::jsonb,1,$6) RETURNING content_bytes")
+    has_room(db,who).await?;
+    let size: i32 = sqlx::query_scalar("INSERT INTO workbook (organization,actor,id,title,content,revision,preview,checkpoint_at,unkept)
+        VALUES ($1,$2,$3,$4,$5::text::jsonb,1,$6,now(),ARRAY[$2]) RETURNING content_bytes")
         .bind(&who.organization_id).bind(who.sub).bind(id).bind(title).bind(content).bind(preview).fetch_one(&mut *db).await?;
-    record_revision(db,who,id,size).await
+    if size>reading::MAX_STORED { Err(LIMIT) } else { Ok(()) }
 }
 
-/// Keeps the content that the workbook has now as a revision.
-async fn record_revision(db: &mut sqlx::PgConnection, who: &Claims, id: Uuid, size: i32) -> Result<(),Fault> {
-    if size>reading::MAX_STORED { return Err(LIMIT); }
-    sqlx::query("INSERT INTO workbook_revision (organization,actor,workbook_id,revision,title,content,changed_by)
-        SELECT organization,actor,id,revision,title,content,$3 FROM workbook WHERE organization=$1 AND id=$2")
-        .bind(&who.organization_id).bind(id).bind(who.sub).execute(db).await?;
-    Ok(())
+/// Makes the newest revision the checkpoint of the workbook, with its whole content. `keep_copy` runs before.
+async fn checkpoint(db: &mut sqlx::PgConnection, who: &Claims, id: Uuid, content: String) -> Result<(),Fault> {
+    let size: i32 = sqlx::query_scalar("UPDATE workbook w SET content=$3::text::jsonb,checkpoint_revision=revision,checkpoint_at=now(),checkpoint_by=$4,
+        unkept=CASE WHEN EXISTS (SELECT FROM workbook_revision r WHERE (r.organization,r.actor,r.workbook_id,r.revision)=
+                (w.organization,w.actor,w.id,w.checkpoint_revision)) THEN ARRAY[$4] ELSE array_append(array_remove(unkept,$4),$4) END,
+        replaced=CASE WHEN EXISTS (SELECT FROM workbook_revision r WHERE (r.organization,r.actor,r.workbook_id,r.revision)=
+                (w.organization,w.actor,w.id,w.checkpoint_revision)) THEN 0 ELSE replaced END
+        WHERE organization=$1 AND id=$2 RETURNING content_bytes")
+        .bind(&who.organization_id).bind(id).bind(content).bind(who.sub).fetch_one(db).await?;
+    if size>reading::MAX_STORED { Err(LIMIT) } else { Ok(()) }
+}
+
+/// The seconds between two copies in the history. They grow with it, so that it reaches far back.
+const fn copy_interval(history: i64) -> f64 {
+    match history {
+        ..0x400_0000 => 300.0,
+        ..0x1000_0000 => 3600.0,
+        _ => 86_400.0,
+    }
+}
+
+/// Keeps the state that the next statement replaces in the history: before a LARGE change, when it has work of other members,
+/// or when it is time for a copy. The work of others comes before the interval, because later edits of the same member push out
+/// what is kept for that. The copy is the last checkpoint, and the edits after it stay with it. The caller holds the row lock.
+/// Returns whether the history has the state. REPLACED is what `Book::apply` counted.
+async fn keep_copy(db: &mut sqlx::PgConnection, who: &Claims, id: Uuid, replaced: usize, large: bool) -> Result<bool,Fault> {
+    let (others, much, history, age): (bool,bool,i64,Option<f64>) = sqlx::query_as(
+        "SELECT array_remove(unkept,$3) <> '{}',replaced+$4>=$5,history_bytes[1],
+             (SELECT extract(epoch FROM clock_timestamp()-changed_at)::float8 FROM workbook_revision r
+              WHERE (r.organization,r.actor,r.workbook_id)=(w.organization,w.actor,w.id) ORDER BY revision DESC LIMIT 1)
+         FROM workbook w WHERE organization=$1 AND id=$2")
+        .bind(&who.organization_id).bind(id).bind(who.sub).bind(replaced as i32).bind(LARGE as i32).fetch_one(&mut *db).await?;
+    if large && keep_workbook(db,who,id,3).await? { return Ok(true); }
+    let older = |seconds: f64| age.is_none_or(|age| age >= seconds);
+    if others && (large || much || older(60.0)) { return keep_workbook(db,who,id,2).await; }
+    if older(copy_interval(history)) { return keep_workbook(db,who,id,1).await; }
+    Ok(false)
+}
+
+async fn keep_workbook(db: &mut sqlx::PgConnection, who: &Claims, id: Uuid, reason: i16) -> Result<bool,Fault> {
+    Ok(sqlx::query_scalar("SELECT keep_workbook($1,$2,$3)").bind(&who.organization_id).bind(id).bind(reason).fetch_one(db).await?)
+}
+
+/// Whether the member may store another workbook. Only their own workbooks count, without copies. Deleted ones do, because
+/// their content stays.
+async fn has_room(db: &mut sqlx::PgConnection, who: &Claims) -> Result<(),Fault> {
+    let limit = settings::member_storage(&mut *db).await?;
+    let stored: i64 = sqlx::query_scalar("SELECT coalesce(sum(pg_column_size(content)),0)::bigint FROM workbook WHERE organization=$1 AND actor=$2")
+        .bind(&who.organization_id).bind(who.sub).fetch_one(db).await?;
+    if stored < limit { Ok(()) } else { Err(FULL) }
 }
 
 pub(super) fn title(value: Option<&str>) -> Result<&str,Fault> {
@@ -332,13 +378,15 @@ pub(super) async fn present(db: &mut sqlx::PgConnection, tenant: &str, id: Uuid)
 async fn at_revision(db: &mut sqlx::PgConnection, tenant: &str, owner: Uuid, id: Uuid, revision: i64)
     -> Result<Stored,Fault>
 {
-    let (base,content): (i64,String) = sqlx::query_as("SELECT revision,content::text FROM workbook_revision
+    let (base,content): (i64,String) = sqlx::query_as("SELECT revision,content::text FROM workbook_snapshot
         WHERE organization=$1 AND actor=$2 AND workbook_id=$3 AND revision<=$4 ORDER BY revision DESC LIMIT 1")
         .bind(tenant).bind(owner).bind(id).bind(revision).fetch_optional(&mut *db).await?.ok_or(MISSING)?;
     if base != revision {
-        let exists: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM workbook_edit_range($1,$2,$3-1,$3))")
-            .bind(tenant).bind(id).bind(revision).fetch_one(&mut *db).await?;
-        if !exists { return Err(MISSING); }
+        // The history does not keep every revision.
+        if revision-base > edits::CHECKPOINT_INTERVAL { return Err(MISSING); }
+        let complete: bool = sqlx::query_scalar("SELECT count(*)=$4-$3 FROM workbook_edit_range($1,$2,$3,$4)")
+            .bind(tenant).bind(id).bind(base).bind(revision).fetch_one(&mut *db).await?;
+        if !complete { return Err(MISSING); }
     }
     Stored::load(db,tenant,id,base,revision,content).await
 }
@@ -395,17 +443,31 @@ async fn parts(app: &App, who: &Claims, id: Uuid, query: &Selection) -> Result<O
         let entries: Vec<Value> = sqlx::query_scalar(
             "SELECT jsonb_build_object('revision',history.revision,'changedAt',history.changed_at,'actor',history.actor)
              FROM (
-                SELECT revision,changed_at,actor FROM workbook_edit_history WHERE organization=$1 AND workbook_id=$3
-                UNION ALL
-                SELECT r.revision,r.changed_at,COALESCE(r.changed_by,r.actor) FROM workbook_revision r WHERE
-                    r.organization=$1 AND r.actor=$2 AND r.workbook_id=$3 AND NOT EXISTS(
-                        SELECT 1 FROM workbook_edit_history e WHERE (e.organization,e.workbook_id,e.revision)=
-                            (r.organization,r.workbook_id,r.revision))
-             ) history
-             WHERE ($4::bigint IS NULL OR revision<$4) ORDER BY revision DESC LIMIT 51")
+                SELECT DISTINCT ON (revision) * FROM (
+                    SELECT revision,changed_at,actor FROM workbook_edit WHERE organization=$1 AND workbook_id=$3
+                    UNION ALL
+                    -- A block of edits can only be opened with the copy before it. Every block has a revision, so 51 are enough.
+                    SELECT coalesce(e.revision,first_revision),coalesce(e.changed_at,block.changed_at),coalesce(e.actor,block.actor) FROM (
+                        SELECT edits,first_revision,changed_at,actor FROM workbook_edit_archive a WHERE organization=$1 AND workbook_id=$3
+                            AND ($4::bigint IS NULL OR first_revision<$4) AND EXISTS (SELECT FROM workbook_revision r
+                                WHERE r.organization=$1 AND r.actor=$2 AND r.workbook_id=$3 AND r.revision=coalesce(a.base,a.first_revision-1))
+                        ORDER BY last_revision DESC LIMIT 51
+                    ) block LEFT JOIN LATERAL jsonb_to_recordset(edits) AS e(revision bigint,changed_at timestamptz,actor uuid) ON true
+                    UNION ALL
+                    SELECT revision,changed_at,changed_by FROM workbook_snapshot
+                    WHERE organization=$1 AND actor=$2 AND workbook_id=$3
+                ) every WHERE $4::bigint IS NULL OR revision<$4 ORDER BY revision DESC,changed_at LIMIT 51
+             ) history ORDER BY revision DESC")
             .bind(org).bind(owner).bind(id).bind(query.before).fetch_all(&mut *tx).await?;
         let after = (entries.len()>50).then(|| entries[49]["revision"].clone());
-        json!({"items":entries.into_iter().take(50).collect::<Vec<_>>(),"before":after})
+        // Whether a copy from before a large change of the newest state would find no place.
+        let paused: bool = sqlx::query_scalar(
+            "SELECT pg_column_size(content)+history_bytes[3]-(SELECT coalesce(sum(r.bytes),0) FROM workbook_revision r
+                 WHERE (r.organization,r.actor,r.workbook_id)=(w.organization,w.actor,w.id) AND r.kind=3 AND r.kept_at<now()-interval '30 days')
+                 > history_share($1,$2)
+             FROM workbook w WHERE organization=$1 AND id=$2")
+            .bind(org).bind(id).fetch_one(&mut *tx).await?;
+        json!({"items":entries.into_iter().take(50).collect::<Vec<_>>(),"before":after,"paused":paused})
     } else {
         let (version,offset) = (query.version.ok_or(INVALID)?,query.offset.ok_or(INVALID)?);
         let Some((data,rest)) = reading::part(&mut tx,who,id,version,offset).await? else {

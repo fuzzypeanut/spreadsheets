@@ -33,8 +33,8 @@ pub(super) async fn reserve(app: &App, who: &Claims, id: Uuid, version: Option<i
 }
 
 impl Room {
-    /// For a request that stores the content. It keeps the turn until its transaction has ended.
-    pub(super) async fn turn(&self) -> Result<Option<tokio::sync::SemaphorePermit<'static>>,Fault> { Ok(json::turn(self.content).await?) }
+    /// For a request that stores the content and copies `other` bytes. It keeps the turn until its transaction has ended.
+    pub(super) async fn turn(&self, other: usize) -> Result<Option<tokio::sync::SemaphorePermit<'static>>,Fault> { Ok(json::turn(self.content.max(other)).await?) }
 
     /// The workbook is locked now. It may have grown since the memory was reserved.
     pub(super) async fn fits(&self, db: &mut PgConnection, who: &Claims, id: Uuid, version: Option<i64>, more: usize) -> Result<(),Fault> {
@@ -48,15 +48,15 @@ pub(super) async fn size(db: &mut PgConnection, who: &Claims, id: Uuid, version:
     let size: Option<i64> = sqlx::query_scalar(
         "SELECT base.bytes
             + (SELECT coalesce(sum(delta_bytes),0) FROM workbook_edit WHERE organization=$1 AND workbook_id=$2
-               AND revision>base.revision AND ($3::bigint IS NULL OR revision<=$3))
-            + (SELECT coalesce(sum(edits_bytes),0) FROM workbook_edit_archive WHERE organization=$1 AND workbook_id=$2
-               AND last_revision>base.revision AND ($3::bigint IS NULL OR first_revision<=$3))
+               AND revision>base.revision AND revision<=base.revision+$4 AND ($3::bigint IS NULL OR revision<=$3))
+            + (SELECT coalesce(sum(edits_bytes+coalesce(delta_bytes,0)),0) FROM workbook_edit_archive WHERE organization=$1 AND workbook_id=$2
+               AND last_revision>base.revision AND first_revision<=base.revision+$4 AND ($3::bigint IS NULL OR first_revision<=$3))
          FROM ((SELECT content_bytes::bigint AS bytes,checkpoint_revision AS revision FROM workbook
                 WHERE organization=$1 AND id=$2 AND $3::bigint IS NULL)
                UNION ALL
-               (SELECT content_bytes,revision FROM workbook_revision
+               (SELECT content_bytes,revision FROM workbook_snapshot
                 WHERE organization=$1 AND workbook_id=$2 AND revision<=$3 ORDER BY revision DESC LIMIT 1)) base")
-        .bind(&who.organization_id).bind(id).bind(version).fetch_optional(db).await?;
+        .bind(&who.organization_id).bind(id).bind(version).bind(edits::CHECKPOINT_INTERVAL).fetch_optional(db).await?;
     Ok(size.unwrap_or(0) as usize)
 }
 

@@ -15,7 +15,7 @@ pub(super) async fn upload(app:&App,who:&Claims,id:Uuid,method:Method,offset:Opt
         (&Method::POST,Some(length)) => Some(reading::room(who,length).await?),
         _ => None,
     };
-    let _turn = match &_room { Some(room) => room.turn().await?, None => None };
+    let _turn = match &_room { Some(room) => room.turn(0).await?, None => None };
     let mut tx=app.db.begin().await?;
     sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1,0))")
         .bind(format!("workbook-upload/{tenant}/{}",who.sub)).execute(&mut *tx).await?;

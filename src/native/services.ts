@@ -114,6 +114,11 @@ export function change<T>(request: Request, path: string, method: string, value?
   return request<T>(path,{method,headers,body});
 }
 
+/** The text for a refusal that trying again cannot change, or OTHERWISE. */
+export const explained=(error:unknown,otherwise:string)=>(error as {code?:string})?.code==='STORAGE_LIMIT'
+  ? 'The space for your workbooks is full, so no new one can be stored. Deleting workbooks does not free space. An administrator can raise the limit.'
+  : otherwise;
+
 export class SaveConflict extends Error {}
 export function hostedServices(request: Request, actor: string, organization:string, navigate: (path: string) => boolean): Services {
   request = watched(request);
@@ -231,10 +236,15 @@ export function hostedServices(request: Request, actor: string, organization:str
     },
     async createWorkbook(doc) {
       const bytes=new TextEncoder().encode(JSON.stringify(doc));
-      const created=bytes.length+1024<=gatewayLimit
-        ? await change<Summary>(request,api,'POST',{title:doc.title,content:doc})
-        : await uploadWorkbook(request,organization,actor,bytes);
-      navigate('/workbook/'+created.id);
+      try {
+        const created=bytes.length+1024<=gatewayLimit
+          ? await change<Summary>(request,api,'POST',{title:doc.title,content:doc})
+          : await uploadWorkbook(request,organization,actor,bytes);
+        navigate('/workbook/'+created.id);
+      } catch(error) {
+        const reason=explained(error,'');
+        throw reason ? new Error(reason) : error;
+      }
     },
     navigateWorkbook: id => navigate('/workbook/'+id),
     returnToLibrary: () => navigate('/'),
@@ -301,8 +311,13 @@ export function hostedServices(request: Request, actor: string, organization:str
       },
     },
     revisions:{
-      async list(id) {
-        const {items}=await request<{items:{revision:number;actor:string;changedAt:string}[]}>(path(id)+'&history=true');
+      paused:false,
+      more:false,
+      async list(id,before) {
+        const {items,before:next,paused}=await request<{items:{revision:number;actor:string;changedAt:string}[];before:number|null;paused?:boolean}>(
+          path(id)+'&history=true'+(before?'&before='+encodeURIComponent(before):''));
+        this.more=!!next;
+        this.paused=!!paused;
         return items.map(item=>({id:String(item.revision),docId:id,label:'Revision '+item.revision,author:item.actor===actor?'You':item.actor,createdAt:Date.parse(item.changedAt)}));
       },
       async create(id,doc) {

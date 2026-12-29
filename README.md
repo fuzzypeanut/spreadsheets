@@ -140,6 +140,16 @@ Pull requests use the platform revision in `compat/suite.json`. Weekly and manua
 
 Viewers and commenters read only the present workbook. The version history, earlier versions, the content of earlier edits and the discussions of removed sheets are for the owner and editors, because they can hold content that was removed before the workbook was shared. A large workbook is read in parts of one revision, which the service keeps for that member for ten minutes.
 
+Every accepted edit is stored at once, with its change only. After 16 edits, or sooner when they are large, the service stores the whole workbook again. The version history keeps such a whole workbook, with the up to 16 edits that follow it,
+
+- after an interval of five minutes, an hour from 64 MiB of such copies and a day from 256 MiB,
+- when the workbook has new work of another member: after a minute, or at once when 1000 or more cells were replaced since the last copy,
+- always before a large change: a restore, a whole save, a removed sheet with content, or an edit that replaces 1000 cells.
+
+Each of the three kinds has its own share for each workbook: 1 GiB, or a quarter of what all copies of the owner's workbooks have left of 20 GiB, and always at least 64 MiB. When a share is full, the oldest copy gives way to the new one. Copies from before large changes stay for 30 days. If they fill their share earlier, the history panel says so, and copies at intervals go on. Beside the history, the newest 16 MiB of edits stay for editors that were away. Sizes are those that PostgreSQL stores, after compression.
+
+A member can store workbooks of 10 GiB, not counting copies. A server administrator changes this in the setting "Workbook space of each member". At the limit, workbooks can still be read, edited and deleted, but no new ones stored. Deleted workbooks count, because their content stays in the database: deleting does not free space.
+
 ## Memory
 
 The service stays within the 384 MiB of its manifest. It checks a workbook while it reads the text and builds no general JSON tree. Before a request loads content, it reserves memory from budgets that all requests share (`backend/json.rs`, the same file as in Documents and Presentations). One member gets at most half of a budget. A request that gets no memory within two seconds is refused with 503 and can be tried again. `tests/limits.py`, which `tests/run-settings.sh` runs, sends the largest accepted requests one by one and at the same time.

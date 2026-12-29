@@ -76,6 +76,10 @@ async function editor() {
             const saved = window.writes.at(-1)?.values ?? {};
             return {revision:window.writes.length, values:saved};
           }
+          if (path.includes('history=true')) {
+            const entry = revision => ({revision, changedAt:'2026-01-01T00:00:00Z', actor:'one'});
+            return path.includes('before=8') ? {items:[entry(1)], before:null, paused:true} : {items:[9, 8].map(entry), before:8, paused:!!window.crowded};
+          }
           if (path.startsWith('/workbooks?')) return {id, revision:1, title:'Existing', content, role:window.role ?? 'owner',
             starred:false, preview:[], updatedAt:'2026-01-01T00:00:00Z', items:[], entries:[], peers:[], edits:[]};
           return {items:[], entries:[]};
@@ -119,7 +123,18 @@ async function editor() {
   // Members who may not edit do not get the version history, also when the role changes while the panel is open.
   const history = page.getByRole('button', {name:'Version history'});
   await history.click();
-  await page.getByRole('complementary', {name:'Version history'}).waitFor();
+  const versions = page.getByRole('complementary', {name:'Version history'});
+  await versions.getByText('Revision 8').waitFor();
+  assert.equal(await versions.getByText(/not always kept/).count(), 0);
+  await page.evaluate(() => { window.crowded = true; });
+  await history.click();
+  await history.click();
+  await versions.getByRole('status').getByText(/version before a large change is not always kept/).waitFor();
+  await versions.getByRole('button', {name:'Show older versions'}).click();
+  await versions.getByText('Revision 1').waitFor();
+  assert.deepEqual(await versions.getByText(/^Revision /).allTextContents(), ['Revision 9', 'Revision 8', 'Revision 1']);
+  assert.equal(await versions.getByRole('button', {name:'Show older versions'}).count(), 0);
+  console.log('PASS the version history shows older pages, and says when it has no space before large changes');
   await page.evaluate(() => { window.role = 'viewer'; });
   await page.getByRole('complementary', {name:'Version history'}).waitFor({state:'detached'});
   assert.equal(await history.count(), 0);

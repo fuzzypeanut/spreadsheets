@@ -25,8 +25,15 @@
   // ------------------------------------------------------------ history
   let revisions = $state<Revision[]>([]);
   let label = $state('');
-  async function loadRevs() {
-    if (app.docId) revisions = await app.services.revisions.list(app.docId);
+  let paused = $state(false);
+  let more = $state(false);
+  async function loadRevs(before?: string) {
+    if (!app.docId) return;
+    const service = app.services.revisions;
+    const page = await service.list(app.docId, before);
+    revisions = before ? [...revisions, ...page] : page;
+    paused = service.paused ?? false;
+    more = service.more ?? false;
   }
   $effect(() => {
     if (kind === 'history') loadRevs();
@@ -99,15 +106,17 @@
   </div>
   <p class="muted">Versions are stored on this device by the local adapter. Restoring keeps a copy of the current state first.</p>
   {:else}<p class="muted">Restoring creates a new workbook revision.</p>{/if}
+  {#if paused}<p class="muted" role="status">Many large changes were made in the last 30 days. Until space is free again, the version before a large change is not always kept. Versions at regular intervals are still kept.</p>{/if}
   {#each revisions as r (r.id)}
     <div class="card">
       <b>{r.label}</b>
       <span class="time">{new Date(r.createdAt).toLocaleString()} · {r.author}</span>
       <div class="acts">
-        <button class="btn" disabled={app.readOnly} onclick={() => (app.dialog = { kind: 'confirm', title: 'Restore this version?', message: `The spreadsheet will be replaced by the version from ${new Date(r.createdAt).toLocaleString()}. The current state is saved as a version first.`, okLabel: 'Restore', ok: () => app.restoreRevision(r).then(loadRevs) })}>Restore</button>
+        <button class="btn" disabled={app.readOnly} onclick={() => (app.dialog = { kind: 'confirm', title: 'Restore this version?', message: `The spreadsheet will be replaced by the version from ${new Date(r.createdAt).toLocaleString()}. The current state is saved as a version first.`, okLabel: 'Restore', ok: () => app.restoreRevision(r).then(() => loadRevs()) })}>Restore</button>
       </div>
     </div>
   {/each}
+  {#if more}<button class="btn" onclick={() => loadRevs(revisions.at(-1)?.id)}>Show older versions</button>{/if}
   {#if !revisions.length}<p class="muted">No saved versions yet. Versions are created when you edit and when you save one here.</p>{/if}
 {:else}
   <div class="form">

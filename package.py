@@ -67,13 +67,22 @@ manifest = {
                 "light",
                 "dark"
             ]
+        },
+        {
+            "id": "org.fuzzypeanut.spreadsheets.member-storage",
+            "title": "Workbook space of each member",
+            "description": "In GiB, from 1 to 10000. Without a value it is 10. At the limit a member cannot store new workbooks. Deleted workbooks count, versions in the history do not.",
+            "levels": [
+                "server"
+            ],
+            "type": "number"
         }
     ],
     "permissions": {"definitions": [{"id":action,"description":"Manage your own spreadsheets in this organization"}],
                     "requests": [{"id":action,"optional":False}]},
     "services": [{"id":"api","image":{"repository":repository,"digest":digest},"port":8080,
                   "health":{"liveness":health,"readiness":health},"resources":{"cpuMillis":500,"memoryMiB":384},
-                  "storage":{"database":True},"audit":True,"migration":{"targetRevision":"0013","mode":"expand"}}],
+                  "storage":{"database":True},"audit":True,"migration":{"targetRevision":"0014","mode":"expand"}}],
     "registrations": {"navigation":{"version":"1.0.0","parent":"org.fuzzypeanut.files"},
                       "contributions":[{"id":"open-editor","point":"org.fuzzypeanut.files.office-editors",
                                         "version":"1.0.0","handler":"open-editor","label":"Open in Spreadsheets",

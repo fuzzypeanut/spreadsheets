@@ -8,6 +8,8 @@ use validation::{CELLS, MAX_COLUMNS, MAX_ROWS};
 
 const FORMAT: &str = "fuzzypeanut-sheets";
 const MAX_CELL_EDITS: usize = 50_000;
+/// An edit that replaces or removes this many cells is a large change. A long cell counts as several.
+pub(super) const LARGE: usize = 1000;
 
 /// Room for the list of cells of a text, also while it grows. The smallest cell takes nine bytes of text.
 pub(super) fn cells_of(text: usize) -> usize { (text * 8).min(CELLS * size_of::<Cell>() * 3) }
@@ -72,6 +74,15 @@ impl Serialize for Book<'_> {
     }
 }
 
+/// The bytes of OLD that NEW does not have, whatever their order is. PostgreSQL writes keys and spaces in its own way.
+fn lost(old: &RawValue, new: Option<&RawValue>) -> usize {
+    let mut counts = [0_i64; 256];
+    for byte in old.get().bytes() { counts[byte as usize] += 1; }
+    for byte in new.map_or("",RawValue::get).bytes() { counts[byte as usize] -= 1; }
+    counts[b' ' as usize] = 0;
+    counts.into_iter().map(|count| count.max(0) as usize).sum()
+}
+
 /// Counts what would be written.
 struct Length(usize);
 impl std::io::Write for Length {
@@ -113,18 +124,22 @@ impl<'a> Book<'a> {
         Ok(())
     }
 
-    /// Applies a saved edit.
-    pub(super) fn apply(&mut self, delta: Delta<'a>) -> Result<(),Fault> {
+    /// Applies a saved edit. Returns how many cells and how many bytes of settings it replaces, and whether that is a large
+    /// change: many cells, or a sheet that is not empty.
+    pub(super) fn apply(&mut self, delta: Delta<'a>) -> Result<(usize,bool),Fault> {
         if delta.cells.0.iter().map(|edits| edits.entries.0.len()).sum::<usize>()>MAX_CELL_EDITS { return Err(INVALID); }
+        let (mut replaced, mut settings, mut removed) = (0,0,false);
         if let Some(headers) = delta.sheets {
             if headers.0.is_empty() { return Err(INVALID); }
-            let mut old: BTreeMap<_,_> = std::mem::take(&mut self.sheets).into_iter().map(|sheet| (sheet.id,sheet.cells)).collect();
+            let mut old: BTreeMap<_,_> = std::mem::take(&mut self.sheets).into_iter().map(|sheet| (sheet.id,(sheet.meta,sheet.cells))).collect();
             self.sheets = headers.0.into_iter().map(|SheetHeader {id,name,meta}| {
-                let cells = old.remove(&id).unwrap_or_default();
+                let cells = old.remove(&id).map(|(before,cells)| { settings += lost(before,Some(meta)); cells }).unwrap_or_default();
                 Sheet {id,name,meta,cells}
             }).collect();
+            settings += old.values().map(|(meta,_)| lost(meta,None)).sum::<usize>();
+            removed = old.values().any(|(_,cells)| !cells.is_empty());
         }
-        if let Some(names) = delta.names { self.names = names; }
+        if let Some(names) = delta.names { settings += lost(self.names,Some(names)); self.names = names; }
         if delta.active_sheet.is_some() { self.active_sheet = delta.active_sheet; }
         if delta.title.is_some() { self.title = delta.title; }
 
@@ -146,19 +161,25 @@ impl<'a> Book<'a> {
             for cell in existing {
                 while let Some(change) = changes.next_if(|(place,_)| *place<cell.place()) { cells.extend(added(change)); }
                 match changes.next_if(|(place,_)| *place==cell.place()) {
-                    Some(change) => cells.extend(added(change)),
+                    Some(change) => {
+                        replaced += 1;
+                        if cell.data.get().len()>256 { replaced += lost(cell.data,change.1)/32; }
+                        cells.extend(added(change))
+                    }
                     None => cells.push(cell),
                 }
             }
             cells.extend(changes.filter_map(added));
         }
-        Ok(())
+        Ok((replaced+settings,removed || replaced>=LARGE))
     }
 
-    /// Applies an edit from a member, whose values were checked. Refuses it when the workbook would break a rule.
-    pub(super) fn edit(&mut self, delta: Delta<'a>) -> Result<(),Fault> {
-        self.apply(delta)?;
-        self.check()
+    /// Applies an edit from a member, whose values were checked. Refuses it when the workbook would break a rule. Returns
+    /// what `apply` returns.
+    pub(super) fn edit(&mut self, delta: Delta<'a>) -> Result<(usize,bool),Fault> {
+        let replaced = self.apply(delta)?;
+        self.check()?;
+        Ok(replaced)
     }
 
     /// The size of the text that `text` returns.
@@ -350,6 +371,28 @@ mod tests {
         assert!(book.apply(delta).is_ok());
         let result: Value = serde_json::from_str(&book.text().ok().unwrap()).unwrap();
         assert_eq!(result["sheets"][0]["cells"],json!([[0,0,{"v":1}],[0,3,{"v":3}],[2,0,{"v":20}],[2,1,{"v":0}],[9,0,{"v":9}]]));
+    }
+
+    #[test]
+    fn knows_an_edit_that_replaces_a_large_part() {
+        let filled = |count: usize, data: &str| (0..count).map(|row| format!("[{row},0,{data}]")).collect::<Vec<_>>().join(",");
+        let replaced = |text: &str, delta: &str| Book::accept(text.as_bytes()).ok().unwrap().edit(Delta::accept(delta.as_bytes()).ok().unwrap().0).ok().unwrap();
+        let large = |text: &str, delta: &str| replaced(text,delta).1;
+        let text = cells(&format!("[{}]",filled(LARGE,r#"{"v":1}"#)));
+        let changed = |count: usize| format!(r#"{{"cells":[{{"sheet":"x","entries":[{}]}}]}}"#,filled(count,"null"));
+        assert!(large(&text,&changed(LARGE)) && !large(&text,&changed(LARGE-1)));
+        // New cells replace nothing.
+        assert!(!large(&cells("[]"),&changed(LARGE)));
+        let one: Value = serde_json::from_str(&sheet("x","x","[]")).unwrap();
+        let other = format!(r#"{{"cells":[],"sheets":[{{"id":"y","name":"Other","meta":{}}}]}}"#,one["meta"]);
+        assert!(large(&cells(r#"[[0,0,{"v":1}]]"#),&other) && !large(&cells("[]"),&other));
+        // A long text counts as several cells. Another order of its keys and more spaces are no change.
+        let long = cells(&format!(r#"[[0,0,{{"v":"{}","note":"n"}}]]"#,"x".repeat(32_000)));
+        assert!(large(&long,&changed(1)));
+        assert_eq!(replaced(&long,&format!(r#"{{"cells":[{{"sheet":"x","entries":[[0,0,{{"note": "n", "v": "{}"}}]]}}]}}"#,"x".repeat(32_000))),(1,false));
+        // A name that goes away counts with its bytes, and is no large change.
+        let named = cells("[]").replacen(r#""names":[]"#,r#""names":[{"name":"Total","sheetId":"x"}]"#,1);
+        assert_eq!(replaced(&named,r#"{"cells":[],"names":[]}"#),(30,false));
     }
 
     #[test]

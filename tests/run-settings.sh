@@ -133,6 +133,55 @@ echo "PASS no lock on a workbook waits for the groups of a member"
 database >/dev/null <<<"INSERT INTO workbook_group_grant (organization,workbook_id,group_id,role) SELECT organization, id, 'group-' || n, 'viewer' FROM workbook, generate_series(1,200) n WHERE title='Shared'"
 script=content fixture groups
 database >/dev/null <<<"DELETE FROM workbook_group_grant WHERE group_id LIKE 'group-%'"
+# The history. The sums that the service keeps must match the copies.
+script=history fixture begin
+counted() {
+    [[ $(database <<<"SELECT count(*) FROM workbook w, generate_series(1,3) k WHERE w.history_bytes[k] <> (SELECT coalesce(sum(r.bytes),0)
+        FROM workbook_revision r WHERE (r.organization,r.workbook_id,r.kind)=(w.organization,w.id,k))") == 0 ]] || { echo "FAIL the size of the history"; exit 1; }
+}
+older() { database <<<"UPDATE workbook_revision SET changed_at=changed_at-interval '$1'; UPDATE workbook SET checkpoint_at=checkpoint_at-interval '$1'" >/dev/null; }
+history="(SELECT id FROM workbook WHERE title='History' AND deleted_at IS NULL)"
+counted
+database <<<"INSERT INTO workbook_grant SELECT organization, id, '46de3c9a-04d8-41ce-a54e-dde67e4dcbac', 'editor' FROM workbook WHERE title IN ('History','Losses')" >/dev/null
+database <<<"UPDATE workbook SET checkpoint_at=now() WHERE title='Losses'" >/dev/null
+script=history fixture losses
+older '2 minutes'
+script=history fixture joined
+older '6 minutes'
+script=history fixture aged
+counted
+# Every copy from before a large change counts as if it had an equal part of 1 GiB.
+database >/dev/null <<SQL
+UPDATE workbook_revision SET bytes=1073741824/(SELECT count(*) FROM workbook_revision WHERE kind=3 AND workbook_id=$history)
+    WHERE kind=3 AND workbook_id=$history;
+UPDATE workbook SET history_bytes[3]=(SELECT sum(bytes) FROM workbook_revision WHERE kind=3 AND workbook_id=$history) WHERE id=$history;
+SQL
+script=history fixture crowded
+database <<<"UPDATE workbook_revision SET kept_at=kept_at-interval '31 days' WHERE workbook_id=$history AND kind=3
+    AND revision=(SELECT min(revision) FROM workbook_revision WHERE workbook_id=$history AND kind=3)" >/dev/null
+script=history fixture freed
+counted
+script=history fixture heavy
+[[ $(database <<<"SELECT sum(pg_column_size(a.edits)+coalesce(pg_column_size(a.delta),0)) BETWEEN 16777216 AND 25165824 FROM workbook_edit_archive a
+    JOIN workbook w ON (w.organization,w.id)=(a.organization,a.workbook_id) WHERE w.title='Heavy'
+    AND NOT EXISTS (SELECT FROM workbook_revision r WHERE (r.workbook_id,r.revision)=(a.workbook_id,coalesce(a.base,a.first_revision-1)))") == t ]]
+echo "PASS edits that the history leaves out give their space back"
+counted
+# The copies of a member take 40 GiB. They leave the space for workbooks alone.
+database <<<"UPDATE workbook SET history_bytes[1]=history_bytes[1]+42949672960 WHERE id=$history" >/dev/null
+script=history fixture room
+database <<<"UPDATE workbook SET history_bytes[1]=history_bytes[1]-42949672960 WHERE id=$history" >/dev/null
+# A space of nothing cannot be set. It stands for a full one.
+database <<<"UPDATE editor_settings SET choices=jsonb_set(choices,'{org.fuzzypeanut.spreadsheets.member-storage}','0') WHERE organization='' AND member=''" >/dev/null
+script=history fixture full
+database <<<"UPDATE editor_settings SET choices=jsonb_set(choices,'{org.fuzzypeanut.spreadsheets.member-storage}','20') WHERE organization='' AND member=''" >/dev/null
+[[ $(database <<'SQL'
+SELECT string_agg(has_table_privilege(runtime, name, 'DELETE, TRUNCATE')::text, '|' ORDER BY name)
+FROM (SELECT rolname AS runtime FROM pg_roles WHERE rolname IN ('fp_spreadsheets_r', 'fp_spreadsheets_runtime')) roles,
+    unnest(ARRAY['workbook_revision','workbook_edit_archive']) name
+SQL
+) == 'false|false' ]]
+echo "PASS the application itself cannot delete copies"
 script=limits fixture
 # Connections and buffers give the memory back.
 sleep 2
