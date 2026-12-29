@@ -1,4 +1,6 @@
 use super::*;
+use book::Book;
+use edits::Stored;
 
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -31,7 +33,7 @@ enum Operation { Rename, Duplicate, Validate, Sharing, Star, Restore, Edit, Comm
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Write { title: String, content: Value }
+struct Write<'a> { title: String, #[serde(borrow)] content: &'a RawValue }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Rename { title: String }
@@ -79,15 +81,16 @@ pub(super) async fn workbooks(
             Method::POST=>Some(bytes.as_ref()),
             _=>return Err(INVALID),
         };
-        return Ok(Json(live::sync(&app,&who,id,selected.since,position).await?).into_response());
+        return live::sync(&app,&who,id,selected.since,position).await;
     }
     if method == Method::GET {
-        return Ok(Json(read(&app, &who, selected).await?).into_response());
+        return read(&app, &who, selected).await;
     }
 
     if method == Method::POST && selected.id.is_none() && matches!(selected.operation,Some(Operation::Validate)) {
+        let _room = reading::room(&who,bytes.len()).await?;
         let data: Write = serde_json::from_slice(&bytes).map_err(|_| INVALID)?;
-        validation::workbook(&data.content)?;
+        Book::accept(data.content.get().as_bytes())?;
         return Ok(Json(json!({"valid":true})).into_response());
     }
 
@@ -112,6 +115,17 @@ pub(super) async fn workbooks(
     };
     if selected.version.is_some() && action != "restore" { return Err(INVALID); }
     if matches!(action, "delete" | "duplicate" | "restore" | "star" | "unstar") && !bytes.is_empty() { return Err(INVALID); }
+    if matches!(action, "rename" | "sharing") && bytes.len()>16*1024 { return Err(INVALID); }
+    if action == "edit" && bytes.len()>edits::MAX_DELTA { return Err(edits::LIMIT); }
+    let loads = matches!(action,"edit" | "rename" | "duplicate") || (action == "comment" && comments::adds(&bytes));
+    let room = match selected.id {
+        _ if matches!(action,"create" | "save") => Some(reading::room(&who,bytes.len()).await?),
+        Some(id) if action == "restore" => {
+            Some(reading::reserve(&app,&who,id,Some(selected.version.filter(|revision| *revision>0).ok_or(INVALID)?),0).await?)
+        }
+        Some(id) if loads => Some(reading::reserve(&app,&who,id,None,bytes.len()).await?),
+        _ => None,
+    };
     let request = unique_header(&headers, "idempotency-key").and_then(|x| Uuid::parse_str(x).ok()).ok_or(INVALID)?;
     let mut digest = Sha256::new();
     digest.update(serde_json::to_vec(&json!([action, selected.id, selected.version, expected])).map_err(|_| INVALID)?);
@@ -122,12 +136,12 @@ pub(super) async fn workbooks(
     sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1,0))")
         .bind(format!("{org}/{}:{request}",who.sub)).execute(&mut *tx).await?;
     let mut resource_role = None;
-    let mut current = if let Some(id)=selected.id {
+    let current = if let Some(id)=selected.id {
         // The content is read below, once the request is neither a replay nor out of date.
-        let row: (Uuid,i64,String,Value,bool,i64) = sqlx::query_as(
-            "SELECT actor,revision,title,'null'::jsonb,deleted_at IS NOT NULL,checkpoint_revision FROM workbook WHERE organization=$1 AND id=$2 FOR UPDATE")
+        let row: (Uuid,i64,String,bool,i64) = sqlx::query_as(
+            "SELECT actor,revision,title,deleted_at IS NOT NULL,checkpoint_revision FROM workbook WHERE organization=$1 AND id=$2 FOR UPDATE")
             .bind(org).bind(id).fetch_optional(&mut *tx).await?.ok_or(MISSING)?;
-        let role = if row.4 {
+        let role = if row.3 {
             if action != "delete" || row.0 != who.sub { return Err(MISSING); }
             "owner".to_owned()
         } else {
@@ -158,22 +172,24 @@ pub(super) async fn workbooks(
         return Ok(reply(action, response));
     }
 
-    if let Some((_, revision, _, _, deleted,_)) = current.as_ref() {
+    if let Some((_, revision, _, deleted, _)) = current.as_ref() {
         if *deleted { return Err(MISSING); }
         if requires_revision && expected != Some(*revision) { return Err(STALE); }
     }
-    if let Some((_, _, _, content, _, _)) = current.as_mut().filter(|_| matches!(action,"rename"|"duplicate"|"edit"|"comment")) {
-        *content = sqlx::query_scalar("SELECT content FROM workbook WHERE organization=$1 AND id=$2")
-            .bind(org).bind(selected.id).fetch_one(&mut *tx).await?;
-    }
+    let stored = match selected.id {
+        Some(id) if loads => {
+            room.as_ref().ok_or(UNAVAILABLE)?.fits(&mut tx,&who,id,None,bytes.len()).await?;
+            Some(present(&mut tx,org,id).await?)
+        }
+        _ => None,
+    };
     if let Some(id) = selected.id {
         if matches!(action, "sharing" | "star" | "unstar" | "comment") {
             let (logged, response) = if action == "sharing" {
                 (sharing::grant(&app, &mut tx, &who, id, &bytes).await?, json!({"saved":true}))
             } else if action=="comment" {
-                let (_,revision,_,snapshot,_,checkpoint)=current.ok_or(MISSING)?;
-                let content=edits::materialize(&mut tx,org,id,checkpoint,revision,snapshot).await?;
-                comments::change(&mut tx,&who,id,resource_role.as_deref().ok_or(MISSING)?,&content,&bytes).await?
+                let book=stored.as_ref().map(Stored::book).transpose()?;
+                comments::change(&mut tx,&who,id,resource_role.as_deref().ok_or(MISSING)?,book.as_ref(),&bytes).await?
             } else {
                 let sql = if action == "star" {
                     "INSERT INTO workbook_star (organization,workbook_id,actor) VALUES ($1,$2,$3) ON CONFLICT DO NOTHING"
@@ -189,74 +205,83 @@ pub(super) async fn workbooks(
         }
     }
     let owner = current.as_ref().map_or(who.sub, |r|r.0);
-    if let Some((_, revision, _, content, _, checkpoint)) = current.as_mut() {
-        if matches!(action,"rename"|"duplicate"|"edit") {
-            *content = edits::materialize(&mut tx,org,selected.id.ok_or(INVALID)?,*checkpoint,*revision,content.take()).await?;
-        }
-    }
     let id = if action == "duplicate" { Uuid::new_v4() } else { selected.id.unwrap_or_else(Uuid::new_v4) };
     let revision = if matches!(action,"create" | "duplicate") { 1 } else { expected.ok_or(INVALID)? + 1 };
     if action == "edit" {
-        let (_, _, _, mut content, _, checkpoint) = current.ok_or(MISSING)?;
-        let delta = edits::validate_delta(&bytes)?;
-        edits::apply(&mut content,delta.clone())?;
-        validation::workbook(&content)?;
-        let name = title(&content["title"])?;
-        let preview = preview(&content);
-        let size = serde_json::to_vec(&content).map_err(|_| INVALID)?.len();
-        if size>MAX_CONTENT { return Err(Fault(StatusCode::PAYLOAD_TOO_LARGE,"WORKBOOK_LIMIT","This workbook exceeds the current storage limit.")); }
+        let checkpoint = current.ok_or(MISSING)?.4;
+        let stored = stored.ok_or(MISSING)?;
+        let mut book = stored.book()?;
+        let (delta,written) = edits::accept(&bytes)?;
+        book.edit(delta)?;
+        let name = title(book.title.as_deref())?.to_owned();
+        let preview = book.preview();
+        // Stored numbers are written out already, those of this edit are not.
+        if book.length()?+written.saturating_sub(bytes.len())>MAX_CONTENT { return Err(LIMIT); }
+        let due = revision-checkpoint>=edits::CHECKPOINT_INTERVAL || stored.pending()+written>=edits::CHECKPOINT_BYTES;
+        let content = if due { Some(book.text()?) } else { None };
+        drop(book);
+        drop(stored);
 
-        sqlx::query("INSERT INTO workbook_edit(organization,workbook_id,revision,actor,delta) VALUES ($1,$2,$3,$4,$5)")
-            .bind(org).bind(id).bind(revision).bind(who.sub).bind(delta).execute(&mut *tx).await?;
-        if revision-checkpoint >= edits::CHECKPOINT_INTERVAL {
-            sqlx::query("INSERT INTO workbook_revision(organization,actor,workbook_id,revision,title,content,changed_by) VALUES ($1,$2,$3,$4,$5,$6,$7)")
-                .bind(org).bind(owner).bind(id).bind(revision).bind(name).bind(&content).bind(who.sub).execute(&mut *tx).await?;
-            sqlx::query("UPDATE workbook SET content=$4,checkpoint_revision=$5,revision=$5 WHERE organization=$1 AND actor=$2 AND id=$3")
-                .bind(org).bind(owner).bind(id).bind(&content).bind(revision).execute(&mut *tx).await?;
-            edits::compact(&mut tx,org,id,checkpoint,revision).await?;
-        }
+        let size: i32 = sqlx::query_scalar("INSERT INTO workbook_edit(organization,workbook_id,revision,actor,delta)
+            VALUES ($1,$2,$3,$4,$5::text::jsonb) RETURNING delta_bytes")
+            .bind(org).bind(id).bind(revision).bind(who.sub).bind(std::str::from_utf8(&bytes).map_err(|_| INVALID)?)
+            .fetch_one(&mut *tx).await?;
+        if size as usize>edits::MAX_DELTA*4 { return Err(edits::LIMIT); }
         sqlx::query("UPDATE workbook SET title=$4,revision=$5,preview=$6,updated_at=now() WHERE organization=$1 AND actor=$2 AND id=$3")
             .bind(org).bind(owner).bind(id).bind(name).bind(revision).bind(preview).execute(&mut *tx).await?;
+        if let Some(content) = content {
+            let size: i32 = sqlx::query_scalar("UPDATE workbook SET content=$4::text::jsonb,checkpoint_revision=revision
+                WHERE organization=$1 AND actor=$2 AND id=$3 RETURNING content_bytes")
+                .bind(org).bind(owner).bind(id).bind(content).fetch_one(&mut *tx).await?;
+            record_revision(&mut tx,&who,id,size).await?;
+            edits::compact(&mut tx,org,id,checkpoint,revision).await?;
+        }
     } else if action == "delete" {
         sqlx::query("UPDATE workbook SET deleted_at=now(),revision=$4 WHERE organization=$1 AND actor=$2 AND id=$3")
             .bind(org).bind(owner).bind(id).bind(revision).execute(&mut *tx).await?;
     } else {
-        if let Some((_, revision, _, _, _, checkpoint))=current.as_ref() {
+        if let Some((_, revision, _, _, checkpoint))=current.as_ref() {
             if action!="duplicate" && revision>checkpoint {
                 edits::compact(&mut tx,org,id,*checkpoint,*revision).await?;
             }
         }
-        let (name, mut content) = match action {
+        let restored = if action == "restore" {
+            let version = selected.version.ok_or(INVALID)?;
+            room.as_ref().ok_or(UNAVAILABLE)?.fits(&mut tx,&who,id,Some(version),0).await?;
+            Some(at_revision(&mut tx,org,owner,id,version).await?)
+        } else { stored };
+        let (name, mut book) = match action {
             "rename" => {
                 let renamed: Rename = serde_json::from_slice(&bytes).map_err(|_| INVALID)?;
-                (renamed.title, current.ok_or(MISSING)?.3)
+                (renamed.title, restored.as_ref().ok_or(MISSING)?.book()?)
             }
             "restore" => {
-                let version = selected.version.filter(|revision| *revision > 0).ok_or(INVALID)?;
-                let restored = at_revision(&mut tx,org,owner,id,version).await?;
-                (restored["title"].as_str().ok_or(INVALID)?.to_owned(),restored)
+                let book = restored.as_ref().ok_or(MISSING)?.book()?;
+                (book.title.clone().ok_or(INVALID)?,book)
             }
             "duplicate" => {
-                let (_, _, title, content, _, _) = current.ok_or(MISSING)?;
-                (format!("Copy of {}",title.chars().take(245).collect::<String>()), content)
+                let title = current.ok_or(MISSING)?.2;
+                (format!("Copy of {}",title.chars().take(245).collect::<String>()), restored.as_ref().ok_or(MISSING)?.book()?)
             }
             _ => {
                 let data: Write = serde_json::from_slice(&bytes).map_err(|_| INVALID)?;
-                validation::workbook(&data.content)?;
-                (data.title,data.content)
+                (data.title,Book::accept(data.content.get().as_bytes())?)
             }
         };
         let name = name.trim();
         if name.is_empty() || name.chars().count() > 256 || name.chars().any(char::is_control) { return Err(INVALID); }
-        content.as_object_mut().ok_or(INVALID)?.insert("title".into(),json!(name));
-        let preview=preview(&content);
+        book.title = Some(name.to_owned());
+        let (content, preview) = (book.text()?,book.preview());
+        drop(book);
+        drop(restored);
         if revision == 1 {
-            insert_workbook(&mut tx,org,owner,id,name,&content,&preview).await?;
+            insert_workbook(&mut tx,&who,id,name,content,&preview).await?;
         } else {
-            sqlx::query("UPDATE workbook SET title=$4,content=$5,revision=$6,checkpoint_revision=$6,preview=$7,updated_at=now() WHERE organization=$1 AND actor=$2 AND id=$3")
-                .bind(org).bind(owner).bind(id).bind(name).bind(&content).bind(revision).bind(preview).execute(&mut *tx).await?;
+            let size: i32 = sqlx::query_scalar("UPDATE workbook SET title=$4,content=$5::text::jsonb,revision=$6,checkpoint_revision=$6,
+                preview=$7,updated_at=now() WHERE organization=$1 AND actor=$2 AND id=$3 RETURNING content_bytes")
+                .bind(org).bind(owner).bind(id).bind(name).bind(content).bind(revision).bind(preview).fetch_one(&mut *tx).await?;
+            record_revision(&mut tx,&who,id,size).await?;
         }
-        record_revision(&mut tx,&who,owner,id,revision,name,&content).await?;
     }
     let response = json!({"id":id,"revision":revision});
     record(&mut tx,&who,request,id,&digest,action,&response).await?;
@@ -264,50 +289,42 @@ pub(super) async fn workbooks(
     Ok(reply(action,response))
 }
 
-pub(super) async fn insert_workbook(db: &mut sqlx::PgConnection, org: &str, owner: Uuid, id: Uuid,
-    title: &str, content: &Value, preview: &Value) -> Result<(),Fault>
+/// A new workbook of this member, with its first revision.
+pub(super) async fn insert_workbook(db: &mut sqlx::PgConnection, who: &Claims, id: Uuid, title: &str, content: String,
+    preview: &Value) -> Result<(),Fault>
 {
-    sqlx::query("INSERT INTO workbook (organization,actor,id,title,content,revision,preview) VALUES ($1,$2,$3,$4,$5,1,$6)")
-        .bind(org).bind(owner).bind(id).bind(title).bind(content).bind(preview).execute(db).await?;
+    let size: i32 = sqlx::query_scalar("INSERT INTO workbook (organization,actor,id,title,content,revision,preview)
+        VALUES ($1,$2,$3,$4,$5::text::jsonb,1,$6) RETURNING content_bytes")
+        .bind(&who.organization_id).bind(who.sub).bind(id).bind(title).bind(content).bind(preview).fetch_one(&mut *db).await?;
+    record_revision(db,who,id,size).await
+}
+
+/// Keeps the content that the workbook has now as a revision.
+async fn record_revision(db: &mut sqlx::PgConnection, who: &Claims, id: Uuid, size: i32) -> Result<(),Fault> {
+    if size>reading::MAX_STORED { return Err(LIMIT); }
+    sqlx::query("INSERT INTO workbook_revision (organization,actor,workbook_id,revision,title,content,changed_by)
+        SELECT organization,actor,id,revision,title,content,$3 FROM workbook WHERE organization=$1 AND id=$2")
+        .bind(&who.organization_id).bind(id).bind(who.sub).execute(db).await?;
     Ok(())
 }
 
-pub(super) async fn record_revision(db: &mut sqlx::PgConnection, who: &Claims, owner: Uuid,
-    id: Uuid, revision: i64, title: &str, content: &Value) -> Result<(),Fault>
-{
-    sqlx::query("INSERT INTO workbook_revision (organization,actor,workbook_id,revision,title,content,changed_by) VALUES ($1,$2,$3,$4,$5,$6,$7)")
-        .bind(&who.organization_id).bind(owner).bind(id).bind(revision).bind(title).bind(content).bind(who.sub).execute(db).await?;
-    Ok(())
-}
-
-pub(super) fn preview(workbook:&Value) -> Value {
-    let mut grid=vec![vec![String::new();4];3];
-    let Some(cells)=workbook["sheets"][0]["cells"].as_array() else { return json!([]); };
-    let mut visible=0;
-    for cell in cells {
-        let (Some(r),Some(c))=(cell[0].as_u64(),cell[1].as_u64()) else { continue; };
-        if r>=3 || c>=4 { continue; }
-        let data=&cell[2];
-        let label = if let Some(formula)=data["f"].as_str() { format!("={formula}") }
-            else if let Some(text)=data["v"].as_str() { text.to_owned() }
-            else if data["v"].is_number() || data["v"].is_boolean() { data["v"].to_string() }
-            else { continue; };
-        grid[r as usize][c as usize]=label.chars().take(24).collect();
-        visible+=1;
-        if visible==12 { break; }
-    }
-    if visible==0 { json!([]) } else { json!(grid) }
-}
-
-pub(super) fn title(value: &Value) -> Result<&str,Fault> {
-    value.as_str().filter(|name| !name.is_empty() && name.trim()==*name &&
+pub(super) fn title(value: Option<&str>) -> Result<&str,Fault> {
+    value.filter(|name| !name.is_empty() && name.trim()==*name &&
         name.chars().count()<=256 && !name.chars().any(char::is_control)).ok_or(INVALID)
 }
 
+/// The workbook as it is now. The caller has reserved the memory.
+pub(super) async fn present(db: &mut sqlx::PgConnection, tenant: &str, id: Uuid) -> Result<Stored,Fault> {
+    let (snapshot,revision,checkpoint): (String,i64,i64) = sqlx::query_as(
+        "SELECT content::text,revision,checkpoint_revision FROM workbook WHERE organization=$1 AND id=$2")
+        .bind(tenant).bind(id).fetch_optional(&mut *db).await?.ok_or(MISSING)?;
+    Stored::load(db,tenant,id,checkpoint,revision,snapshot).await
+}
+
 async fn at_revision(db: &mut sqlx::PgConnection, tenant: &str, owner: Uuid, id: Uuid, revision: i64)
-    -> Result<Value,Fault>
+    -> Result<Stored,Fault>
 {
-    let (base,content): (i64,Value) = sqlx::query_as("SELECT revision,content FROM workbook_revision
+    let (base,content): (i64,String) = sqlx::query_as("SELECT revision,content::text FROM workbook_revision
         WHERE organization=$1 AND actor=$2 AND workbook_id=$3 AND revision<=$4 ORDER BY revision DESC LIMIT 1")
         .bind(tenant).bind(owner).bind(id).bind(revision).fetch_optional(&mut *db).await?.ok_or(MISSING)?;
     if base != revision {
@@ -315,7 +332,7 @@ async fn at_revision(db: &mut sqlx::PgConnection, tenant: &str, owner: Uuid, id:
             .bind(tenant).bind(id).bind(revision).fetch_one(&mut *db).await?;
         if !exists { return Err(MISSING); }
     }
-    edits::materialize(db,tenant,id,base,revision,content).await
+    Stored::load(db,tenant,id,base,revision,content).await
 }
 
 pub(super) async fn record(tx: &mut sqlx::PgConnection, who: &Claims, request: Uuid, id: Uuid, digest: &[u8],
@@ -332,78 +349,109 @@ fn reply(action: &str, body: Value) -> Response {
     (status, Json(body)).into_response()
 }
 
-async fn read(app: &App, who: &Claims, query: Selection) -> Result<Value,Fault> {
-    let db = &app.db;
-    let org = &who.organization_id;
+async fn read(app: &App, who: &Claims, query: Selection) -> Result<Response,Fault> {
     if let Some(id) = query.id {
-        let mut tx = db.begin().await?;
-        let (owner, current_title, snapshot, revision, checkpoint): (Uuid,String,Value,i64,i64) = sqlx::query_as(
-            "SELECT actor,title,content,revision,checkpoint_revision FROM workbook
-             WHERE organization=$1 AND id=$2 AND deleted_at IS NULL FOR SHARE")
-            .bind(org).bind(id).fetch_optional(&mut *tx).await?.ok_or(MISSING)?;
-        let role = sharing::role(app, &mut tx, who, id).await?;
-        if matches!(query.operation, Some(Operation::Sharing)) {
-            if role != "owner" { return Err(DENIED); }
-            return sharing::grants(app, &mut tx, who, id).await;
+        // The parts after the first one are normally kept for this member.
+        let kept = matches!(query.operation,Some(Operation::Chunk)) && query.version.is_some() && query.offset.is_some_and(|offset| offset>0);
+        if kept || query.history || matches!(query.operation,Some(Operation::Sharing | Operation::Comment)) {
+            if let Some(answer) = parts(app,who,id,&query).await? { return Ok(answer); }
         }
-        if matches!(query.operation,Some(Operation::Comment)) {
-            return comments::list(&mut tx,who,id,&role,query.sheet.as_deref().ok_or(INVALID)?).await;
-        }
-        let earlier = reading::earlier(&role);
-        if query.history {
-            if !earlier { return Err(DENIED); }
-            let entries: Vec<Value> = sqlx::query_scalar(
-                "SELECT jsonb_build_object('revision',history.revision,'changedAt',history.changed_at,'actor',history.actor)
-                 FROM (
-                    SELECT revision,changed_at,actor FROM workbook_edit_history WHERE organization=$1 AND workbook_id=$3
-                    UNION ALL
-                    SELECT r.revision,r.changed_at,COALESCE(r.changed_by,r.actor) FROM workbook_revision r WHERE
-                        r.organization=$1 AND r.actor=$2 AND r.workbook_id=$3 AND NOT EXISTS(
-                            SELECT 1 FROM workbook_edit_history e WHERE (e.organization,e.workbook_id,e.revision)=
-                                (r.organization,r.workbook_id,r.revision))
-                 ) history
-                 WHERE ($4::bigint IS NULL OR revision<$4) ORDER BY revision DESC LIMIT 51")
-                .bind(org).bind(owner).bind(id).bind(query.before).fetch_all(&mut *tx).await?;
-            let after = (entries.len()>50).then(|| entries[49]["revision"].clone());
-            return Ok(json!({"items":entries.into_iter().take(50).collect::<Vec<_>>(),"before":after}));
-        }
-        if let (Some(Operation::Chunk),Some(version),Some(offset)) = (query.operation,query.version,query.offset.filter(|offset| *offset>0)) {
-            if let Some((data,rest)) = reading::part(&mut tx,who,id,version,offset).await? {
-                tx.commit().await?;
-                return Ok(chunk(id,version,&current_title,&role,offset,&data,rest));
-            }
-            // The part kept for this member has expired, and the workbook has changed since.
-            if version<revision && !earlier { return Err(STALE); }
-        }
-        let (title, content, revision) = if let Some(version) = query.version {
-            if version<1 || version>revision { return Err(MISSING); }
-            if version<revision && !earlier { return Err(DENIED); }
-            let content=at_revision(&mut tx,org,owner,id,version).await?;
-            (content["title"].as_str().ok_or(INVALID)?.to_owned(),content,version)
-        } else {
-            let content=edits::materialize(&mut tx,org,id,checkpoint,revision,snapshot).await?;
-            (current_title,content,revision)
-        };
-        if matches!(query.operation,Some(Operation::Chunk)) {
-            let offset=query.offset.unwrap_or_default();
-            if offset>0 && query.version.is_none() { return Err(INVALID); }
-            let encoded=serde_json::to_vec(&content).map_err(|_| UNAVAILABLE)?;
-            let remaining=encoded.get(offset..).ok_or(INVALID)?;
-            let length=remaining.len().min(reading::CHUNK);
-            if length<remaining.len() { reading::begin(&mut tx,who,id,revision,&encoded).await?; }
-            tx.commit().await?;
-            return Ok(chunk(id,revision,&title,&role,offset,&remaining[..length],remaining.len()-length));
-        }
-        let full=json!({"id":id,"revision":revision,"title":title,"content":content,"role":role});
-        if serde_json::to_vec(&full).map_err(|_|UNAVAILABLE)?.len()>4*1024*1024 {
-            return Err(Fault(StatusCode::PAYLOAD_TOO_LARGE,"USE_WORKBOOK_CHUNKS","Open this workbook using its bounded loading route."));
-        }
-        return Ok(full);
+        return content(app,who,id,query).await;
     }
     let mut items = listing(app,who,query,26).await?;
     let next = (items.len()>25).then(|| items[24].id);
     items.truncate(25);
-    Ok(json!({"items":items,"nextCursor":next}))
+    Ok(Json(json!({"items":items,"nextCursor":next})).into_response())
+}
+
+/// What can be read without loading the workbook. Nothing when the requested part is no longer kept.
+async fn parts(app: &App, who: &Claims, id: Uuid, query: &Selection) -> Result<Option<Response>,Fault> {
+    let org = &who.organization_id;
+    let memory = json::ANSWERS.reserve(Some(who.sub),ANSWER).await?;
+    let mut tx = app.db.begin().await?;
+    let (owner, title, revision): (Uuid,String,i64) = sqlx::query_as(
+        "SELECT actor,title,revision FROM workbook WHERE organization=$1 AND id=$2 AND deleted_at IS NULL FOR SHARE")
+        .bind(org).bind(id).fetch_optional(&mut *tx).await?.ok_or(MISSING)?;
+    let role = sharing::role(app, &mut tx, who, id).await?;
+    let answer = if matches!(query.operation, Some(Operation::Sharing)) {
+        if role != "owner" { return Err(DENIED); }
+        sharing::grants(app, &mut tx, who, id).await?
+    } else if matches!(query.operation,Some(Operation::Comment)) {
+        comments::list(&mut tx,who,id,&role,query.sheet.as_deref().ok_or(INVALID)?).await?
+    } else if query.history {
+        if !reading::earlier(&role) { return Err(DENIED); }
+        let entries: Vec<Value> = sqlx::query_scalar(
+            "SELECT jsonb_build_object('revision',history.revision,'changedAt',history.changed_at,'actor',history.actor)
+             FROM (
+                SELECT revision,changed_at,actor FROM workbook_edit_history WHERE organization=$1 AND workbook_id=$3
+                UNION ALL
+                SELECT r.revision,r.changed_at,COALESCE(r.changed_by,r.actor) FROM workbook_revision r WHERE
+                    r.organization=$1 AND r.actor=$2 AND r.workbook_id=$3 AND NOT EXISTS(
+                        SELECT 1 FROM workbook_edit_history e WHERE (e.organization,e.workbook_id,e.revision)=
+                            (r.organization,r.workbook_id,r.revision))
+             ) history
+             WHERE ($4::bigint IS NULL OR revision<$4) ORDER BY revision DESC LIMIT 51")
+            .bind(org).bind(owner).bind(id).bind(query.before).fetch_all(&mut *tx).await?;
+        let after = (entries.len()>50).then(|| entries[49]["revision"].clone());
+        json!({"items":entries.into_iter().take(50).collect::<Vec<_>>(),"before":after})
+    } else {
+        let (version,offset) = (query.version.ok_or(INVALID)?,query.offset.ok_or(INVALID)?);
+        let Some((data,rest)) = reading::part(&mut tx,who,id,version,offset).await? else {
+            // The part kept for this member has expired, and the workbook has changed since.
+            if version<revision && !reading::earlier(&role) { return Err(STALE); }
+            return Ok(None);
+        };
+        chunk(id,version,&title,&role,offset,&data,rest)
+    };
+    tx.commit().await?;
+    Ok(Some(Json(answer).into_response().map(|body| json::hold(body,memory))))
+}
+
+/// The largest answer in one piece. A larger workbook is read in parts.
+const MAX_ANSWER: usize = 4 * 1024 * 1024;
+/// Memory for one part of a workbook, with its encoded copies, or for a list.
+const ANSWER: usize = 2 * 1024 * 1024;
+
+async fn content(app: &App, who: &Claims, id: Uuid, query: Selection) -> Result<Response,Fault> {
+    let org = &who.organization_id;
+    let whole = !matches!(query.operation,Some(Operation::Chunk));
+    let memory = json::ANSWERS.reserve(Some(who.sub),if whole { MAX_ANSWER } else { ANSWER }).await?;
+    let room = reading::reserve(app,who,id,query.version,0).await?;
+    let mut tx = app.db.begin().await?;
+    let (owner, title, revision): (Uuid,String,i64) = sqlx::query_as(
+        "SELECT actor,title,revision FROM workbook WHERE organization=$1 AND id=$2 AND deleted_at IS NULL FOR SHARE")
+        .bind(org).bind(id).fetch_optional(&mut *tx).await?.ok_or(MISSING)?;
+    let role = sharing::role(app, &mut tx, who, id).await?;
+    if let Some(version) = query.version {
+        if version<1 || version>revision { return Err(MISSING); }
+        if version<revision && !reading::earlier(&role) { return Err(DENIED); }
+    }
+    room.fits(&mut tx,who,id,query.version,0).await?;
+    let (stored, title, revision) = match query.version {
+        Some(version) => {
+            let stored = at_revision(&mut tx,org,owner,id,version).await?;
+            let title = stored.book()?.title.ok_or(INVALID)?;
+            (stored,title,version)
+        }
+        None => (present(&mut tx,org,id).await?,title,revision),
+    };
+    let encoded = stored.text()?;
+    if !whole {
+        let offset = query.offset.unwrap_or_default();
+        if offset>0 && query.version.is_none() { return Err(INVALID); }
+        let remaining = encoded.as_bytes().get(offset..).ok_or(INVALID)?;
+        let length = remaining.len().min(reading::CHUNK);
+        if length<remaining.len() { reading::begin(&mut tx,who,id,revision,encoded.as_bytes()).await?; }
+        tx.commit().await?;
+        let answer = chunk(id,revision,&title,&role,offset,&remaining[..length],remaining.len()-length);
+        return Ok(Json(answer).into_response().map(|body| json::hold(body,memory)));
+    }
+    let head = json!({"id":id,"revision":revision,"title":title,"role":role}).to_string();
+    let head = format!("{},\"content\":",head.trim_end_matches('}'));
+    if head.len()+encoded.len()+1>MAX_ANSWER {
+        return Err(Fault(StatusCode::PAYLOAD_TOO_LARGE,"USE_WORKBOOK_CHUNKS","Open this workbook using its bounded loading route."));
+    }
+    Ok(([(header::CONTENT_TYPE,"application/json")],json::answer([head,encoded,"}".into()],memory)).into_response())
 }
 
 fn chunk(id: Uuid, revision: i64, title: &str, role: &str, offset: usize, data: &[u8], rest: usize) -> Value {

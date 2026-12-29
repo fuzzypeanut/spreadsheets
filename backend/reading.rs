@@ -1,4 +1,5 @@
 use super::*;
+use json::{Permit, WORK};
 use sqlx::PgConnection;
 
 pub(super) const CHUNK: usize = 512 * 1024;
@@ -7,6 +8,54 @@ const KEPT: i64 = 4;
 
 /// Only the owner and editors may read earlier versions. They can hold content that was removed before the workbook was shared.
 pub(super) fn earlier(role: &str) -> bool { matches!(role, "owner" | "editor") }
+
+/// Numbers such as 1e300 are stored with all their digits. Content that grows beyond this is refused when it is saved.
+pub(super) const MAX_STORED: i32 = 40 * 1024 * 1024;
+
+/// The memory for content of this size: the copies on the way from or to the database, and the list of cells.
+pub(super) fn memory(content: usize) -> usize { content * 3 + book::cells_of(content) + 64 * 1024 }
+
+/// Memory for the content that one request works on.
+pub(super) struct Room { _permit: Permit, bytes: usize }
+
+/// For content that comes with the request. Must run before the request takes a database connection.
+pub(super) async fn room(who: &Claims, content: usize) -> Result<Room,Fault> {
+    let bytes = memory(content).min(WORK.total());
+    Ok(Room {_permit:WORK.reserve(Some(who.sub),bytes).await?,bytes})
+}
+
+/// For a stored workbook, or one of its earlier versions, together with `more` bytes of changes.
+pub(super) async fn reserve(app: &App, who: &Claims, id: Uuid, version: Option<i64>, more: usize) -> Result<Room,Fault> {
+    let size = size(&mut *app.db.acquire().await?,who,id,version).await?;
+    if size > MAX_STORED as usize * 2 { return Err(LIMIT); }
+    // Edits that others save meanwhile fit into the room. `fits` checks that.
+    room(who,size+more+size.min(1024*1024)).await
+}
+
+impl Room {
+    /// The workbook is locked now. It may have grown since the memory was reserved.
+    pub(super) async fn fits(&self, db: &mut PgConnection, who: &Claims, id: Uuid, version: Option<i64>, more: usize) -> Result<(),Fault> {
+        let needed = memory(size(db,who,id,version).await? + more).min(WORK.total());
+        if self.bytes < needed { Err(UNAVAILABLE) } else { Ok(()) }
+    }
+}
+
+/// The stored snapshot and the edits after it, up to the version. Zero for an unknown workbook, which is refused later.
+pub(super) async fn size(db: &mut PgConnection, who: &Claims, id: Uuid, version: Option<i64>) -> Result<usize,Fault> {
+    let size: Option<i64> = sqlx::query_scalar(
+        "SELECT base.bytes
+            + (SELECT coalesce(sum(delta_bytes),0) FROM workbook_edit WHERE organization=$1 AND workbook_id=$2
+               AND revision>base.revision AND ($3::bigint IS NULL OR revision<=$3))
+            + (SELECT coalesce(sum(edits_bytes),0) FROM workbook_edit_archive WHERE organization=$1 AND workbook_id=$2
+               AND last_revision>base.revision AND ($3::bigint IS NULL OR first_revision<=$3))
+         FROM ((SELECT content_bytes::bigint AS bytes,checkpoint_revision AS revision FROM workbook
+                WHERE organization=$1 AND id=$2 AND $3::bigint IS NULL)
+               UNION ALL
+               (SELECT content_bytes,revision FROM workbook_revision
+                WHERE organization=$1 AND workbook_id=$2 AND revision<=$3 ORDER BY revision DESC LIMIT 1)) base")
+        .bind(&who.organization_id).bind(id).bind(version).fetch_optional(db).await?;
+    Ok(size.unwrap_or(0) as usize)
+}
 
 /// One part of a revision that this member began to read, with the number of bytes that follow it.
 pub(super) async fn part(db: &mut PgConnection, who: &Claims, id: Uuid, revision: i64, offset: usize)

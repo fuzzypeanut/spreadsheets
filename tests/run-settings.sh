@@ -48,7 +48,8 @@ docker run -d --name "$project-authorization" --network "${project}_postgres" --
     "$authorization" >/dev/null
 docker run --rm --network "${project}_postgres" -v "$root/client:/fixture:ro" \
     -e FP_DATABASE_URL_FILE=/fixture/spreadsheets-migration "$spreadsheets" migrate
-docker run -d --name "$project-spreadsheets" --network "${project}_postgres" --network-alias client \
+# The memory that the manifest declares. A service that takes more is stopped, and the next step fails.
+docker run -d --name "$project-spreadsheets" --memory 384m --memory-swap 384m --network "${project}_postgres" --network-alias client \
     --read-only --cap-drop ALL --security-opt no-new-privileges -v "$root/client:/run/fp/workload:ro" -v "$root/client:/fixture:ro" "$spreadsheets" >/dev/null
 fixture crud || { docker logs "$project-spreadsheets"; docker logs "$project-authorization"; exit 1; }
 script=content fixture prepare
@@ -57,6 +58,12 @@ for role in viewer commenter; do
         WHERE title='Shared' ON CONFLICT (organization, workbook_id, recipient) DO UPDATE SET role=excluded.role" | database >/dev/null
     script=content fixture readers "$role"
 done
+script=limits fixture
+# Connections and buffers give the memory back.
+sleep 2
+docker stats --no-stream --format '{{.MemUsage}}' "$project-spreadsheets" | awk '{ used=$1; sub(/MiB$/,"",used); exit !($1 ~ /MiB$/ && used+0 < 64) }' ||
+    { docker stats --no-stream "$project-spreadsheets"; exit 1; }
+echo "PASS the service gives the memory of large requests back"
 docker restart "$project-spreadsheets" >/dev/null
 fixture persisted
 # A successful diagnosis writes one content-free receipt. Denials add none.

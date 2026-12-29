@@ -447,6 +447,7 @@ dependencies = [
  "chrono",
  "fp-office-provider",
  "fuzzypeanut-sdk",
+ "http-body",
  "ring",
  "rustls",
  "serde",

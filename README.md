@@ -140,6 +140,10 @@ Pull requests use the platform revision in `compat/suite.json`. Weekly and manua
 
 Viewers and commenters read only the present workbook. The version history, earlier versions, the content of earlier edits and the discussions of removed sheets are for the owner and editors, because they can hold content that was removed before the workbook was shared. A large workbook is read in parts of one revision, which the service keeps for that member for ten minutes.
 
+## Memory
+
+The service stays within the 384 MiB of its manifest. It checks a workbook while it reads the text and builds no general JSON tree. Before a request loads content, it reserves memory from budgets that all requests share (`backend/json.rs`, the same file as in Documents and Presentations). One member gets at most half of a budget. A request that gets no memory within two seconds is refused with 503 and can be tried again. `tests/limits.py`, which `tests/run-settings.sh` runs, sends the largest accepted requests one by one and at the same time.
+
 ## Settings
 
 The hosted editor keeps each member's theme on the server ([PRD 0071](prds/Done/0071-spreadsheets-settings.md)). Without a choice, or with **View > Theme > Match workspace**, the editor follows the workspace theme. After building the images, `tests/run-settings.sh` checks the settings service against PostgreSQL and Authorization, and `tests/settings-browser.mjs` checks migration and offline use in Chromium. The commands are in `.github/workflows/ci.yml`.

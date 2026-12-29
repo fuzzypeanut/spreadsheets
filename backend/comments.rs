@@ -56,7 +56,12 @@ pub(super) async fn list(db:&mut PgConnection,who:&Claims,id:Uuid,role:&str,shee
     Ok(json!({"threads":threads}))
 }
 
-pub(super) async fn change(db:&mut PgConnection,who:&Claims,id:Uuid,role:&str,workbook:&Value,bytes:&[u8])
+/// Only a new discussion needs the workbook, to find its sheet.
+pub(super) fn adds(bytes:&[u8]) -> bool {
+    bytes.len()<=12_288 && matches!(serde_json::from_slice(bytes),Ok(Change::Add {..}))
+}
+
+pub(super) async fn change(db:&mut PgConnection,who:&Claims,id:Uuid,role:&str,workbook:Option<&book::Book<'_>>,bytes:&[u8])
     -> Result<(&'static str,Value),Fault>
 {
     if bytes.len()>12_288 { return Err(INVALID); }
@@ -64,7 +69,7 @@ pub(super) async fn change(db:&mut PgConnection,who:&Claims,id:Uuid,role:&str,wo
     let tenant=&who.organization_id;
     match serde_json::from_slice(bytes).map_err(|_| INVALID)? {
         Change::Add {sheet,anchor,text:body} => {
-            if !anchor.valid() || !workbook["sheets"].as_array().is_some_and(|sheets| sheets.iter().any(|entry|entry["id"]==sheet)) {
+            if !anchor.valid() || !workbook.is_some_and(|workbook| workbook.has(&sheet)) {
                 return Err(INVALID);
             }
             let thread=Uuid::new_v4();

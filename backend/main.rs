@@ -1,10 +1,12 @@
 mod settings;
 mod audit;
+mod book;
 mod books;
 mod comments;
 mod edits;
 mod live;
 mod imports;
+mod json;
 mod office;
 mod reading;
 mod sharing;
@@ -21,7 +23,7 @@ use ring::signature::Ed25519KeyPair;
 use rustls::{RootCertStore, ServerConfig, pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject},
     server::WebPkiClientVerifier};
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::{Value, json, value::RawValue};
 use sha2::{Digest, Sha256};
 use sqlx::{PgPool, postgres::{PgPoolOptions, PgConnectOptions, PgSslMode}};
 use uuid::Uuid;
@@ -72,9 +74,16 @@ const STALE: Fault = Fault(StatusCode::PRECONDITION_FAILED, "STALE_WORKBOOK", "R
 const REVISION: Fault = Fault(StatusCode::PRECONDITION_REQUIRED, "REVISION_REQUIRED", "The document revision is required.");
 const REPLAY: Fault = Fault(StatusCode::CONFLICT, "REQUEST_CONFLICT", "This request identifier was already used.");
 
+const LIMIT: Fault = Fault(StatusCode::PAYLOAD_TOO_LARGE, "WORKBOOK_LIMIT", "This workbook exceeds the current storage limit.");
+
 impl IntoResponse for Fault {
     fn into_response(self) -> Response {
         (self.0, Json(json!({"code":self.1,"message":self.2,"requestId":Uuid::new_v4()}))).into_response()
+    }
+}
+impl From<json::Unavailable> for Fault {
+    fn from(reason: json::Unavailable) -> Self {
+        match reason { json::Unavailable::Busy => UNAVAILABLE, json::Unavailable::TooLarge => LIMIT }
     }
 }
 impl From<sqlx::Error> for Fault {
@@ -170,7 +179,11 @@ async fn main() -> Result<()> {
     let config: Config = serde_json::from_slice(&fs::read(bundle.join("application.json"))?)?;
     let ca_path = bundle.join("gateway-ca.crt");
     let options = config.database_url.parse::<PgConnectOptions>()?.ssl_mode(PgSslMode::VerifyFull).ssl_root_cert(&ca_path);
-    let db = PgPoolOptions::new().max_connections(8).connect_with(options).await?;
+    let db = PgPoolOptions::new().max_connections(8).after_release(|connection, _| Box::pin(async move {
+        // Otherwise each connection keeps its buffers at the size of the largest content that went through it.
+        sqlx::Connection::shrink_buffers(connection);
+        Ok(true)
+    })).connect_with(options).await?;
     let authorization = Client::new(&config.authorization_origin, &fs::read(&ca_path)?)
         .map_err(|_| anyhow::anyhow!("invalid Authorization configuration"))?;
     ensure!(config.workload_identity.starts_with("fp.workload."), "invalid workload identity");
@@ -188,7 +201,7 @@ async fn main() -> Result<()> {
     tokio::spawn(fp_office_provider::expire_transfers(db.clone()));
     tokio::spawn(reading::expire(db.clone()));
     let app = Router::new()
-        .merge(fp_office_provider::router::<App>())
+        .merge(fp_office_provider::router::<App>().layer(axum::middleware::from_fn(office::transfers)))
         .route("/api/v1/plugins/org.fuzzypeanut.spreadsheets/workbooks/{id}/recipients",
             axum::routing::post(sharing::search).layer(DefaultBodyLimit::max(4096)))
         .route(PATH, any(books::workbooks))
@@ -197,6 +210,8 @@ async fn main() -> Result<()> {
         .route("/health", axum::routing::get(health))
         .route("/.well-known/fp/readiness", axum::routing::post(readiness))
         .layer(DefaultBodyLimit::max(MAX_CONTENT + 4096))
+        .layer(axum::middleware::from_fn(|request, next| json::admit(MAX_CONTENT + 4096, request, next,
+            |reason| Fault::from(reason).into_response())))
         .with_state(Arc::new(App { db, authorization, principal: config.workload_identity, readiness: readiness_key, organization: config.organization, draft_key }));
     axum_server::bind_rustls(SocketAddr::from(([0,0,0,0],8080)), RustlsConfig::from_config(Arc::new(tls)))
         .serve(app.into_make_service()).await?;

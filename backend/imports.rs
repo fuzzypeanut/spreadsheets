@@ -10,6 +10,11 @@ pub(super) async fn upload(app:&App,who:&Claims,id:Uuid,method:Method,offset:Opt
     -> Result<Response,Fault>
 {
     let tenant=&who.organization_id;
+    let _room=match (&method,offset) {
+        (&Method::POST,Some(length)) if length>MAX_CONTENT => return Err(INVALID),
+        (&Method::POST,Some(length)) => Some(reading::room(who,length).await?),
+        _ => None,
+    };
     let mut tx=app.db.begin().await?;
     sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1,0))")
         .bind(format!("workbook-upload/{tenant}/{}",who.sub)).execute(&mut *tx).await?;
@@ -59,24 +64,22 @@ pub(super) async fn upload(app:&App,who:&Claims,id:Uuid,method:Method,offset:Opt
             let (received,completed)=existing.ok_or(MISSING)?;
             if length!=received as usize {return Err(STALE);}
             if completed { return Ok(Json(json!({"id":id,"revision":1})).into_response()); }
-            let parts:Vec<Vec<u8>>=sqlx::query_scalar("SELECT body FROM workbook_upload_chunk
-                WHERE organization=$1 AND actor=$2 AND upload_id=$3 ORDER BY offset_bytes")
-                .bind(tenant).bind(who.sub).bind(id).fetch_all(&mut *tx).await?;
-            let snapshot=parts.concat();
+            let snapshot:Vec<u8>=sqlx::query_scalar("SELECT coalesce(string_agg(body,''::bytea ORDER BY offset_bytes),''::bytea)
+                FROM workbook_upload_chunk WHERE organization=$1 AND actor=$2 AND upload_id=$3")
+                .bind(tenant).bind(who.sub).bind(id).fetch_one(&mut *tx).await?;
             if snapshot.len()!=length {return Err(UNAVAILABLE);}
-            let document:Value=serde_json::from_slice(&snapshot).map_err(|_|INVALID)?;
-            validation::workbook(&document)?;
-            let title=books::title(&document["title"])?;
-            sqlx::query("INSERT INTO workbook(organization,actor,id,title,content,revision,preview) VALUES ($1,$2,$3,$4,$5,1,$6)")
-                .bind(tenant).bind(who.sub).bind(id).bind(title).bind(&document).bind(books::preview(&document)).execute(&mut *tx).await?;
-            sqlx::query("INSERT INTO workbook_revision(organization,actor,workbook_id,revision,title,content) VALUES ($1,$2,$3,1,$4,$5)")
-                .bind(tenant).bind(who.sub).bind(id).bind(title).bind(&document).execute(&mut *tx).await?;
+            let book=book::Book::accept(&snapshot)?;
+            let title=books::title(book.title.as_deref())?.to_owned();
+            let (content,preview,digest)=(book.text()?,book.preview(),Sha256::digest(&snapshot));
+            drop(book);
+            drop(snapshot);
+            books::insert_workbook(&mut tx,who,id,&title,content,&preview).await?;
             sqlx::query("DELETE FROM workbook_upload_chunk WHERE organization=$1 AND actor=$2 AND upload_id=$3")
                 .bind(tenant).bind(who.sub).bind(id).execute(&mut *tx).await?;
             sqlx::query("UPDATE workbook_upload SET completed=true,updated_at=now() WHERE organization=$1 AND actor=$2 AND id=$3")
                 .bind(tenant).bind(who.sub).bind(id).execute(&mut *tx).await?;
             let result=json!({"id":id,"revision":1});
-            books::record(&mut tx,who,id,id,&Sha256::digest(&snapshot),"import",&result).await?;
+            books::record(&mut tx,who,id,id,&digest,"import",&result).await?;
             result
         }
         (Method::DELETE,None) if bytes.is_empty()=> {
