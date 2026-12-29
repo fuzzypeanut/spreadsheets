@@ -26,6 +26,8 @@ jobs:
           for crate in fuzzypeanut-sdk fp-office-provider; do
             grep -Fx "$crate = { git = \"https://github.com/fuzzypeanut/fuzzypeanut\", rev = \"$revision\" }" Cargo.toml
           done
+      - name: The purge of one organization's data, against every migration
+        run: bash tests/purge.sh
       - name: Resolve platform contracts and deployment fixtures
         env:
           MODE: ${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && 'latest' || 'pinned' }}

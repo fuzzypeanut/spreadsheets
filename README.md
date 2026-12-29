@@ -157,3 +157,7 @@ The service stays within the 384 MiB of its manifest. It checks a workbook while
 ## Settings
 
 The hosted editor keeps each member's theme on the server ([PRD 0071](prds/Done/0071-spreadsheets-settings.md)). Without a choice, or with **View > Theme > Match workspace**, the editor follows the workspace theme. After building the images, `tests/run-settings.sh` checks the settings service against PostgreSQL and Authorization, and `tests/settings-browser.mjs` checks migration and offline use in Chromium. The commands are in `.github/workflows/ci.yml`.
+
+## Deleting an organization's data
+
+An uninstall keeps the data. [maintenance/README.md](maintenance/README.md) describes the operation that deletes one organization's data, for the platform's purge. `bash tests/purge.sh` checks it against every migration, and fails when a migration adds a table that the operation does not know.
