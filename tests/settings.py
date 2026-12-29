@@ -77,7 +77,7 @@ def token(org, who, **extra):
         signed = run("openssl","pkeyutl","-sign","-rawin","-inkey","issuer.pem","-in",message.name)
     return payload + "." + encoded(signed)
 
-def request(path="settings/personal", fields=None, who=actor, expected=200, admin=False, org="org-first", method=None, revision=None, key=None):
+def request(path="settings/personal", fields=None, who=actor, expected=200, admin=False, org="org-first", method=None, revision=None, key=None, timeout=60):
     method = method or ("GET" if fields is None else "PUT")
     tls = ssl.create_default_context(cafile=root/"ca.crt")
     tls.load_cert_chain(root/"tls.crt",root/"tls.key")
@@ -89,7 +89,7 @@ def request(path="settings/personal", fields=None, who=actor, expected=200, admi
     target = url.rsplit("/",1)[0] + "/" + path
     try:
         answer = urlopen(Request(target, method=method, headers=headers,
-                                 data=json.dumps(fields,separators=(",",":")).encode() if fields else None), context=tls, timeout=60)
+                                 data=json.dumps(fields,separators=(",",":")).encode() if fields else None), context=tls, timeout=timeout)
     except HTTPError as error:
         answer = error
     with answer:

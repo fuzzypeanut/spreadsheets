@@ -58,6 +58,38 @@ for role in viewer commenter; do
         WHERE title='Shared' ON CONFLICT (organization, workbook_id, recipient) DO UPDATE SET role=excluded.role" | database >/dev/null
     script=content fixture readers "$role"
 done
+database <<<"BEGIN; LOCK TABLE workbook; SELECT pg_sleep(16); COMMIT" >/dev/null &
+lock=$!
+sleep 1
+script=content fixture locked
+wait "$lock"
+echo "PASS a request that waits long for a lock is refused for now"
+# Clients leave while their statements wait for a lock, which then ends in an error. All connections must work afterwards.
+abandoned() {
+    database <<SQL &
+BEGIN;
+LOCK TABLE workbook;
+DO \$\$ BEGIN
+    FOR half_second IN 1..60 LOOP
+        PERFORM pg_stat_clear_snapshot();
+        EXIT WHEN (SELECT count(*) FROM pg_stat_activity WHERE datname=current_database() AND wait_event_type='Lock') >= 8;
+        PERFORM pg_sleep(0.5);
+    END LOOP;
+END \$\$;
+SELECT 'waiting ' || count(*) FROM pg_stat_activity WHERE datname=current_database() AND wait_event_type='Lock';
+DO \$\$ BEGIN PERFORM pg_sleep($1); END \$\$;
+COMMIT;
+SQL
+    local lock=$!
+    sleep 2
+    script=content fixture abandoned
+    wait "$lock"
+}
+# Longer than the service waits for a lock.
+abandoned 12 | grep -Fx 'waiting 8'
+sleep 2
+abandoned 0 | grep -Fx 'waiting 8'
+echo "PASS all database connections work again after requests that nobody waited for"
 script=limits fixture
 # Connections and buffers give the memory back.
 sleep 2
