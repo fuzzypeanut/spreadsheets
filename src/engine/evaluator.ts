@@ -1,6 +1,6 @@
 // Expression evaluator: turns an AST into a Value.
 import type { Node, RefInfo } from './parser';
-import { err, FormulaError, isError, RefValue, MAX_COLS, MAX_ROWS, type Matrix, type Scalar, type Value } from './types';
+import { err, FormulaError, isError, LimitError, RefValue, MAX_COLS, MAX_ROWS, type Matrix, type Rect, type Scalar, type Value } from './types';
 import { FUNCTIONS, toMatrix, toNumber, toText, compareScalars, round15, type FnCtx, type FnImpl, type LazyImpl, type FormatHint } from './functions/registry';
 import './functions/math';
 import './functions/text';
@@ -101,8 +101,13 @@ function arith(op: string, a: Scalar, b: Scalar): Scalar {
   return op === '+' || op === '-' ? round15(r) : r;
 }
 
+/** Work for each value of an array, each call of a function for one, and each call of a LAMBDA, compared with reading a cell. */
+const ARRAY_WORK = 4;
+const LIFT_WORK = 8;
+const CALL_WORK = 100;
+
 /** Element-wise application with broadcasting of single rows/columns. */
-function lift2(a: Scalar | Matrix, b: Scalar | Matrix, f: (x: Scalar, y: Scalar) => Scalar): Scalar | Matrix {
+function lift2(a: Scalar | Matrix, b: Scalar | Matrix, ctx: EvalCtx, f: (x: Scalar, y: Scalar) => Scalar): Scalar | Matrix {
   if (!Array.isArray(a) && !Array.isArray(b)) return f(a, b);
   const A = Array.isArray(a) ? a : [[a]];
   const B = Array.isArray(b) ? b : [[b]];
@@ -114,7 +119,8 @@ function lift2(a: Scalar | Matrix, b: Scalar | Matrix, f: (x: Scalar, y: Scalar)
     if (mi >= M.length || mj >= (M[0]?.length ?? 0)) return err('#N/A', 'Array sizes do not match.');
     return M[mi][mj];
   };
-  if (h * w > 1_000_000) return err('#NUM!', 'Array result exceeds the calculation limit.');
+  if (h * w > 1_000_000) throw new LimitError('Array result exceeds the calculation limit.');
+  ctx.host.charge?.(h * w * ARRAY_WORK);
   const out: Matrix = [];
   for (let i = 0; i < h; i++) {
     const row: Scalar[] = [];
@@ -124,7 +130,8 @@ function lift2(a: Scalar | Matrix, b: Scalar | Matrix, f: (x: Scalar, y: Scalar)
   return out;
 }
 
-function lift1(a: Scalar | Matrix, f: (x: Scalar) => Scalar): Scalar | Matrix {
+function lift1(a: Scalar | Matrix, ctx: EvalCtx, f: (x: Scalar) => Scalar): Scalar | Matrix {
+  if (Array.isArray(a)) ctx.host.charge?.(a.length * (a[0]?.length ?? 0) * ARRAY_WORK);
   return Array.isArray(a) ? a.map((r) => r.map(f)) : f(a);
 }
 
@@ -153,7 +160,7 @@ export function evaluate(node: Node, ctx: EvalCtx): Value {
     case 'un': {
       const v = deref(evaluate(node.a, ctx), ctx);
       if (node.op === '+') return v;
-      return lift1(v, (x) => {
+      return lift1(v, ctx, (x) => {
         if (isError(x)) return x;
         const n = toNumber(x);
         return isError(n) ? n : n === 0 ? 0 : -n;
@@ -161,7 +168,7 @@ export function evaluate(node: Node, ctx: EvalCtx): Value {
     }
     case 'pct': {
       const v = deref(evaluate(node.a, ctx), ctx);
-      return lift1(v, (x) => {
+      return lift1(v, ctx, (x) => {
         if (isError(x)) return x;
         const n = toNumber(x);
         return isError(n) ? n : n / 100;
@@ -179,7 +186,7 @@ export function evaluate(node: Node, ctx: EvalCtx): Value {
       }
       const a = deref(evaluate(node.a, ctx), ctx);
       const b = deref(evaluate(node.b, ctx), ctx);
-      return lift2(a, b, (x, y) => arith(node.op, x, y));
+      return lift2(a, b, ctx, (x, y) => arith(node.op, x, y));
     }
     case 'at': {
       const v = evaluate(node.a, ctx);
@@ -213,7 +220,8 @@ function call(f: Value, args: (() => Value)[]): Value {
   if (!(f instanceof Lambda)) return isError(f) ? f : err('#VALUE!', 'A LAMBDA is expected.');
   if (args.length !== f.params.length) return err('#VALUE!', `The LAMBDA expects ${f.params.length} arguments, but got ${args.length}.`);
   const budget = f.ctx.budget!;
-  if (--budget.calls < 0) return err('#NUM!', 'The formula exceeds the calculation limit.');
+  if (--budget.calls < 0) throw new LimitError('The formula exceeds the calculation limit.');
+  f.ctx.host.charge?.(CALL_WORK);
   const scope = new Map(f.ctx.scope);
   f.params.forEach((name, i) => scope.set(name, args[i]()));
   return evaluate(f.body, { ...f.ctx, scope });
@@ -287,7 +295,8 @@ const SPECIAL: Record<string, (args: Node[], ctx: EvalCtx) => Value> = {
     if (bad) return bad;
     const [h, w] = (size as number[]).map(Math.trunc);
     if (!(h >= 1 && w >= 1)) return err('#VALUE!', 'The size must be positive.');
-    if (h * w > MAX_CALLS) return err('#NUM!', 'Array result exceeds the calculation limit.');
+    if (h * w > MAX_CALLS) throw new LimitError('Array result exceeds the calculation limit.');
+    ctx.host.charge?.(h * w * CALL_WORK);
     const f = evaluate(args[2], ctx);
     return Array.from({ length: h }, (_, i) => Array.from({ length: w }, (_x, j) => callOne(f, [i + 1, j + 1], ctx)));
   },
@@ -320,7 +329,8 @@ function callFunction(name: string, argNodes: Node[], ctx: EvalCtx): Value {
   }
   const h = Math.max(...ds.map((d) => (Array.isArray(d) ? d.length : 1)));
   const w = Math.max(...ds.map((d) => (Array.isArray(d) ? d[0]?.length ?? 1 : 1)));
-  if (h * w > 1_000_000) return err('#NUM!', 'Array result exceeds the calculation limit.');
+  if (h * w > 1_000_000) throw new LimitError('Array result exceeds the calculation limit.');
+  ctx.host.charge?.(h * w * LIFT_WORK);
   const out: Matrix = [];
   for (let i = 0; i < h; i++) {
     const row: Scalar[] = [];
@@ -384,6 +394,112 @@ export function collectDeps(node: Node): Deps {
   };
   walk(node);
   return d;
+}
+
+/** Functions whose result can fill several cells whatever they are given. */
+const FILLS = new Set(['SEQUENCE', 'OFFSET', 'INDIRECT', 'SPLIT', 'MODE.MULT', 'FREQUENCY', 'MMULT', 'MINVERSE', 'MUNIT', 'RANDARRAY', 'TEXTSPLIT', 'VSTACK', 'HSTACK',
+  'EXPAND', 'CHOOSECOLS', 'CHOOSEROWS', 'LAMBDA', 'MAP', 'REDUCE', 'SCAN', 'BYROW', 'BYCOL', 'MAKEARRAY']);
+/** Functions whose result fills several cells only when an argument does. The other functions give one value. */
+const FILLS_LIKE_ARGUMENTS = new Set(['IF', 'IFS', 'IFERROR', 'IFNA', 'SWITCH', 'CHOOSE', 'ISBLANK', 'ISNUMBER', 'ISTEXT', 'ISNONTEXT', 'ISLOGICAL', 'ISERROR', 'ISERR',
+  'ISNA', 'ISEVEN', 'ISODD', 'ARRAYFORMULA', 'XLOOKUP', 'INDEX', 'ROW', 'COLUMN', 'TRANSPOSE', 'FILTER', 'SORT', 'SORTBY', 'TAKE', 'DROP', 'TOCOL', 'TOROW', 'WRAPROWS',
+  'WRAPCOLS', 'UNIQUE']);
+
+/** Functions that give a position, which is 1 or more, and those that never give less than 0. */
+const POSITIONS = new Set(['MATCH', 'XMATCH', 'ROW', 'COLUMN', 'ROWS', 'COLUMNS']);
+const COUNTS = new Set(['COUNT', 'COUNTA', 'COUNTBLANK', 'COUNTIF', 'COUNTIFS', 'LEN', 'ABS']);
+
+/** What is known about the value that a name of LET or LAMBDA has. */
+interface Local {
+  fills: boolean;
+  /** The lowest number that it can be. */
+  least: number;
+  shape?: Rect;
+}
+
+/**
+ * Whether the result of a formula could fill more than one cell. `value` calculates a small part of it that reads single
+ * cells: INDEX gives a whole column for row 0, and one cell for any other.
+ */
+export function canFill(node: Node, name: (name: string) => Rect | undefined, value?: (node: Node) => Scalar): boolean {
+  type Locals = Map<string, Local>;
+  const line = (r: Rect | undefined, down: boolean) => !!r && (down ? r.c1 === r.c2 : r.r1 === r.r2);
+  const shape = (n: Node | undefined, locals: Locals): Rect | undefined => {
+    if (n?.t === 'ref') return { r1: n.ref.r1, c1: n.ref.c1, r2: n.ref.r2, c2: n.ref.c2 };
+    if (n?.t !== 'name') return undefined;
+    const local = locals.get(n.name.toUpperCase());
+    return local ? local.shape : name(n.name);
+  };
+  /** The lowest number that a part can be. An error or a text is not a row or column. */
+  const least = (n: Node, locals: Locals): number => {
+    switch (n.t) {
+      case 'num': return n.v;
+      case 'name': return locals.get(n.name.toUpperCase())?.least ?? -Infinity;
+      case 'fn': return locals.has(n.name) ? -Infinity : POSITIONS.has(n.name) ? 1 : COUNTS.has(n.name) ? 0 : -Infinity;
+      case 'bin': {
+        const a = least(n.a, locals), b = least(n.b, locals);
+        return n.op === '+' ? a + b : n.op === '*' && a >= 0 && b >= 0 ? a * b : -Infinity;
+      }
+    }
+    return -Infinity;
+  };
+  const small = (n: Node, locals: Locals): boolean => {
+    switch (n.t) {
+      case 'num': case 'str': case 'bool': return true;
+      case 'ref': return n.ref.r1 === n.ref.r2 && n.ref.c1 === n.ref.c2;
+      case 'un': case 'pct': return small(n.a, locals);
+      case 'bin': return n.op !== ':' && small(n.a, locals) && small(n.b, locals);
+      case 'fn': {
+        const def = FUNCTIONS.get(n.name);
+        return !!def && !def.volatile && !locals.has(n.name) && (def.kind === 'scalar' || n.name === 'ROW' || n.name === 'COLUMN') && n.args.every((a) => small(a, locals));
+      }
+    }
+    return false;
+  };
+  const one = (n: Node | undefined, locals: Locals): boolean => {
+    if (!n || fills(n, locals)) return false;
+    if (least(n, locals) >= 1) return true;
+    const x = value && small(n, locals) ? value(n) : undefined;
+    return typeof x === 'number' && x >= 1;
+  };
+  const fills = (n: Node, locals: Locals): boolean => {
+    switch (n.t) {
+      case 'ref': case 'name': {
+        const local = n.t === 'name' && locals.get(n.name.toUpperCase());
+        if (local) return local.fills;
+        const r = shape(n, locals);
+        return !r || r.r1 !== r.r2 || r.c1 !== r.c2;
+      }
+      case 'un': case 'pct': return fills(n.a, locals);
+      case 'bin': return n.op === ':' || fills(n.a, locals) || fills(n.b, locals);
+      case 'arr': return n.rows.length > 1 || n.rows[0]?.length > 1;
+      case 'spill': case 'call': return true;
+      case 'fn': {
+        const def = FUNCTIONS.get(n.name) ?? FUNCTIONS.get(n.name.replace(/^_XLFN\.|^_XLWS\./, '')), args = n.args;
+        // A name of LET can hold a LAMBDA, which counts as something that fills.
+        if (!def || locals.get(n.name)?.fills) return true;
+        if (n.name === 'LET') {
+          const inner = new Map(locals);
+          for (let i = 0; i < args.length - 1; i += 2) {
+            const local = localName(args[i]), x = args[i + 1];
+            if (!local) return true;
+            inner.set(local, { fills: fills(x, inner), least: least(x, inner), shape: shape(x, inner) });
+          }
+          return fills(args[args.length - 1], inner);
+        }
+        if (FILLS.has(def.name)) return true;
+        if (def.name === 'INDEX' && one(args[1], locals)) {
+          const r = shape(args[0], locals);
+          // A row or column of 0 stands for all of them.
+          if (args.length === 2 ? line(r, true) || line(r, false) : one(args[2], locals)) return false;
+        }
+        if (def.name === 'XLOOKUP' && [true, false].some((down) => line(shape(args[1], locals), down) && line(shape(args[2], locals), down)))
+          return [args[0], ...args.slice(3)].some((a) => fills(a, locals));
+        return (def.kind === 'scalar' || FILLS_LIKE_ARGUMENTS.has(def.name)) && args.some((a) => fills(a, locals));
+      }
+    }
+    return false;
+  };
+  return fills(node, new Map());
 }
 
 /** Infer a display format for a formula result from its top-level function. */

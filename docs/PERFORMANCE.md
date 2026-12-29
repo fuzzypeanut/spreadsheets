@@ -39,12 +39,17 @@ The status bar shows the cell count and time of the most recent recalculation.
   cells cost nothing.
 - **Virtualized canvas rendering**: only visible rows/columns are drawn; row and
   column offsets come from prefix sums with binary search.
-- **Incremental recalculation**: a dependency graph (single-cell dependents plus
-  a per-column spatial index for ranges) finds exactly the affected formulas,
-  which are evaluated once each in topological order (Kahn's algorithm); cycles
-  are found with Tarjan's algorithm. Formula ids are compact integers.
-- **Range read cache**: large range reads are cached per column version and
-  reused across formulas and edits until a value in that column changes.
+- **Incremental recalculation**: a dependency graph finds exactly the affected
+  formulas, which are evaluated once each in topological order (Kahn's
+  algorithm); cycles are found with Tarjan's algorithm. A range is one node of
+  the graph, however many formulas read it, and ranges that overlap share blocks
+  of cells.
+- **Shared lists**: formulas that read the same or growing ranges share totals, a
+  sorted order and an index of the values. So 20,000 rows of a share of the
+  total, `RANK`, `COUNTIF`, `MATCH`, `MEDIAN` or running totals open in one to
+  two seconds. An edit updates only the blocks that it touches.
+- **Formulas that wait for each other** through `OFFSET` or `INDIRECT` are
+  calculated from a list and not by nested calls, so long chains do not fail.
 - **Web Worker** for XLSX parsing and writing, the one workload measured to
   take seconds. Calculation stays on the main thread because a typical edit
   recalculates in well under a frame budget; moving it would require mirroring
@@ -56,5 +61,22 @@ The status bar shows the cell count and time of the most recent recalculation.
   proportional to the number of formulas (~1.7 s at 150,000).
 - Autosave serialises the whole workbook to IndexedDB after a pause in editing
   (~0.8 s debounce); on very large workbooks this is a noticeable pause.
-- Formulas that sum a growing range on every row (`=SUM($A$1:A2)` copied down
-  50,000 rows) are quadratic, as in other spreadsheets.
+- Some formulas read their whole range by themselves, for example `SUMPRODUCT`
+  with a comparison, `SUMIF` with `>` or `<`, and `STDEV`. On every row of a
+  long table that work grows with the square of the rows.
+- The calculation blocks the page. All formulas together may therefore read about
+  240 million cells by themselves, less in workbooks with very many formulas, and
+  the number of different ranges is limited too (`LIMITS` in
+  `src/engine/engine.ts`). In the order of sheets, rows and columns, the formulas
+  over the limit show `#NUM!`, and so does every formula that reads one of them,
+  also through `IFERROR` or `COUNT`. Everything else is calculated. The editor and
+  the export reports say so, and "Paste values only" does not replace such
+  formulas.
+  Files with 440,000 formulas that were made to be slow mostly opened in 6 to 13
+  seconds on a 2023 laptop processor that was busy with other work, and in up to
+  20 seconds when that work took all of its cores. 440,000 simple formulas took 3
+  to 4 seconds.
+- A whole-column reference ends at the last used row, and arrays that spill count
+  as used. An array does not count its own cells, or it would grow with every
+  calculation. Arrays that make each other longer depend on the order of the
+  calculation.

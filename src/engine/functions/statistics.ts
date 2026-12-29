@@ -1,7 +1,7 @@
 // Distributions, regression and descriptive statistics.
 import {
-  def, alias, err, isError, collectNumbers, flatten, numeric, numResult, toNumber, toScalar,
-  type FnCtx, type Matrix, type Scalar, type Value,
+  def, alias, err, isError, collectNumbers, flatten, numeric, numResult, ordered, toNumber, toScalar,
+  type FnCtx, type Matrix, type Order, type Scalar, type Value,
 } from './registry';
 
 const S = 'Statistical';
@@ -37,6 +37,18 @@ function dataFn(name: string, syntax: string, desc: string, min: number, default
     const p = params(args.slice(1), defaults, ctx);
     if (isError(p)) return p;
     const r = fn(ns, ...p);
+    return typeof r === 'number' ? numResult(r) : r;
+  });
+}
+
+/** The same for a function that only needs the numbers in ascending order. */
+function orderFn(name: string, syntax: string, desc: string, min: number, defaults: (number | undefined)[], fn: (s: Order, ...p: number[]) => Scalar) {
+  def(S, name, `${name}(${syntax})`, desc, min + 1, defaults.length + 1, 'raw', (args, ctx) => {
+    const s = ordered(args[0], ctx);
+    if (isError(s)) return s;
+    const p = params(args.slice(1), defaults, ctx);
+    if (isError(p)) return p;
+    const r = fn(s, ...p);
     return typeof r === 'number' ? numResult(r) : r;
   });
 }
@@ -122,35 +134,34 @@ dataFn('TRIMMEAN', 'data, exclude_proportion', 'Mean without the outer part of a
   const cut = Math.floor((ns.length * p) / 2 + 1e-9);
   return mean(ascending(ns).slice(cut, ns.length - cut));
 });
-const exclusive = (ns: number[], p: number) => {
-  const pos = p * (ns.length + 1) - 1;
-  if (!ns.length || pos < 0 || pos > ns.length - 1) return NUM();
-  const s = ascending(ns), lo = Math.floor(pos);
-  return s[lo] + ((s[lo + 1] ?? s[lo]) - s[lo]) * (pos - lo);
+const exclusive = (s: Order, p: number) => {
+  const pos = p * (s.size + 1) - 1;
+  if (!s.size || pos < 0 || pos > s.size - 1) return NUM();
+  const lo = Math.floor(pos), x = s.at(lo);
+  return x + ((lo + 1 < s.size ? s.at(lo + 1) : x) - x) * (pos - lo);
 };
-dataFn('PERCENTILE.EXC', 'data, percentile', 'Value at a percentile, excluding 0 and 1.', 1, [R], exclusive);
-dataFn('QUARTILE.EXC', 'data, quartile', 'Quartile of a data set, excluding the ends.', 1, [R], (ns, q) => exclusive(ns, Math.trunc(q) / 4));
-const percentRank = (ns: number[], x: number, digits: number, ex: boolean): Scalar => {
-  if (!ns.length || digits < 1) return NUM();
-  const s = ascending(ns), n = s.length;
-  if (x < s[0] || x > s[n - 1]) return NA();
-  const at = s.indexOf(x);
-  const hi = s.findIndex((y) => y > x);
-  const pos = at >= 0 ? at : hi - 1 + (x - s[hi - 1]) / (s[hi] - s[hi - 1]);
+orderFn('PERCENTILE.EXC', 'data, percentile', 'Value at a percentile, excluding 0 and 1.', 1, [R], exclusive);
+orderFn('QUARTILE.EXC', 'data, quartile', 'Quartile of a data set, excluding the ends.', 1, [R], (s, q) => exclusive(s, Math.trunc(q) / 4));
+const percentRank = (s: Order, x: number, digits: number, ex: boolean): Scalar => {
+  const n = s.size;
+  if (!n || digits < 1) return NUM();
+  if (x < s.at(0) || x > s.at(n - 1)) return NA();
+  const at = s.while((y) => y < x);
+  const pos = s.at(at) === x ? at : at - 1 + (x - s.at(at - 1)) / (s.at(at) - s.at(at - 1));
   const rank = ex ? (pos + 1) / (n + 1) : n === 1 ? 1 : pos / (n - 1);
   const f = 10 ** Math.trunc(digits);
   return Math.floor(rank * f + 1e-9) / f;
 };
-dataFn('PERCENTRANK', 'data, value, [significance]', 'Rank of a value as a proportion of a data set.', 1, [R, 3], (ns, x, d) => percentRank(ns, x, d, false));
+orderFn('PERCENTRANK', 'data, value, [significance]', 'Rank of a value as a proportion of a data set.', 1, [R, 3], (ns, x, d) => percentRank(ns, x, d, false));
 alias('PERCENTRANK.INC', 'PERCENTRANK');
-dataFn('PERCENTRANK.EXC', 'data, value, [significance]', 'Rank of a value as a proportion, excluding 0 and 1.', 1, [R, 3], (ns, x, d) => percentRank(ns, x, d, true));
+orderFn('PERCENTRANK.EXC', 'data, value, [significance]', 'Rank of a value as a proportion, excluding 0 and 1.', 1, [R, 3], (ns, x, d) => percentRank(ns, x, d, true));
 def(S, 'RANK.AVG', 'RANK.AVG(value, data, [is_ascending])', 'Rank of a value. Ties share their average rank.', 2, 3, 'raw', (args, ctx) => {
   const p = params([args[0], args[2]], [0, 0], ctx);
   if (isError(p)) return p;
-  const ns = collectNumbers([args[1]], ctx);
-  if (isError(ns)) return ns;
-  const ties = ns.filter((x) => x === p[0]).length;
-  return ties ? ns.filter((x) => (p[1] ? x < p[0] : x > p[0])).length + (ties + 1) / 2 : NA();
+  const s = ordered(args[1], ctx);
+  if (isError(s)) return s;
+  const below = s.while((x) => x < p[0]), upTo = s.while((x) => x <= p[0]), ties = upTo - below;
+  return ties ? (p[1] ? below : s.size - upTo) + (ties + 1) / 2 : NA();
 });
 def(S, 'FREQUENCY', 'FREQUENCY(data, bins)', 'Counts of values in each interval, as a column.', 2, 2, 'raw', (args, ctx) => {
   const ns = collectNumbers([args[0]], ctx), bins = collectNumbers([args[1]], ctx);
