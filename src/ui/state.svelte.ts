@@ -390,7 +390,12 @@ export class App {
     this.setWorkbook(Workbook.fromJSON(draft.content));
     this.scheduleSave();
     await this.flushSave();
-    if (this.saving==='saved') await this.discardDraft();
+    if (this.saving!=='saved') return;
+    // The offer can have changed while this one was being saved.
+    await draft.discard();
+    if (this.recoveredDraft!==draft) return;
+    this.recoveredDraft=undefined;
+    await this.nextDraft();
   }
 
   downloadDraft() {
@@ -423,7 +428,14 @@ export class App {
       await this.flushSave();
       if (this.saving !== 'saved') return;
       try {
+        const generation = this.editGeneration;
         const restored = await this.services.revisions.restore(this.docId, rev.id);
+        if (generation !== this.editGeneration) {
+          // An edit made in the meantime is not part of the restored version. It stays in its draft and is offered.
+          this.localDraft?.close();
+          this.localDraft = undefined;
+          this.startDraft(this.docId);
+        }
         this.setWorkbook(Workbook.fromJSON(restored));
         this.notify('Version restored as a new revision');
       } catch {

@@ -48,6 +48,9 @@ export class LocalDraftJournal {
   private delay=1000;
   private timer:ReturnType<typeof setTimeout> | undefined;
   private offered=new Set<string>();
+  private lock:Promise<unknown> | undefined;
+  private release=()=>{};
+  private ended=new Promise<void>(resolve=>{this.release=resolve;});
 
   constructor(private request:Request, private organization:string, private actor:string, private document:string,
               private onError:(failed:boolean)=>void) {}
@@ -90,6 +93,22 @@ export class LocalDraftJournal {
     this.closed=true;
     clearTimeout(this.timer);
     if (this.queued!==undefined) this.start();
+    const ending=this.end().finally(()=>writing.delete(ending));
+    writing.add(ending);
+  }
+
+  private async end() {
+    while (this.worker) await this.worker;
+    this.release();
+    await this.lock;
+  }
+
+  /** While this page is open, other pages do not offer its draft. The browser ends the lock with the page. */
+  private hold(slot:string) {
+    if (this.lock || !navigator.locks) return;
+    return new Promise<void>(held=>{
+      this.lock=navigator.locks.request(slot,()=>{held(); return this.ended;}).catch(()=>held());
+    });
   }
 
   private queue(operation:(()=>Draft) | null) {
@@ -118,6 +137,7 @@ export class LocalDraftJournal {
         const {db,key,scope,aad}=await this.open();
         const slot=scope+'/'+this.id;
         if (operation) {
+          await this.hold(slot);
           const entry=operation();
           const iv=crypto.getRandomValues(new Uint8Array(12));
           const cipher=await crypto.subtle.encrypt({name:'AES-GCM',iv,additionalData:aad},key,
@@ -137,20 +157,34 @@ export class LocalDraftJournal {
     return true;
   }
 
+  /** Removes a draft as it was offered. What its page wrote there since stays, and is offered next. */
+  private discard(db:IDBDatabase, {slot,iv}:Stored) {
+    return write(db,store=>{
+      const stored:IDBRequest<Stored | undefined>=store.get(slot);
+      stored.onsuccess=()=>{
+        if (stored.result?.iv.join()===iv.join()) store.delete(slot);
+        else this.offered.delete(slot);
+      };
+    });
+  }
+
   /** The newest draft of an earlier visit that this journal has not returned yet. */
   async recovery():Promise<RecoveredDraft | undefined> {
     // A reload often happens because the service is away. The draft must still be offered when it is back.
     const until=Date.now()+120_000;
     const {db,key,scope,aad}=await untilAvailable(()=>this.open(),()=>Date.now()<until);
+    // A journal that was just closed in this page still ends its lock.
+    await draftsWritten();
+    const open=new Set(await navigator.locks?.query().then(({held})=>held?.map(({name})=>name),()=>[]));
     const entries: Stored[]=await result(db.transaction('drafts').objectStore('drafts').index('scope').getAll(scope));
     for (const entry of entries.sort((a,b)=>b.updated-a.updated)) {
-      if (entry.slot===scope+'/'+this.id || this.offered.has(entry.slot)) continue;
+      if (entry.slot===scope+'/'+this.id || open.has(entry.slot) || this.offered.has(entry.slot)) continue;
       try {
         const clear=await crypto.subtle.decrypt({name:'AES-GCM',iv:entry.iv,additionalData:aad},key,entry.cipher);
         const draft:Draft=JSON.parse(new TextDecoder().decode(clear));
         if (!Number.isSafeInteger(draft.revision) || !draft.content) continue;
         this.offered.add(entry.slot);
-        return {...draft,discard:()=>write(db,store=>store.delete(entry.slot))};
+        return {...draft,discard:()=>this.discard(db,entry)};
       } catch { /* Invalid or unrelated ciphertext grants no access. */ }
     }
     return undefined;
