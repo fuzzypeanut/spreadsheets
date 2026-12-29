@@ -7,11 +7,11 @@ import type { Cell, CellStyle, Chart, ChartType, Op, SheetJSON, WorkbookJSON, Co
 import { normRect, rectName, MAX_ROWS, type Rect } from '../engine/types';
 import { formulaRefs } from '../engine/parser';
 import {
-  inputOps, clearOps, styleOps, borderOps, mergeOps, copyData, pasteOps, pasteTextOps, parseTSV, parseHTMLTable, fillOps, sortOps,
+  inputOps, clearOps, styleOps, borderOps, mergeOps, copyData, hasUncalculated, pasteOps, pasteTextOps, parseTSV, parseHTMLTable, fillOps, sortOps,
   fillInputOps, adjustDecimals, removeDuplicatesOps, selectionStats, findAll, replaceOps, forEachExisting,
   type ClipData, type ClearWhat, type BorderMode, type PasteMode, type SortKey, type FindOptions, type FindMatch,
 } from '../model/commands';
-import { isValid, validationAt, listItems, describeRule } from '../model/rules';
+import { whyInvalid, validationAt, listItems } from '../model/rules';
 import { parseRangeRef, validName, rangeText } from '../model/a1';
 import { measureCell, measureWrappedHeight } from '../render/renderer';
 import type { Selection } from '../render/renderer';
@@ -148,6 +148,13 @@ export class App {
         this.scheduleSave();
       }
     });
+  }
+
+  /** Shown while some formulas are not calculated because the workbook reads too many cells. */
+  get limitedNotice(): string {
+    void this.version;
+    const n = this.wb.engine.limitedCount;
+    return n ? `${n === 1 ? '1 formula was' : `${n.toLocaleString('en-US')} formulas were`} not calculated because the workbook reads too many cells. ${n === 1 ? 'It shows' : 'They show'} #NUM!. Shorter ranges help.` : '';
   }
 
   notify(text: string, kind: 'error' | 'info' = 'info') {
@@ -687,8 +694,9 @@ export class App {
     if (rule && rule.strict && !text.startsWith('=') && text !== '') {
       const probe = inputOps(this.wb, sid, ed.row, ed.col, text)[0] as Extract<Op, { t: 'cell' }>;
       const v = probe.cell?.v ?? null;
-      if (!isValid(this.wb, s, rule, ed.row, ed.col, v, typeof v === 'string' ? v : text)) {
-        this.dialog = { kind: 'message', title: 'Invalid input', message: rule.help || describeRule(rule) };
+      const why = whyInvalid(this.wb, s, rule, ed.row, ed.col, v, typeof v === 'string' ? v : text);
+      if (why !== undefined) {
+        this.dialog = { kind: 'message', title: 'Invalid input', message: why };
         return false;
       }
     }
@@ -880,6 +888,8 @@ export class App {
     const clip = this.clip;
     if (clip && norm(text) === norm(clip.text)) {
       if (clip.cut && !this.wb.hasSheet(clip.sheetId)) return;
+      if (mode === 'values' && hasUncalculated(this.wb, clip.sheetId, clip.rect))
+        return this.notify('These cells have formulas that were not calculated. Pasting their values would replace the formulas by an error.', 'error');
       const h = clip.cells.length, w = clip.cells[0]?.length ?? 1;
       if (this.apply(pasteOps(this.wb, this.sheetId, target, clip, mode), clip.cut ? 'Move' : 'Paste')) {
         const th = target.r2 - target.r1 + 1, tw = target.c2 - target.c1 + 1;
@@ -1154,15 +1164,23 @@ export class App {
     const s = this.sheet;
     const used = this.wb.engine.usedBounds(s.id);
     const rect = { r1: s.meta.frozen.rows, c1: 0, r2: Math.max(used.rows - 1, 0), c2: Math.max(used.cols - 1, 0) };
-    this.apply(sortOps(this.wb, s.id, rect, [{ col: this.sel.active.col, asc }]), asc ? 'Sort sheet A to Z' : 'Sort sheet Z to A');
+    this.sortBy(rect, [{ col: this.sel.active.col, asc }], false, asc ? 'Sort sheet A to Z' : 'Sort sheet Z to A');
   }
 
   sortRange(rect: Rect, keys: SortKey[], header: boolean) {
-    this.apply(sortOps(this.wb, this.sheetId, rect, keys, header), 'Sort range');
+    this.sortBy(rect, keys, header, 'Sort range');
+  }
+  private sortBy(rect: Rect, keys: SortKey[], header: boolean, label: string) {
+    const from = rect.r1 + (header ? 1 : 0);
+    if (keys.some(({ col }) => hasUncalculated(this.wb, this.sheetId, { r1: from, c1: col, r2: rect.r2, c2: col })))
+      return this.notify('This column has formulas that were not calculated, so it cannot be sorted by it.', 'error');
+    this.apply(sortOps(this.wb, this.sheetId, rect, keys, header), label);
   }
 
   removeDuplicates(header: boolean) {
-    const { ops, removed } = removeDuplicatesOps(this.wb, this.sheetId, this.currentRegion(), header);
+    const region = this.currentRegion();
+    if (hasUncalculated(this.wb, this.sheetId, region)) return this.notify('These cells have formulas that were not calculated, so duplicates cannot be found.', 'error');
+    const { ops, removed } = removeDuplicatesOps(this.wb, this.sheetId, region, header);
     this.apply(ops, 'Remove duplicates');
     this.dialog = { kind: 'message', title: 'Remove duplicates', message: `${removed} duplicate row${removed === 1 ? '' : 's'} removed.` };
   }
@@ -1189,7 +1207,7 @@ export class App {
 
   sortFilter(col: number, asc: boolean) {
     const f = this.sheet.meta.filter;
-    if (f) this.apply(sortOps(this.wb, this.sheetId, f.rect, [{ col, asc }], true), 'Sort');
+    if (f) this.sortBy(f.rect, [{ col, asc }], true, 'Sort');
   }
 
   // ------------------------------------------------------------ names

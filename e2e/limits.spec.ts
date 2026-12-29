@@ -1,31 +1,49 @@
-import { test, expect, type Page } from '@playwright/test';
-import { OPENED, REFUSED, workbook } from '../tests/fixtures/expanding';
-import { open, menu } from './helpers';
+import { test, expect } from '@playwright/test';
+import { readFileSync } from 'node:fs';
+import { clickCell, enter, menu, open, raw, shown } from './helpers';
 
-async function importFile(page: Page, buffer: Uint8Array) {
+test('a workbook that is too expensive says so and keeps its formulas', async ({ page }) => {
   await open(page);
-  const chooser = page.waitForEvent('filechooser');
-  await menu(page, 'File', 'Import');
-  await (await chooser).setFiles({ name: 'small.xlsx', mimeType: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', buffer: Buffer.from(buffer) });
-  await page.getByRole('button', { name: 'Open as new spreadsheet' }).click();
-}
+  // Every formula in column B compares the whole of column A by itself.
+  const blocked = await page.evaluate(() => {
+    const a = (window as any).__fpSheets, s = a.sheetId, ops: unknown[] = [];
+    for (let r = 0; r < 20_000; r++) ops.push({ t: 'cell', s, r, c: 0, cell: { v: r % 7 } });
+    for (let r = 0; r < 3000; r++) ops.push({ t: 'cell', s, r: 2999 - r, c: 1, cell: { f: `SUMPRODUCT((A$1:A$20000=A${3000 - r})*A$1:A$20000)` } });
+    ops.push({ t: 'cell', s, r: 0, c: 2, cell: { f: 'SUM(A1:A20000)' } }, { t: 'cell', s, r: 1, c: 2, cell: { f: 'B3000+1' } });
+    const start = performance.now();
+    a.apply(ops, 'Fill');
+    return performance.now() - start;
+  });
+  console.log(`Calculated in ${Math.round(blocked)} ms`);
+  const notice = page.locator('p.limited');
+  await expect(notice).toBeVisible();
+  await expect(notice).toContainText(/^[\d,]+ formulas were not calculated because the workbook reads too many cells\./);
+  expect([await shown(page, 'B1'), await shown(page, 'B2'), await shown(page, 'B3000'), await shown(page, 'C1'), await shown(page, 'C2')]).toEqual(['0', '2857', '#NUM!', '59997', '#NUM!']);
+  await page.screenshot({ path: 'test-results/limited.png' });
 
-test.describe('small files that describe large areas', () => {
-  for (const [name, { parts, message }] of Object.entries(REFUSED)) {
-    test('refuses ' + name, async ({ page }) => {
-      const file = await workbook(parts());
-      await importFile(page, file);
-      await expect(page.getByRole('dialog')).toContainText(message, { timeout: 20_000 });
-      await expect(page.getByTestId('doc-title')).not.toHaveValue('small');
-    });
-  }
-  for (const [name, parts] of Object.entries(OPENED)) {
-    test('opens ' + name, async ({ page }) => {
-      await importFile(page, await workbook(parts()));
-      await expect(page.getByTestId('doc-title')).toHaveValue('small', { timeout: 20_000 });
-      // The page still answers after it has drawn the sheet.
-      await page.waitForTimeout(500);
-      expect(await page.evaluate(() => (window as any).__fpSheets.wb.displayText((window as any).__fpSheets.wb.sheets[0].id, 0, 0))).toMatch(/^1?$/);
-    });
-  }
+  // An edit that no formula reads does not calculate them again.
+  await enter(page, 'E1', '5');
+  expect(await page.evaluate(() => (window as any).__fpSheets.wb.lastStats.evaluated)).toBe(0);
+
+  // The formula must not be replaced by its error.
+  await page.evaluate(() => (window as any).__fpSheets.selectRect({ r1: 2999, c1: 1, r2: 2999, c2: 1 }));
+  await page.keyboard.press('Control+C');
+  await page.keyboard.press('Control+Shift+V');
+  await expect(page.getByText('These cells have formulas that were not calculated.')).toBeVisible();
+  expect(await raw(page, 'B3000')).toBe('=SUMPRODUCT((A$1:A$20000=A3000)*A$1:A$20000)');
+
+  await clickCell(page, 'E1');
+  const download = page.waitForEvent('download');
+  await menu(page, 'File', 'Download', 'Comma-separated');
+  await (await download).saveAs('test-results/limited.csv');
+  await expect(page.getByRole('dialog')).toContainText('Some formulas were not calculated');
+  await page.getByRole('button', { name: 'OK' }).click();
+  expect(readFileSync('test-results/limited.csv', 'utf8').split('\r\n')[2999]).toContain('#NUM!');
+
+  await page.evaluate(() => {
+    const a = (window as any).__fpSheets;
+    a.apply(Array.from({ length: 2990 }, (_, i) => ({ t: 'cell', s: a.sheetId, r: i + 10, c: 1, cell: null })), 'Delete');
+  });
+  await expect(notice).toBeHidden();
+  expect(await shown(page, 'C2')).toBe('1');
 });

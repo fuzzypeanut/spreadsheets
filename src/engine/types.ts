@@ -24,6 +24,22 @@ export class FormulaError {
   }
 }
 
+/** The error of a formula that is not calculated because the workbook is too expensive. Functions throw it, so that no other function in the formula can hide it. */
+export class LimitError extends FormulaError {
+  /** The formula that reached the limit. */
+  owner?: object;
+  /** The formula has this limit for itself, whatever the rest of the workbook does. */
+  readonly fixed: boolean;
+  constructor(message?: string) {
+    super('#NUM!', message ?? 'The formulas of this workbook read too many cells. This one was not calculated.');
+    this.fixed = message !== undefined;
+  }
+}
+
+/** The value of a formula that read a cell without a result. The function cannot hide this, so IFERROR and COUNT show it too. */
+export const UNCALCULATED = new LimitError('This formula uses a cell that was not calculated, because the formulas of this workbook read too many cells.');
+UNCALCULATED.owner = UNCALCULATED;
+
 export const err = (code: ErrorCode, message?: string) => new FormulaError(code, message);
 export const isError = (v: unknown): v is FormulaError => v instanceof FormulaError;
 

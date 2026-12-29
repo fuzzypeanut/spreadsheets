@@ -1,4 +1,5 @@
 // Local import/export adapter for CSV, TSV, XLSX and the native JSON format.
+import { hasUncalculated } from '../model/commands';
 import type { Workbook } from '../model/workbook';
 import type { WorkbookJSON } from '../model/types';
 import type { ExportResult, FileFormat, ImportExportService, ImportResult } from '../services/types';
@@ -119,6 +120,7 @@ export const files: ImportExportService = {
     const text = sheetToCSV(wb, sid, format === 'tsv' ? '\t' : ',');
     const lost: string[] = [];
     if (wb.sheets.length > 1) lost.push(`Only the current sheet ("${sheet.name}") is exported.`);
+    if (hasUncalculated(wb, sid, { r1: 0, c1: 0, r2: Infinity, c2: Infinity })) lost.push('Some formulas were not calculated because the workbook reads too many cells. They are exported as #NUM!.');
     lost.push('Formulas are exported as their displayed values; formatting, charts and comments are not included.');
     return {
       blob: new Blob([text], { type: format === 'tsv' ? 'text/tab-separated-values' : 'text/csv' }),

@@ -1,7 +1,7 @@
 // Less common mathematical, conversion, text, date and financial functions that Office workbooks use.
 import { formatValue, roundDecimal, roundHalfAway, serialToParts } from '../format';
 import {
-  def, alias, err, isError, collectNumbers, flatten, numeric, numResult, toMatrix, toNumber, toScalar, toText, withoutSubtotals, FUNCTIONS,
+  def, alias, err, isError, LimitError, collectNumbers, flatten, numeric, numResult, toMatrix, toNumber, toScalar, toText, withoutSubtotals, FUNCTIONS,
   RefValue, type FnCtx, type FnImpl, type Matrix, type Scalar, type Value,
 } from './registry';
 
@@ -103,6 +103,8 @@ twoArrays('SUMXMY2', 'Sum of the squares of differences.', (x, y) => (x - y) ** 
 function numbers(v: Value, ctx: FnCtx, square = false) {
   const m = toMatrix(v, ctx);
   if (square && (m.length !== m[0].length || m.length > 200)) return VALUE('A square matrix of at most 200 rows is expected.');
+  // A square matrix is inverted or reduced, which takes a step for each number and row.
+  if (square) ctx.host.charge?.(m.length ** 3);
   const bad = m.flat().find((x) => typeof x !== 'number');
   if (bad !== undefined) return isError(bad) ? bad : VALUE('Every cell of the matrix must be a number.');
   return m.map((row) => [...row]) as number[][];
@@ -112,7 +114,8 @@ def(M, 'MMULT', 'MMULT(matrix1, matrix2)', 'Matrix product.', 2, 2, 'raw', (args
   if (isError(a)) return a;
   if (isError(b)) return b;
   if (a[0].length !== b.length) return VALUE('The columns of the first matrix must match the rows of the second.');
-  if (a.length * b.length * b[0].length > 20_000_000) return NUM('Matrix product exceeds the calculation limit.');
+  if (a.length * b.length * b[0].length > 20_000_000) throw new LimitError('Matrix product exceeds the calculation limit.');
+  ctx.host.charge?.(a.length * b.length * b[0].length);
   return a.map((row) => b[0].map((_, j) => numResult(row.reduce((t, x, k) => t + x * b[k][j], 0))));
 });
 /** Gauss-Jordan elimination with partial pivoting. Returns the determinant and turns `right` into the solution. */
@@ -153,7 +156,9 @@ def(M, 'MINVERSE', 'MINVERSE(matrix)', 'Inverse of a square matrix.', 1, 1, 'raw
 def(M, 'MUNIT', 'MUNIT(size)', 'Identity matrix.', 1, 1, 'raw', (args, ctx) => {
   const n = toNumber(toScalar(args[0], ctx));
   if (isError(n)) return n;
-  return n < 1 || n > 1000 ? VALUE() : identity(Math.trunc(n));
+  if (n < 1 || n > 1000) return VALUE();
+  ctx.host.charge?.(n * n * 2);
+  return identity(Math.trunc(n));
 });
 def(M, 'RANDARRAY', 'RANDARRAY([rows], [columns], [min], [max], [whole_number])', 'Array of random numbers.', 0, 5, 'raw', (args, ctx) => {
   const p = [1, 1, 0, 1, 0].map((d, i) => {
@@ -164,7 +169,8 @@ def(M, 'RANDARRAY', 'RANDARRAY([rows], [columns], [min], [max], [whole_number])'
   if (bad) return bad;
   const [rows, cols, lo, hi, whole] = p as number[];
   if (rows < 1 || cols < 1 || lo > hi || (whole && !(Number.isInteger(lo) && Number.isInteger(hi)))) return VALUE();
-  if (rows * cols > 1_000_000) return NUM('RANDARRAY result too large.');
+  if (rows * cols > 1_000_000) throw new LimitError('RANDARRAY result too large.');
+  ctx.host.charge?.(rows * cols * 4);
   const one = () => (whole ? lo + Math.floor(Math.random() * (hi - lo + 1)) : lo + Math.random() * (hi - lo));
   return Array.from({ length: Math.trunc(rows) }, () => Array.from({ length: Math.trunc(cols) }, one));
 }, { volatile: true });

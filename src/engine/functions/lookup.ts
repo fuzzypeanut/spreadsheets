@@ -2,8 +2,8 @@
 import { tokenize } from '../parser';
 import { colToName, MAX_COLS, MAX_ROWS, quoteSheet } from '../types';
 import {
-  def, err, isError, toMatrix, toNumber, toScalar, toText, toBool, compareScalars, wildcardToRegExp, clampRef,
-  RefValue, FUNCTIONS, type FnImpl, type FnCtx, type Matrix, type Scalar, type Value,
+  def, err, isError, toMatrix, toNumber, toScalar, toText, toBool, compareScalars, wildcardToRegExp, clampRef, dependsOnEnd, hasWild,
+  LimitError, LIST_WORK, SEARCH_WORK, SORT_WORK, RefValue, FUNCTIONS, type FnImpl, type FnCtx, type Matrix, type Scalar, type Value,
 } from './registry';
 
 const C = 'Lookup';
@@ -29,37 +29,102 @@ function exactMatcher(needle: Scalar, wildcards: boolean): (v: Scalar) => boolea
   return (v) => v !== null && typeof v === typeof needle && compareScalars(v, needle) === 0;
 }
 
+/** A row or column to search. */
+interface Vector {
+  length: number;
+  vertical: boolean;
+  at(i: number): Scalar;
+  /** The cells, when they were not copied. */
+  ref?: RefValue;
+  /** Counts a look at every item. */
+  charge?(): void;
+  /** Notes that blank items at the end can change the result. */
+  readsEnd?(): void;
+  /** Finds the first or last equal item with an index that other formulas use too. */
+  shared?(needle: Scalar, eq: (v: Scalar) => boolean, last: boolean): number;
+}
+
+const listVector = (list: Scalar[], vertical: boolean): Vector => ({ length: list.length, vertical, at: (i) => list[i] });
+
+/** The first column of a range. Its cells are not copied. */
+function columnVector(range: RefValue, ctx: FnCtx): Vector | null {
+  if (!ctx.host.lists) return null;
+  const r = clampRef(range, ctx, false);
+  if (r.rows < 2) {
+    dependsOnEnd(range, ctx);
+    return null;
+  }
+  const lists = ctx.host.lists(r.sheetId);
+  const { r2 } = lists.used(r);
+  const values = r2 < r.r1 ? [] : lists.column(r.c1, r.r1, r2);
+  ctx.host.noteRead!(new RefValue(r.sheetId, r.r1, r.c1, r.r2, r.c1));
+  const at = (i: number) => (r.r1 + i > r2 ? null : values[r.r1 + i]);
+  const ref = new RefValue(r.sheetId, r.r1, r.c1, r.r2, r.c1);
+  const vector: Vector = { length: r.rows, vertical: true, at, ref, charge: () => ctx.host.chargeRange!(ref, SEARCH_WORK), readsEnd: () => dependsOnEnd(range, ctx) };
+  if (ctx.host.shares!(range))
+    vector.shared = (needle, eq, last) => {
+      ctx.host.chargeRange!(range, LIST_WORK, true);
+      if (r2 < r.r1) return -1;
+      const { list, length } = lists.rows(r.c1, r.r1, r2, needle);
+      for (let n = 0; n < length; n++) {
+        const i = list[last ? length - 1 - n : n] - r.r1;
+        if (eq(at(i))) return i;
+      }
+      return -1;
+    };
+  return vector;
+}
+
+/** The first or last item that equals the needle, or -1. */
+function findExact(v: Vector, needle: Scalar, wildcards: boolean, last = false): number {
+  const eq = exactMatcher(needle, wildcards);
+  if (eq(null)) v.readsEnd?.();
+  if (v.ref && v.shared && needle !== null && !(wildcards && typeof needle === 'string' && hasWild(needle))) return v.shared(needle, eq, last);
+  v.charge?.();
+  if (last) {
+    for (let i = v.length - 1; i >= 0; i--) if (eq(v.at(i))) return i;
+  } else for (let i = 0; i < v.length; i++) if (eq(v.at(i))) return i;
+  return -1;
+}
+
 const sameType = (a: Scalar, b: Scalar) => typeof a === typeof b && a !== null && b !== null;
 
 /** Binary search for the last item <= needle (ascending) of the same type. */
-function approxAsc(list: Scalar[], needle: Scalar): number {
+function approxAsc(list: Vector, needle: Scalar, ctx: FnCtx): number {
+  // In a column that is not sorted, the length decides which items the search meets.
+  list.readsEnd?.();
   let lo = 0;
   let hi = list.length - 1;
   let found = -1;
+  let steps = 0;
   while (lo <= hi) {
     const mid = (lo + hi) >> 1;
     let m = mid;
     // skip blanks/other types toward lo
-    while (m >= lo && !sameType(list[m], needle)) m--;
+    while (m >= lo && !sameType(list.at(m), needle)) m--;
+    steps += mid - m + 1;
     if (m < lo) {
       lo = mid + 1;
       continue;
     }
-    const c = compareScalars(list[m], needle);
+    const c = compareScalars(list.at(m), needle);
     if (c <= 0) {
       found = m;
       lo = mid + 1;
     } else hi = m - 1;
   }
+  if (list.ref) ctx.host.charge?.(steps);
   return found;
 }
 
 /** Binary search for the last item >= needle in a descending list. */
-function approxDesc(list: Scalar[], needle: Scalar): number {
+function approxDesc(list: Vector, needle: Scalar): number {
+  list.charge?.();
   let found = -1;
   for (let i = 0; i < list.length; i++) {
-    if (!sameType(list[i], needle)) continue;
-    if (compareScalars(list[i], needle) >= 0) found = i;
+    const v = list.at(i);
+    if (!sameType(v, needle)) continue;
+    if (compareScalars(v, needle) >= 0) found = i;
     else break;
   }
   return found;
@@ -72,7 +137,9 @@ function column(m: Matrix, j: number): Scalar[] {
 function vhlookup(args: Value[], ctx: FnCtx, vertical: boolean): Value {
   const needle = toScalar(args[0], ctx);
   if (isError(needle)) return needle;
-  let m = toMatrix(args[1], ctx);
+  const table = vertical && args[1] instanceof RefValue ? clampRef(args[1], ctx, false) : null;
+  const keys = table && columnVector(args[1] as RefValue, ctx);
+  let m = keys ? [] : toMatrix(args[1], ctx);
   if (!vertical) m = m[0] ? m[0].map((_, j) => m.map((r) => r[j])) : [];
   const idx = argNum(args[2], ctx, 1);
   if (isError(idx)) return idx;
@@ -80,26 +147,22 @@ function vhlookup(args: Value[], ctx: FnCtx, vertical: boolean): Value {
   if (isError(sorted)) return sorted;
   const k = Math.trunc(idx as number);
   if (k < 1) return err('#VALUE!', 'Index must be at least 1.');
-  if (k > (m[0]?.length ?? 0)) return err('#REF!', `Index ${k} is out of range.`);
-  const keys = column(m, 0);
-  let i = -1;
-  if (sorted) i = approxAsc(keys, needle);
-  else {
-    const eq = exactMatcher(needle, true);
-    i = keys.findIndex(eq);
-  }
+  if (k > (keys ? table!.cols : m[0]?.length ?? 0)) return err('#REF!', `Index ${k} is out of range.`);
+  const first = keys ?? listVector(column(m, 0), true);
+  const i = sorted ? approxAsc(first, needle, ctx) : findExact(first, needle, true);
   if (i < 0) return err('#N/A', `Did not find value '${toText(needle)}' in ${vertical ? 'VLOOKUP' : 'HLOOKUP'} evaluation.`);
-  return m[i][k - 1];
+  return keys ? ctx.host.getCellValue(table!.sheetId, table!.r1 + i, table!.c1 + k - 1) : m[i][k - 1];
 }
 
 def(C, 'VLOOKUP', 'VLOOKUP(search_key, range, index, [is_sorted])', 'Vertical lookup: searches the first column of a range.', 3, 4, 'raw', (a, c) => vhlookup(a, c, true));
 def(C, 'HLOOKUP', 'HLOOKUP(search_key, range, index, [is_sorted])', 'Horizontal lookup: searches the first row of a range.', 3, 4, 'raw', (a, c) => vhlookup(a, c, false));
 
-function vector(v: Value, ctx: FnCtx): { list: Scalar[]; vertical: boolean } | null {
+function vector(v: Value, ctx: FnCtx): Vector | null {
+  const cells = v instanceof RefValue && v.cols === 1 ? columnVector(v, ctx) : null;
+  if (cells) return cells;
   const m = toMatrix(v, ctx);
-  if (m.length === 1) return { list: m[0], vertical: false };
-  if ((m[0]?.length ?? 0) === 1) return { list: m.map((r) => r[0]), vertical: true };
-  return null;
+  if (m.length === 1) return listVector(m[0], false);
+  return (m[0]?.length ?? 0) === 1 ? listVector(m.map((r) => r[0]), true) : null;
 }
 
 def(C, 'MATCH', 'MATCH(search_key, range, [search_type])', 'Relative position of an item in a range.', 2, 3, 'raw', (args, ctx) => {
@@ -110,28 +173,29 @@ def(C, 'MATCH', 'MATCH(search_key, range, [search_type])', 'Relative position of
   const t = argNum(args[2], ctx, 1);
   if (isError(t)) return t;
   let i: number;
-  if (t === 0) i = vec.list.findIndex(exactMatcher(needle, true));
-  else if ((t as number) > 0) i = approxAsc(vec.list, needle);
-  else i = approxDesc(vec.list, needle);
+  if (t === 0) i = findExact(vec, needle, true);
+  else if ((t as number) > 0) i = approxAsc(vec, needle, ctx);
+  else i = approxDesc(vec, needle);
   return i < 0 ? err('#N/A', `Did not find value '${toText(needle)}' in MATCH evaluation.`) : i + 1;
 });
 
-function xfind(list: Scalar[], needle: Scalar, mode: number, search: number): number {
-  const order = search === -1 || search === -2 ? [...list.keys()].reverse() : [...list.keys()];
-  if (mode === 0 || mode === 2) {
-    const eq = exactMatcher(needle, mode === 2);
-    for (const i of order) if (eq(list[i])) return i;
-    return -1;
-  }
+function xfind(list: Vector, needle: Scalar, mode: number, search: number): number {
+  const last = search === -1 || search === -2;
+  if (mode === 0 || mode === 2) return findExact(list, needle, mode === 2, last);
   // exact or next smaller (-1) / next larger (1)
+  list.charge?.();
   let best = -1;
-  for (const i of order) {
-    const v = list[i];
+  let found: Scalar = null;
+  for (let n = 0; n < list.length; n++) {
+    const i = last ? list.length - 1 - n : n;
+    const v = list.at(i);
     if (!sameType(v, needle)) continue;
     const c = compareScalars(v, needle);
     if (c === 0) return i;
-    if (mode === -1 && c < 0 && (best < 0 || compareScalars(v, list[best]) > 0)) best = i;
-    if (mode === 1 && c > 0 && (best < 0 || compareScalars(v, list[best]) < 0)) best = i;
+    if (mode === -1 ? c < 0 && (best < 0 || compareScalars(v, found) > 0) : c > 0 && (best < 0 || compareScalars(v, found) < 0)) {
+      best = i;
+      found = v;
+    }
   }
   return best;
 }
@@ -148,16 +212,20 @@ def(C, 'XLOOKUP', 'XLOOKUP(search_key, lookup_range, result_range, [missing_valu
     if (isError(search)) return search;
     if (![0, -1, 1, 2].includes(mode as number)) return err('#VALUE!', 'Invalid match_mode.');
     if (![1, -1, 2, -2].includes(search as number)) return err('#VALUE!', 'Invalid search_mode.');
-    const i = xfind(vec.list, needle, mode as number, search as number);
+    const i = xfind(vec, needle, mode as number, search as number);
     if (i < 0) {
       if (args[3] !== undefined && args[3] !== null) return args[3];
       return err('#N/A', `Did not find value '${toText(needle)}' in XLOOKUP evaluation.`);
     }
     const ret = args[2];
     if (ret instanceof RefValue) {
-      const r = clampRef(ret, ctx);
+      const r = clampRef(ret, ctx, false);
+      if (!(args[1] instanceof RefValue) || args[1].rows !== ret.rows || args[1].sheetId !== ret.sheetId || !vec.vertical) {
+        vec.readsEnd?.();
+        dependsOnEnd(ret, ctx);
+      }
       if (vec.vertical) {
-        if (r.rows < vec.list.length && r.rows !== vec.list.length) return err('#VALUE!', 'Result range size does not match lookup range.');
+        if (r.rows < vec.length && r.rows !== vec.length) return err('#VALUE!', 'Result range size does not match lookup range.');
         return new RefValue(r.sheetId, r.r1 + i, r.c1, r.r1 + i, r.c2);
       }
       return new RefValue(r.sheetId, r.r1, r.c1 + i, r.r2, r.c1 + i);
@@ -176,31 +244,28 @@ def(C, 'XMATCH', 'XMATCH(search_key, lookup_range, [match_mode], [search_mode])'
   const search = argNum(args[3], ctx, 1);
   if (isError(mode)) return mode;
   if (isError(search)) return search;
-  const i = xfind(vec.list, needle, mode as number, search as number);
+  const i = xfind(vec, needle, mode as number, search as number);
   return i < 0 ? err('#N/A', `Did not find value '${toText(needle)}' in XMATCH evaluation.`) : i + 1;
 });
 
 def(C, 'LOOKUP', 'LOOKUP(search_key, search_range, [result_range])', 'Approximate lookup in a sorted row or column.', 2, 3, 'raw', (args, ctx) => {
   const needle = toScalar(args[0], ctx);
   if (isError(needle)) return needle;
-  const m = toMatrix(args[1], ctx);
-  let keys: Scalar[];
-  let res: Scalar[];
+  let keys: Vector;
+  let res: Vector;
   if (args[2] !== undefined) {
     const v = vector(args[1], ctx);
     const r = vector(args[2], ctx);
     if (!v || !r) return err('#N/A', 'LOOKUP ranges must be a single row or column.');
-    keys = v.list;
-    res = r.list;
-  } else if (m.length >= (m[0]?.length ?? 0)) {
-    keys = column(m, 0);
-    res = column(m, (m[0]?.length ?? 1) - 1);
+    keys = v;
+    res = r;
   } else {
-    keys = m[0];
-    res = m[m.length - 1];
+    const m = toMatrix(args[1], ctx), columns = m.length >= (m[0]?.length ?? 0);
+    keys = listVector(columns ? column(m, 0) : m[0], columns);
+    res = listVector(columns ? column(m, (m[0]?.length ?? 1) - 1) : m[m.length - 1], columns);
   }
-  const i = approxAsc(keys, needle);
-  return i < 0 || i >= res.length ? err('#N/A', `Did not find value '${toText(needle)}' in LOOKUP evaluation.`) : res[i];
+  const i = approxAsc(keys, needle, ctx);
+  return i < 0 || i >= res.length ? err('#N/A', `Did not find value '${toText(needle)}' in LOOKUP evaluation.`) : res.at(i);
 });
 
 def(C, 'INDEX', 'INDEX(reference, [row], [column])', 'Content of a cell by row and column offset.', 1, 3, 'raw', (args, ctx) => {
@@ -387,6 +452,7 @@ def(C, 'FILTER', 'FILTER(range, condition1, [condition2, ... or value_if_empty])
 
 def(C, 'SORT', 'SORT(range, [sort_column], [is_ascending], ...)', 'Sorts the rows of a range.', 1, Infinity, 'raw', (args, ctx) => {
   const m = toMatrix(args[0], ctx).map((r) => [...r]);
+  ctx.host.charge?.(m.length * SORT_WORK);
   // Excel's fourth argument, a boolean, sorts columns instead of rows.
   if (args.length === 4) {
     const byColumn = toScalar(args[3], ctx);
@@ -462,7 +528,7 @@ for (const name of ['CHOOSECOLS','CHOOSEROWS'] as const) {
         const n=Math.trunc(number);
         if (!n || Math.abs(n)>limit) return err('#VALUE!', 'Index outside array.');
         if ((indices.length+1)*(columns ? matrix.length : matrix[0]?.length??0)>1_000_000)
-          return err('#NUM!', 'Selected array exceeds the calculation limit.');
+          throw new LimitError('Selected array exceeds the calculation limit.');
         indices.push(n<0 ? limit+n : n-1);
       }
     }

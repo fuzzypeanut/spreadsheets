@@ -1,6 +1,7 @@
 // Function registry and shared coercion helpers.
-import { err, FormulaError, isError, RefValue, type Matrix, type Scalar, type Value } from '../types';
+import { err, FormulaError, isError, LimitError, RefValue, type ErrorCode, type Matrix, type Scalar, type Value } from '../types';
 import { numberToText, textToNumber } from '../format';
+import { compareRounded, round15, type Order, type SheetRanges, type Totals } from '../ranges';
 
 export interface EvalHost {
   getCellValue(sheetId: string, row: number, col: number): Scalar;
@@ -14,7 +15,19 @@ export interface EvalHost {
   /** The cells filled by the formula in a cell, if it has one. */
   spillArea?(sheetId: string, row: number, col: number): RefValue | undefined;
   /** Optional fast bulk read of a rectangle. */
-  readRect?(sheetId: string, r1: number, c1: number, r2: number, c2: number): Matrix;
+  readRect?(sheetId: string, r1: number, c1: number, r2: number, c2: number, whole?: RefValue): Matrix;
+  /** Notes that the result of the formula depends on where the used cells of a sheet end. */
+  readsEnd?(ref: RefValue, down: boolean, right: boolean): void;
+  /** Notes a range that was read through lists, so that cells without a result count. */
+  noteRead?(ref: RefValue): void;
+  /** Lists that formulas share: the values of columns, running totals, sorted numbers and the rows of each value. */
+  lists?(sheetId: string): SheetRanges;
+  /** Whether enough formulas read ranges with the same start to sort or index them. */
+  shares?(ref: RefValue): boolean;
+  hasSubtotals?(ref: RefValue): boolean;
+  /** Count what a formula reads. They throw when the workbook is too expensive. */
+  charge?(cells: number): void;
+  chargeRange?(ref: RefValue, weight?: number, shared?: boolean): void;
 }
 
 export interface FnCtx {
@@ -73,24 +86,36 @@ export const VALUE_ERR = (m?: string) => err('#VALUE!', m);
 /** Materialize a value as a 2D matrix. Full-column/row references are clamped to the used area. */
 export function toMatrix(v: Value, ctx: FnCtx): Matrix {
   if (v instanceof RefValue) return refToMatrix(v, ctx);
-  if (Array.isArray(v)) return v;
+  if (Array.isArray(v)) {
+    ctx.host.charge?.(v.length * (v[0]?.length ?? 0));
+    return v;
+  }
   return [[v]];
 }
 
-export function clampRef(ref: RefValue, ctx: FnCtx): RefValue {
+/** Only very large (whole column/row) references end at the used cells, so explicit ranges keep their shape. */
+const wholeDown = (ref: RefValue) => ref.r2 - ref.r1 > 100_000;
+const wholeRight = (ref: RefValue) => ref.c2 - ref.c1 > 1_000;
+const isWhole = (ref: RefValue) => wholeDown(ref) || wholeRight(ref);
+
+/** Tells the engine that the result depends on where the used cells of a sheet end. */
+export function dependsOnEnd(ref: RefValue, ctx: FnCtx) {
+  if (isWhole(ref)) ctx.host.readsEnd?.(ref, wholeDown(ref), wholeRight(ref));
+}
+
+/** `end` is false when more blank cells at the end would not change the result, or the caller finds that out. */
+export function clampRef(ref: RefValue, ctx: FnCtx, end = true): RefValue {
+  if (!isWhole(ref)) return ref;
+  if (end) dependsOnEnd(ref, ctx);
   const b = ctx.host.usedBounds(ref.sheetId);
   const r2 = Math.min(ref.r2, Math.max(b.rows - 1, ref.r1));
   const c2 = Math.min(ref.c2, Math.max(b.cols - 1, ref.c1));
-  // Only clamp very large (whole column/row) references so explicit ranges keep their shape.
-  const bigR = ref.r2 - ref.r1 > 100_000;
-  const bigC = ref.c2 - ref.c1 > 1_000;
-  if (!bigR && !bigC) return ref;
-  return new RefValue(ref.sheetId, ref.r1, ref.c1, bigR ? r2 : ref.r2, bigC ? c2 : ref.c2);
+  return new RefValue(ref.sheetId, ref.r1, ref.c1, wholeDown(ref) ? r2 : ref.r2, wholeRight(ref) ? c2 : ref.c2);
 }
 
 export function refToMatrix(ref: RefValue, ctx: FnCtx): Matrix {
   const r = clampRef(ref, ctx);
-  if (ctx.host.readRect) return ctx.host.readRect(r.sheetId, r.r1, r.c1, r.r2, r.c2);
+  if (ctx.host.readRect) return ctx.host.readRect(r.sheetId, r.r1, r.c1, r.r2, r.c2, r === ref ? undefined : ref);
   const out: Matrix = [];
   for (let i = r.r1; i <= r.r2; i++) {
     const row: Scalar[] = new Array(r.c2 - r.c1 + 1);
@@ -154,7 +179,21 @@ export function toInt(s: Scalar): number | FormulaError {
 export function collectNumbers(args: Value[], ctx: FnCtx, opts: { countBoolsInRanges?: boolean; textAsZero?: boolean } = {}): number[] | FormulaError {
   const out: number[] = [];
   for (const a of args) {
-    if (a instanceof RefValue || Array.isArray(a)) {
+    if (a instanceof RefValue && ctx.host.lists) {
+      const lists = ctx.host.lists(a.sheetId);
+      ctx.host.chargeRange!(a);
+      const { r2, c2 } = lists.used(a);
+      const columns = r2 < a.r1 ? [] : lists.columnsOf(a.r1, r2, a.c1, c2);
+      ctx.host.noteRead!(a);
+      for (let r = a.r1; r <= r2; r++)
+        for (let j = 0; j < columns.length; j++) {
+          const s = columns[j][r];
+          if (typeof s === 'number') out.push(s);
+          else if (isError(s)) return s;
+          else if (typeof s === 'boolean' && opts.countBoolsInRanges) out.push(s ? 1 : 0);
+          else if (typeof s === 'string' && opts.textAsZero) out.push(0);
+        }
+    } else if (a instanceof RefValue || Array.isArray(a)) {
       const m = toMatrix(a, ctx);
       for (const row of m)
         for (const s of row) {
@@ -173,6 +212,42 @@ export function collectNumbers(args: Value[], ctx: FnCtx, opts: { countBoolsInRa
   return out;
 }
 
+/** Work for each cell when a list is sorted or indexed, compared with reading the cell. */
+export const LIST_WORK = 8;
+/** The same for sorting rows, and for a look at a cell with a pattern or as a key of a set. */
+export const SORT_WORK = 20;
+export const SEARCH_WORK = 4;
+
+/** Totals of a range, when the engine keeps them. */
+export function totalsOf(v: Value, ctx: FnCtx): Totals | undefined {
+  if (!(v instanceof RefValue) || !ctx.host.shares?.(v)) return undefined;
+  const lists = ctx.host.lists!(v.sheetId);
+  ctx.host.chargeRange!(v, 1, true);
+  const totals = lists.total(v);
+  ctx.host.noteRead!(v);
+  return totals;
+}
+
+/** The numbers of a range in ascending order, or its first error. */
+export function ordered(v: Value, ctx: FnCtx): Order | FormulaError {
+  if (v instanceof RefValue) {
+    ctx.host.chargeRange?.(v, LIST_WORK, true);
+    if (ctx.host.shares?.(v)) {
+      const order = ctx.host.lists!(v.sheetId).order(v);
+      ctx.host.noteRead!(v);
+      return order;
+    }
+  }
+  const ns = collectNumbers([v], ctx);
+  if (isError(ns)) return ns;
+  let sorted: number[] | undefined;
+  return {
+    size: ns.length,
+    at: (i) => (sorted ??= [...ns].sort((a, b) => a - b))[i],
+    while: (test) => ns.reduce((n, x) => (test(x) ? n + 1 : n), 0),
+  };
+}
+
 /** Flatten values row-major. */
 export function flatten(args: Value[], ctx: FnCtx): Scalar[] {
   const out: Scalar[] = [];
@@ -180,6 +255,7 @@ export function flatten(args: Value[], ctx: FnCtx): Scalar[] {
     if (a instanceof RefValue || Array.isArray(a)) for (const row of toMatrix(a, ctx)) for (const s of row) out.push(s);
     else out.push(a);
   }
+  ctx.host.charge?.(out.length * SEARCH_WORK);
   return out;
 }
 
@@ -226,6 +302,7 @@ export function numeric(cat: string, name: string, syntax: string, desc: string,
 /** Cells of a reference without subtotals of their own, which would count twice. */
 export function withoutSubtotals(v: Value, ctx: FnCtx, dropErrors = false): Value {
   const nested = v instanceof RefValue;
+  if (nested && !dropErrors && ctx.host.hasSubtotals && !ctx.host.hasSubtotals(v)) return v;
   return toMatrix(v, ctx).map((row, i) => row.map((x, j) => {
     if (x === null || (dropErrors && isError(x))) return null;
     const f = nested ? ctx.host.getCellFormula(v.sheetId, v.r1 + i, v.c1 + j) : undefined;
@@ -242,11 +319,6 @@ function rank(s: Scalar): number {
   return 3;
 }
 
-/** Round to 15 significant digits so that 0.1+0.2 = 0.3 compares equal. */
-export function round15(n: number): number {
-  return n === 0 || !Number.isFinite(n) ? n : Number(n.toPrecision(15));
-}
-
 /** Compare two scalars like spreadsheet comparison operators. Returns -1/0/1. */
 export function compareScalars(a: Scalar, b: Scalar): number {
   if (a === null) a = typeof b === 'string' ? '' : typeof b === 'boolean' ? false : 0;
@@ -255,9 +327,8 @@ export function compareScalars(a: Scalar, b: Scalar): number {
   const rb = rank(b);
   if (ra !== rb) return ra < rb ? -1 : 1;
   if (typeof a === 'number' && typeof b === 'number') {
-    const x = round15(a);
-    const y = round15(b);
-    return x < y ? -1 : x > y ? 1 : 0;
+    const d = compareRounded(a, b);
+    return d < 0 ? -1 : d > 0 ? 1 : 0;
   }
   if (typeof a === 'string' && typeof b === 'string') {
     const x = a.toLowerCase();
@@ -281,12 +352,31 @@ export function wildcardToRegExp(pattern: string, full = true): RegExp {
   return new RegExp(full ? `^${re}$` : re, 'i');
 }
 
-const hasWild = (s: string) => /[*?~]/.test(s);
+export const hasWild = (s: string) => /[*?~]/.test(s);
+
+/**
+ * Values that a cell can have when it meets a criterion for equality, or null for other criteria.
+ * More cells can match these than makeCriteria accepts, but not fewer.
+ */
+export function criterionValues(crit: Scalar): { value: Scalar; asText: boolean }[] | null {
+  const number = (n: number) => [{ value: n, asText: false }, { value: n, asText: true }];
+  const only = (value: Scalar) => [{ value, asText: false }];
+  if (typeof crit === 'number') return number(crit);
+  if (typeof crit !== 'string') return crit === null ? null : only(crit);
+  const operand = crit.startsWith('=') ? crit.slice(1) : crit;
+  if (operand === '' || /^(<=|>=|<>|<|>)/.test(crit)) return null;
+  const n = textToNumber(operand);
+  if (n !== null) return number(n);
+  const up = operand.toUpperCase();
+  if (up === 'TRUE' || up === 'FALSE') return only(up === 'TRUE');
+  if (up.startsWith('#')) return only(new FormulaError(up as ErrorCode));
+  return hasWild(operand) ? null : only(operand);
+}
 
 /** Build a predicate for COUNTIF/SUMIF-style criteria. */
 export function makeCriteria(crit: Scalar): (v: Scalar) => boolean {
   if (typeof crit === 'number') {
-    return (v) => (typeof v === 'number' ? round15(v) === round15(crit) : typeof v === 'string' && textToNumber(v) === crit);
+    return (v) => (typeof v === 'number' ? compareRounded(v, crit) === 0 : typeof v === 'string' && textToNumber(v) === crit);
   }
   if (typeof crit === 'boolean') return (v) => v === crit;
   if (crit === null) return (v) => v === null || v === '';
@@ -306,7 +396,7 @@ export function makeCriteria(crit: Scalar): (v: Scalar) => boolean {
       if (typeof v === 'number') x = v;
       else if (typeof v === 'string' && (op === '' || op === '=' || op === '<>')) x = textToNumber(v);
       if (x === null) return op === '<>';
-      const c = round15(x) - round15(n);
+      const c = compareRounded(x, n);
       switch (op) {
         case '': case '=': return c === 0;
         case '<>': return c !== 0;
@@ -349,5 +439,6 @@ export function isRangeLike(v: Value): boolean {
   return v instanceof RefValue || Array.isArray(v);
 }
 
-export { err, isError, FormulaError, RefValue };
+export { err, isError, FormulaError, LimitError, RefValue, compareRounded, round15 };
+export type { Order };
 export type { Matrix, Scalar, Value };

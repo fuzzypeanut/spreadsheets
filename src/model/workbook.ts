@@ -2,7 +2,7 @@
 import { Engine, type EngineSource, type RawCell, type RecalcStats } from '../engine/engine';
 import { rewriteRefs, type RefInfo } from '../engine/parser';
 import { formatValue } from '../engine/format';
-import { cellKey, keyCol, keyRow, MAX_COLS, MAX_ROWS, type Rect, type Scalar } from '../engine/types';
+import { cellKey, keyCol, keyRow, LimitError, MAX_COLS, MAX_ROWS, type Rect, type Scalar } from '../engine/types';
 import { Sheet } from './sheet';
 import { clone, type Cell, type NamedRange, type Op, type SheetJSON, type SheetMeta, type WorkbookJSON } from './types';
 import { matchesCondition } from './conditions';
@@ -482,7 +482,8 @@ export class Workbook implements EngineSource {
               hidden.add(r);
               break;
             }
-            if (crit.cond && !matchesCondition(crit.cond.type, crit.cond.values, this.value(s.id, r, col), text)) {
+            // A row stays visible when its value is not known.
+            if (crit.cond && !(this.value(s.id, r, col) instanceof LimitError) && !matchesCondition(crit.cond.type, crit.cond.values, this.value(s.id, r, col), text)) {
               hidden.add(r);
               break;
             }
