@@ -11,7 +11,7 @@ authorization=${FP_TEST_AUTHORIZATION_IMAGE:-fuzzypeanut-authorization:controlle
 spreadsheets=${FP_TEST_SPREADSHEETS_IMAGE:-fuzzypeanut-spreadsheets:implementation}
 compose() { docker compose -p "$project" -f components/deploy/compose.yaml -f components/deploy/tests/compose.test.yaml "$@"; }
 cleanup() {
-    docker rm -f "$project-spreadsheets" "$project-second" "$project-authorization" >/dev/null 2>&1 || true
+    docker rm -f "$project-spreadsheets" "$project-second" "$project-audit" "$project-authorization" >/dev/null 2>&1 || true
     compose down --volumes >/dev/null 2>&1 || true
     docker run --rm --network none -v "$root:/fixture" --entrypoint sh "$postgres" -ec 'find /fixture -mindepth 1 -delete'
     rmdir "$root"
@@ -141,6 +141,15 @@ SELECT has_table_privilege(runtime, 'editor_setting_audit', 'UPDATE, DELETE, TRU
 FROM (SELECT rolname AS runtime FROM pg_roles WHERE rolname IN ('fp_spreadsheets_r', 'fp_spreadsheets_runtime')) roles;
 SQL
 echo "PASS the application cannot change its settings receipts or audit rows"
+# One record that Audit never takes does not hold back the later ones.
+script=content fixture audited
+docker run -d --name "$project-audit" --memory 128m --network "container:$project-authorization" --user 999:999 -v "$root/client:/fixture:ro" \
+    -v "$tests:/tests:ro" "$python" python -B /tests/content.py audit >/dev/null
+docker restart "$project-spreadsheets" >/dev/null
+undelivered="SELECT count(*) FROM workbook_mutation WHERE organization='org-first' AND audit_delivered_at IS NULL"
+for _ in $(seq 60); do [[ $(database <<<"$undelivered") == 1 ]] && break; sleep 1; done
+[[ $(database <<<"$undelivered") == 1 ]] || { docker logs --tail 5 "$project-spreadsheets"; docker logs --tail 5 "$project-audit"; exit 1; }
+echo "PASS a record that Audit refuses does not hold back the later ones"
 
 # A second deployment for another organization, on the same database. The fixture reaches it under the certificate's name.
 docker run -d --name "$project-second" --network "${project}_postgres" \

@@ -139,5 +139,39 @@ def groups():
     print("PASS many shared groups do not end the lists of other members")
 
 
+def audited():
+    """The next start of the service delivers its audit records to the stub below."""
+    config = json.loads((root/"application.json").read_text())
+    write("application.json", {**config, "audit": {**config["audit"], "origin": "https://fp-client:8444"}})
+
+
+def audit():
+    """Platform Audit, which never takes the oldest record."""
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    import ssl
+    never = []
+
+    class Stub(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, *_):
+            pass
+
+        def do_POST(self):
+            event = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            never[:] = never or [event["id"]]
+            self.send_response(409 if event["id"] in never else 201)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", "2")
+            self.end_headers()
+            self.wfile.write(b"{}")
+
+    server = ThreadingHTTPServer(("", 8444), Stub)
+    tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    tls.load_cert_chain(root/"tls.crt", root/"tls.key")
+    server.socket = tls.wrap_socket(server.socket, server_side=True)
+    server.serve_forever()
+
+
 if __name__ == "__main__":
-    {"abandoned": abandoned, "groups": groups, "star": star, "locked": locked, "prepare": prepare, "readers": lambda: readers(sys.argv[2])}[sys.argv[1]]()
+    {"abandoned": abandoned, "audit": audit, "audited": audited, "groups": groups, "star": star, "locked": locked, "prepare": prepare, "readers": lambda: readers(sys.argv[2])}[sys.argv[1]]()

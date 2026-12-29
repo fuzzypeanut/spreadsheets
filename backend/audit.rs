@@ -2,12 +2,12 @@ use anyhow::{Context, Result, anyhow};
 use axum::http::Method;
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use chrono::{DateTime, Utc};
-use fuzzypeanut_sdk::Client;
+use fuzzypeanut_sdk::{Client, Error};
 use ring::signature::Ed25519KeyPair;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sqlx::PgPool;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use uuid::Uuid;
 
 #[derive(Deserialize)]
@@ -53,8 +53,11 @@ impl Delivery {
     }
 
     pub(crate) async fn run(self, db: PgPool) {
+        // Audit will not take these in this form. They are tried again each hour, and stay undelivered in the database.
+        let (mut refused, mut since) = (Vec::new(), Instant::now());
         loop {
-            match self.deliver_batch(&db).await {
+            if since.elapsed() > Duration::from_secs(3600) { (refused, since) = (Vec::new(), Instant::now()); }
+            match self.deliver_batch(&db, &mut refused).await {
                 Ok(16) => continue,
                 Ok(_) => tokio::time::sleep(Duration::from_secs(1)).await,
                 Err(error) => {
@@ -65,17 +68,28 @@ impl Delivery {
         }
     }
 
-    async fn deliver_batch(&self, db: &PgPool) -> Result<usize> {
+    async fn deliver_batch(&self, db: &PgPool, refused: &mut Vec<Uuid>) -> Result<usize> {
         let changes: Vec<Change> = sqlx::query_as(
             "SELECT audit_id, actor, request_id, workbook_id, action AS operation, occurred_at AS changed_at
-             FROM workbook_mutation WHERE organization = $1 AND audit_delivered_at IS NULL
+             FROM workbook_mutation WHERE organization = $1 AND audit_delivered_at IS NULL AND audit_id <> ALL($2)
              ORDER BY occurred_at, audit_id LIMIT 16",
         )
         .bind(&self.organization)
+        .bind(&*refused)
         .fetch_all(db)
         .await?;
         for change in &changes {
-            self.send(change).await?;
+            match self.send(change).await {
+                Ok(()) => {}
+                // One such record must not hold back the later ones.
+                Err(Error::Api { status: status @ (400 | 409 | 413 | 422), .. }) => {
+                    eprintln!("Spreadsheets audit: platform Audit refused record {} with HTTP {status}", change.audit_id);
+                    refused.push(change.audit_id);
+                    continue;
+                }
+                Err(Error::Api { status, .. }) => return Err(anyhow!("platform Audit returned HTTP {status}")),
+                Err(_) => return Err(anyhow!("platform Audit request failed")),
+            }
             sqlx::query("UPDATE workbook_mutation SET audit_delivered_at = now()
                          WHERE organization = $1 AND audit_id = $2 AND audit_delivered_at IS NULL")
                 .bind(&self.organization).bind(change.audit_id).execute(db).await?;
@@ -83,7 +97,7 @@ impl Delivery {
         Ok(changes.len())
     }
 
-    async fn send(&self, change: &Change) -> Result<()> {
+    async fn send(&self, change: &Change) -> Result<(), Error> {
         let action = format!("org.fuzzypeanut.spreadsheets.workbook.{}", change.operation);
         let now = Utc::now().timestamp();
         let header = URL_SAFE_NO_PAD.encode(br#"{"alg":"EdDSA","typ":"JWT"}"#);
@@ -95,7 +109,7 @@ impl Delivery {
         });
         let message = format!(
             "{header}.{}",
-            URL_SAFE_NO_PAD.encode(serde_json::to_vec(&claims)?)
+            URL_SAFE_NO_PAD.encode(claims.to_string())
         );
         let proof = format!(
             "{message}.{}",
@@ -114,13 +128,7 @@ impl Delivery {
                 Some(&event),
                 None,
             )
-            .await
-            .map_err(|error| match error {
-                fuzzypeanut_sdk::Error::Api { status, .. } => {
-                    anyhow!("platform Audit returned HTTP {status}")
-                }
-                _ => anyhow!("platform Audit request failed"),
-            })?;
+            .await?;
         Ok(())
     }
 }
