@@ -347,7 +347,7 @@ async fn read(app: &App, who: &Claims, query: Selection) -> Result<Value,Fault> 
             return sharing::grants(app, &mut tx, who, id).await;
         }
         if matches!(query.operation,Some(Operation::Comment)) {
-            return comments::list(&mut tx,who,id,query.sheet.as_deref().ok_or(INVALID)?).await;
+            return comments::list(&mut tx,who,id,&role,query.sheet.as_deref().ok_or(INVALID)?).await;
         }
         let earlier = reading::earlier(&role);
         if query.history {

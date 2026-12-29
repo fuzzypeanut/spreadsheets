@@ -25,8 +25,24 @@ fn text(value:&str) -> Result<&str,Fault> {
     } else { Ok(value) }
 }
 
-pub(super) async fn list(db:&mut PgConnection,who:&Claims,id:Uuid,sheet:&str) -> Result<Value,Fault> {
+/// Viewers and commenters get the discussions of the sheets that the workbook has now. The others belong to earlier versions.
+async fn visible(db:&mut PgConnection,who:&Claims,id:Uuid,role:&str,sheet:&str) -> Result<bool,Fault> {
+    if reading::earlier(role) { return Ok(true); }
+    // The last edit after the snapshot that changed the sheets, or else the snapshot, has the present ones.
+    let present:Option<bool>=sqlx::query_scalar(
+        "SELECT jsonb_path_exists(COALESCE((
+             SELECT e.delta FROM workbook_edit e WHERE e.organization=$1 AND e.workbook_id=$2 AND e.revision>w.checkpoint_revision
+                 AND jsonb_typeof(e.delta->'sheets')='array' ORDER BY e.revision DESC LIMIT 1),w.content),
+             '$.sheets[*] ? (@.id == $id)',jsonb_build_object('id',$3::text))
+         FROM workbook w WHERE w.organization=$1 AND w.id=$2",
+    ).bind(&who.organization_id).bind(id).bind(sheet).fetch_optional(db).await?;
+    Ok(present==Some(true))
+}
+
+pub(super) async fn list(db:&mut PgConnection,who:&Claims,id:Uuid,role:&str,sheet:&str) -> Result<Value,Fault> {
     if sheet.is_empty() || sheet.len()>128 { return Err(INVALID); }
+    // The same answer as for a sheet that never existed.
+    if !visible(db,who,id,role,sheet).await? { return Ok(json!({"threads":[]})); }
     let threads: Vec<Value> = sqlx::query_scalar(
         "SELECT jsonb_build_object('id',t.id,'anchor',t.anchor,'author',t.author,'text',t.body,
              'resolved',t.resolved,'createdAt',t.created_at,'replies',COALESCE((
@@ -61,8 +77,9 @@ pub(super) async fn change(db:&mut PgConnection,who:&Claims,id:Uuid,role:&str,wo
             Ok(("comment",json!({"id":thread})))
         }
         Change::Reply {thread,text:body} => {
-            let (resolved,): (bool,) = sqlx::query_as("SELECT resolved FROM workbook_thread WHERE organization=$1 AND workbook_id=$2 AND id=$3")
+            let (resolved,sheet): (bool,String) = sqlx::query_as("SELECT resolved,sheet FROM workbook_thread WHERE organization=$1 AND workbook_id=$2 AND id=$3")
                 .bind(tenant).bind(id).bind(thread).fetch_optional(&mut *db).await?.ok_or(MISSING)?;
+            if !visible(db,who,id,role,&sheet).await? { return Err(MISSING); }
             if resolved { return Err(REPLAY); }
             let reply=Uuid::new_v4();
             let result=sqlx::query("INSERT INTO workbook_reply(organization,workbook_id,thread_id,id,author,body)

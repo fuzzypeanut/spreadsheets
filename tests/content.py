@@ -24,13 +24,31 @@ def edit(path, revision, entries):
     return request(path + "&operation=edit", dict(cells=[dict(sheet="sheet", entries=entries)]), revision=revision)
 
 
+def discuss(book, change, **options):
+    return request(f"workbooks?id={book}&operation=comment", change, method="POST", **options)
+
+
 def prepare():
     path, small = create([[0, 0, dict(v="removed before sharing")], [1, 0, dict(v="public")]])
     edit(path, 1, [[0, 0, dict(v="also removed")]])
     edit(path, 2, [[0, 0, None]])
+    # A sheet removed by an edit, and one removed by a saved copy.
+    trimmed = []
+    for replaced in (False, True):
+        both = workbook([])
+        both["sheets"].append({**SHEET, "id": "old", "name": "Old"})
+        book = request("workbooks", dict(title="Shared", content=both), method="POST", expected=201)["id"]
+        for sheet in ("sheet", "old"):
+            discuss(book, dict(action="add", sheet=sheet, anchor=dict(r1=0, c1=0, r2=0, c2=0), text="about " + sheet))
+        if replaced:
+            request("workbooks?id=" + book, dict(title="Shared", content=workbook([])), revision=1)
+        else:
+            headers = [{field: SHEET[field] for field in ("id", "name", "meta")}]
+            request(f"workbooks?id={book}&operation=edit", dict(sheets=headers, cells=[]), revision=1)
+        trimmed.append(book)
     # More than one part of 512 KiB.
     _, large = create([[row, 0, dict(v="x" * 1000)] for row in range(1200)])
-    write("shared", dict(small=small, large=large))
+    write("shared", dict(small=small, large=large, trimmed=trimmed))
 
 
 def readers(role):
@@ -55,6 +73,16 @@ def readers(role):
     assert "removed before sharing" in json.dumps(request(path + "&version=1"))
     assert "also removed" in json.dumps(request(path + "&operation=sync&since=1"))
     print(f"PASS a {role} reads the present workbook and its changes, without earlier content")
+
+    for book in shared["trimmed"]:
+        route = f"workbooks?id={book}&operation=comment&sheet="
+        assert [thread["text"] for thread in request(route + "sheet", who=other)["threads"]] == ["about sheet"]
+        assert request(route + "old", who=other) == request(route + "unknown", who=other) == dict(threads=[])
+        removed = request(route + "old")["threads"]
+        assert [thread["text"] for thread in removed] == ["about old"]
+        if role == "commenter":
+            discuss(book, dict(action="reply", thread=removed[0]["id"], text="a reply"), who=other, expected=404)
+    print(f"PASS a {role} does not get the discussions of a removed sheet")
 
     path = "workbooks?id=" + shared["large"]
     route = path + "&operation=chunk"

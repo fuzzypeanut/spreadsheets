@@ -138,7 +138,7 @@ Pull requests use the platform revision in `compat/suite.json`. Weekly and manua
 
 ## Access and earlier versions
 
-Viewers and commenters read only the present workbook. The version history, earlier versions and the content of earlier edits are for the owner and editors, because they can hold content that was removed before the workbook was shared. A large workbook is read in parts of one revision, which the service keeps for that member for ten minutes.
+Viewers and commenters read only the present workbook. The version history, earlier versions, the content of earlier edits and the discussions of removed sheets are for the owner and editors, because they can hold content that was removed before the workbook was shared. A large workbook is read in parts of one revision, which the service keeps for that member for ten minutes.
 
 ## Settings
 
