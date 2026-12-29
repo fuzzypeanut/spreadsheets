@@ -4,12 +4,13 @@
 //! (`Budget`), and only then build a compact tree (`Tree`), or none where nobody looks inside the content.
 #![allow(dead_code)] // Each application uses its part.
 
-use std::{borrow::Cow, collections::{BTreeMap, VecDeque}, fmt, future::poll_fn, ops::Index, pin::{Pin, pin}, sync::Mutex, task::{Context, Poll}, time::Duration};
+use std::{borrow::Cow, collections::{BTreeMap, VecDeque}, fmt, future::poll_fn, ops::Index, pin::{Pin, pin}, sync::{Arc, Mutex, MutexGuard, atomic::{AtomicUsize, Ordering}},
+    task::{Context, Poll}, time::Duration};
 use axum::{body::{Body, Bytes, HttpBody}, extract::Request, middleware::Next, response::Response};
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de::{Error, MapAccess, SeqAccess, Visitor}};
 use http_body::{Frame, SizeHint};
 use serde_json::Number;
-use tokio::sync::{Notify, Semaphore, SemaphorePermit};
+use tokio::{sync::{Notify, Semaphore, SemaphorePermit}, task::AbortHandle, time::Instant};
 use uuid::Uuid;
 
 /// What an application accepts: levels, values and keys together, and keys of one object.
@@ -297,10 +298,14 @@ pub static ANSWERS: Budget = Budget::new(64 * MIB);
 pub enum Unavailable { Busy, TooLarge }
 
 /// Memory in bytes that all requests of the service share. One member can hold half of it, or one larger reservation.
-pub struct Budget { total: usize, free: Semaphore, members: Mutex<BTreeMap<Uuid, usize>>, changed: Notify }
+pub struct Budget { total: usize, free: Semaphore, members: Mutex<BTreeMap<Uuid, Usage>>, changed: Notify, waiting: AtomicUsize, wanted: Notify }
+
+/// What a member holds, and how many of their requests wait for it.
+#[derive(Default)]
+struct Usage { held: usize, waiting: usize }
 
 /// The memory is free again when this is dropped.
-pub struct Permit { share: Option<Share>, free: SemaphorePermit<'static> }
+pub struct Permit { budget: &'static Budget, share: Option<Share>, free: SemaphorePermit<'static> }
 
 impl Permit {
     /// Gives back what is no longer needed.
@@ -311,6 +316,29 @@ impl Permit {
     }
 }
 
+/// Counts a request that waits, for its member's part or for the whole, also one that is given up.
+struct Waiting { budget: &'static Budget, member: Option<Uuid> }
+
+impl Waiting {
+    fn new(budget: &'static Budget, member: Option<Uuid>) -> Self {
+        match member {
+            Some(member) => budget.usage(member, |usage| usage.waiting += 1),
+            None => { budget.waiting.fetch_add(1, Ordering::Relaxed); }
+        }
+        budget.wanted.notify_waiters();
+        Self { budget, member }
+    }
+}
+
+impl Drop for Waiting {
+    fn drop(&mut self) {
+        match self.member {
+            Some(member) => self.budget.usage(member, |usage| usage.waiting -= 1),
+            None => { self.budget.waiting.fetch_sub(1, Ordering::Relaxed); }
+        }
+    }
+}
+
 struct Share { budget: &'static Budget, member: Uuid, bytes: usize }
 
 /// Semaphore permits are 32 bits wide; one stands for a KiB.
@@ -318,7 +346,8 @@ const UNIT: usize = 1024;
 
 impl Budget {
     pub const fn new(total: usize) -> Self {
-        Self { total, free: Semaphore::const_new(total / UNIT), members: Mutex::new(BTreeMap::new()), changed: Notify::const_new() }
+        Self { total, free: Semaphore::const_new(total / UNIT), members: Mutex::new(BTreeMap::new()),
+            changed: Notify::const_new(), waiting: AtomicUsize::new(0), wanted: Notify::const_new() }
     }
 
     pub const fn total(&self) -> usize { self.total }
@@ -336,37 +365,54 @@ impl Budget {
         if bytes > self.total { return Err(Unavailable::TooLarge); }
         tokio::time::timeout(wait, async {
             let share = match member { Some(member) => Some(self.share(member, bytes).await), None => None };
-            let free = self.free.acquire_many(bytes.div_ceil(UNIT) as u32).await.map_err(|_| Unavailable::Busy)?;
-            Ok(Permit { share, free })
+            let units = bytes.div_ceil(UNIT) as u32;
+            let free = if let Ok(free) = self.free.try_acquire_many(units) { free } else {
+                let _waiting = Waiting::new(self, None);
+                self.free.acquire_many(units).await.map_err(|_| Unavailable::Busy)?
+            };
+            Ok(Permit { budget: self, share, free })
         }).await.unwrap_or(Err(Unavailable::Busy))
     }
 
+    fn usage<T>(&self, member: Uuid, change: impl FnOnce(&mut Usage) -> T) -> T {
+        let mut members = self.members.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let usage = members.entry(member).or_default();
+        let result = change(usage);
+        if usage.held == 0 && usage.waiting == 0 { members.remove(&member); }
+        result
+    }
+
     async fn share(&'static self, member: Uuid, bytes: usize) -> Share {
+        let mut waiting = None;
         loop {
             let mut changed = pin!(self.changed.notified());
             changed.as_mut().enable();
-            {
-                let mut members = self.members.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-                let held = members.get(&member).copied().unwrap_or(0);
-                if held == 0 || held + bytes <= self.total / 2 {
-                    members.insert(member, held + bytes);
-                    return Share { budget: self, member, bytes };
-                }
-            }
+            let granted = self.usage(member, |usage| {
+                let granted = usage.held == 0 || usage.held + bytes <= self.total / 2;
+                if granted { usage.held += bytes; }
+                granted
+            });
+            if granted { return Share { budget: self, member, bytes }; }
+            waiting.get_or_insert_with(|| Waiting::new(self, Some(member)));
             changed.await;
+        }
+    }
+
+    /// Resolves as soon as a request waits for memory that this member holds.
+    async fn wanted(&self, member: Option<Uuid>) {
+        loop {
+            let mut wanted = pin!(self.wanted.notified());
+            wanted.as_mut().enable();
+            if self.waiting.load(Ordering::Relaxed) > 0 || member.is_some_and(|member| self.usage(member, |usage| usage.waiting > 0)) { return; }
+            wanted.await;
         }
     }
 }
 
 impl Share {
     fn keep(&mut self, bytes: usize) {
-        let mut members = self.budget.members.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(held) = members.get_mut(&self.member) {
-            *held -= self.bytes - bytes;
-            if *held == 0 { members.remove(&self.member); }
-        }
+        self.budget.usage(self.member, |usage| usage.held -= self.bytes - bytes);
         self.bytes = bytes;
-        drop(members);
         self.budget.changed.notify_waiters();
     }
 }
@@ -412,41 +458,97 @@ pub async fn admit(limit: usize, request: Request, next: Next, refuse: fn(Unavai
     }
 }
 
+/// How long a client may take for an answer while another request waits for the memory: PATIENCE, and the time that what
+/// it has taken needs at SLOWEST bytes a second (about 256 kbit/s). So a slow line keeps its answer, and a client that
+/// stands still loses it.
+struct Pace { patience: Duration, slowest: usize }
+const PACE: Pace = Pace { patience: Duration::from_secs(30), slowest: 32 * 1024 };
+
 /// An answer of several parts that keeps its reservation until the client has taken it.
 pub fn answer(parts: impl IntoIterator<Item = String>, permit: Permit) -> Body {
-    Body::new(Held { parts: parts.into_iter().map(Bytes::from).collect(), rest: Body::empty(), _permit: permit })
+    Body::new(Held::new(parts.into_iter().map(Bytes::from).collect(), Body::empty(), permit, PACE))
 }
 
 /// The same for an answer that is already complete.
-pub fn hold(body: Body, permit: Permit) -> Body { Body::new(Held { parts: VecDeque::new(), rest: body, _permit: permit }) }
+pub fn hold(body: Body, permit: Permit) -> Body { Body::new(Held::new(VecDeque::new(), body, permit, PACE)) }
 
-struct Held { parts: VecDeque<Bytes>, rest: Body, _permit: Permit }
+struct Held { content: Arc<Mutex<Option<Content>>>, watch: Option<AbortHandle> }
+
+/// What the client has not taken yet. None when it was too slow.
+struct Content { parts: VecDeque<Bytes>, rest: Body, _permit: Permit, taken: usize }
+
+impl Held {
+    fn new(parts: VecDeque<Bytes>, rest: Body, permit: Permit, pace: Pace) -> Self {
+        let (budget, member) = (permit.budget, permit.share.as_ref().map(|share| share.member));
+        let holds = permit.free.num_permits() > 0;
+        let content = Arc::new(Mutex::new(Some(Content { parts, rest, _permit: permit, taken: 0 })));
+        // The server does not ask for more while the client takes nothing, so another task looks after the time.
+        let watch = holds.then(|| {
+            let (content, start) = (content.clone(), Instant::now());
+            tokio::spawn(async move {
+                loop {
+                    let taken = lock(&content).as_ref().map_or(0, |content| content.taken);
+                    let due = start + pace.patience + Duration::from_secs_f64(taken as f64 / pace.slowest as f64);
+                    if Instant::now() < due { tokio::time::sleep_until(due).await; continue; }
+                    budget.wanted(member).await;
+                    let mut content = lock(&content);
+                    if content.as_ref().is_none_or(|content| content.taken == taken) {
+                        let gone = content.take();
+                        drop(content);
+                        drop(gone);
+                        return;
+                    }
+                }
+            }).abort_handle()
+        });
+        Self { content, watch }
+    }
+}
+
+fn lock(content: &Mutex<Option<Content>>) -> MutexGuard<'_, Option<Content>> { content.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) }
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        if let Some(watch) = &self.watch { watch.abort(); }
+        // The aborted task may keep its reference for a moment.
+        let content = lock(&self.content).take();
+        drop(content);
+    }
+}
 
 impl HttpBody for Held {
     type Data = Bytes;
     type Error = axum::Error;
-    fn poll_frame(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Option<Result<Frame<Bytes>, axum::Error>>> {
+    fn poll_frame(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Option<Result<Frame<Bytes>, axum::Error>>> {
+        let mut content = lock(&self.content);
+        let Some(content) = content.as_mut() else { return Poll::Ready(Some(Err(axum::Error::new("the client took too long")))) };
         loop {
-            // The server asks for the end of the body before it has sent a large part, so it gets small ones.
-            if let Some(part) = self.parts.front_mut() {
-                let piece = part.split_to(part.len().min(64 * UNIT));
-                if part.is_empty() { self.parts.pop_front(); }
+            // The server asks for the end of the body before it has sent a large part, so it gets small ones. They are
+            // copies, or the last one that it still sends would keep the whole part in memory.
+            if let Some(part) = content.parts.front_mut() {
+                let piece = Bytes::copy_from_slice(&part.split_to(part.len().min(64 * UNIT)));
+                if part.is_empty() { content.parts.pop_front(); }
                 if piece.is_empty() { continue; }
+                content.taken += piece.len();
                 return Poll::Ready(Some(Ok(Frame::data(piece))));
             }
-            match std::task::ready!(Pin::new(&mut self.rest).poll_frame(context)) {
+            match std::task::ready!(Pin::new(&mut content.rest).poll_frame(context)) {
                 Some(Ok(frame)) => match frame.into_data() {
-                    Ok(data) => self.parts.push_back(data),
+                    Ok(data) => content.parts.push_back(data),
                     Err(other) => return Poll::Ready(Some(Ok(other))),
                 },
                 end => return Poll::Ready(end),
             }
         }
     }
-    fn is_end_stream(&self) -> bool { self.parts.iter().all(Bytes::is_empty) && self.rest.is_end_stream() }
+    fn is_end_stream(&self) -> bool {
+        lock(&self.content).as_ref().is_some_and(|content| content.parts.iter().all(Bytes::is_empty) && content.rest.is_end_stream())
+    }
     fn size_hint(&self) -> SizeHint {
-        let parts = self.parts.iter().map(|part| part.len() as u64).sum::<u64>();
-        self.rest.size_hint().exact().map_or_else(SizeHint::new, |rest| SizeHint::with_exact(parts + rest))
+        lock(&self.content).as_ref().map_or_else(SizeHint::new, |content| {
+            let parts = content.parts.iter().map(|part| part.len() as u64).sum::<u64>();
+            content.rest.size_hint().exact().map_or_else(SizeHint::new, |rest| SizeHint::with_exact(parts + rest))
+        })
     }
 }
 
@@ -532,6 +634,38 @@ mod tests {
         }
         drop(body);
         assert_eq!((length, pieces, SENT.free.available_permits()), (100 * UNIT + 2, 4, 400));
+    }
+
+    #[tokio::test]
+    async fn a_client_that_stands_still_loses_its_answer_only_to_a_request_that_waits() {
+        static SENT: Budget = Budget::new(200 * UNIT);
+        let (soon, long) = (Duration::from_millis(50), Duration::from_millis(400));
+        let member = Uuid::from_u128(1);
+        let open = |slowest| async move {
+            let permit = SENT.reserve(Some(member), 150 * UNIT).await.ok().unwrap();
+            let mut body = Held::new([Bytes::from("x".repeat(150 * UNIT))].into(), Body::empty(), permit, Pace { patience: soon, slowest });
+            assert!(poll_fn(|context| Pin::new(&mut body).poll_frame(context)).await.unwrap().is_ok());
+            body
+        };
+        let mut body = open(usize::MAX).await;
+        tokio::time::sleep(long).await;
+        assert_eq!(SENT.free.available_permits(), 50);
+        assert!(poll_fn(|context| Pin::new(&mut body).poll_frame(context)).await.unwrap().is_ok());
+        // Another member waits for the whole, then the same one for their part.
+        for waiting in [Uuid::from_u128(2), member] {
+            assert!(SENT.reserve_within(long, Some(waiting), 100 * UNIT).await.is_ok());
+            assert!(poll_fn(|context| Pin::new(&mut body).poll_frame(context)).await.unwrap().is_err());
+            assert!(!body.is_end_stream());
+            body = open(usize::MAX).await;
+        }
+        drop(body);
+        // At a rate that is not too slow the answer stays: one piece of 64 KiB lasts for 64 seconds here.
+        let mut body = open(UNIT).await;
+        assert_eq!(SENT.reserve_within(long, None, 100 * UNIT).await.err(), Some(Unavailable::Busy));
+        assert!(poll_fn(|context| Pin::new(&mut body).poll_frame(context)).await.unwrap().is_ok());
+        drop(body);
+        assert_eq!((SENT.free.available_permits(), SENT.waiting.load(Ordering::Relaxed)), (200, 0));
+        assert!(SENT.members.lock().unwrap().is_empty());
     }
 
     #[test]
