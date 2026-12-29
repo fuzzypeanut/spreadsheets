@@ -83,11 +83,19 @@ impl IntoResponse for Fault {
 }
 impl From<json::Unavailable> for Fault {
     fn from(reason: json::Unavailable) -> Self {
+        if reason == json::Unavailable::Busy { eprintln!("Spreadsheets: a request was refused, because others use the memory for large contents"); }
         match reason { json::Unavailable::Busy => UNAVAILABLE, json::Unavailable::TooLarge => LIMIT }
     }
 }
 impl From<sqlx::Error> for Fault {
-    fn from(_: sqlx::Error) -> Self { UNAVAILABLE }
+    fn from(error: sqlx::Error) -> Self {
+        // The text of a database error can contain what a member wrote. Its code says enough.
+        match error.as_database_error() {
+            Some(refused) => eprintln!("Spreadsheets: PostgreSQL refused a statement with code {}", refused.code().unwrap_or_default()),
+            None => eprintln!("Spreadsheets: the database is unavailable: {error}"),
+        }
+        UNAVAILABLE
+    }
 }
 
 async fn actor(app: &App, headers: &HeaderMap) -> Result<Claims, Fault> {
