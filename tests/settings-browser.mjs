@@ -76,8 +76,8 @@ async function editor() {
             const saved = window.writes.at(-1)?.values ?? {};
             return {revision:window.writes.length, values:saved};
           }
-          if (path.startsWith('/workbooks?')) return {id, revision:1, title:'Existing', content, role:'owner',
-            starred:false, preview:[], updatedAt:'2026-01-01T00:00:00Z', items:[], entries:[]};
+          if (path.startsWith('/workbooks?')) return {id, revision:1, title:'Existing', content, role:window.role ?? 'owner',
+            starred:false, preview:[], updatedAt:'2026-01-01T00:00:00Z', items:[], entries:[], peers:[], edits:[]};
           return {items:[], entries:[]};
         },
       });
@@ -116,6 +116,17 @@ async function editor() {
   assert.ok(notice && notice.y >= 0 && notice.y + notice.height <= 800, 'The warning is outside the window: ' + JSON.stringify(notice));
   if (process.env.FP_TEST_SCREENSHOT) await page.screenshot({path:process.env.FP_TEST_SCREENSHOT});
   await draftOnClose(page);
+  // Members who may not edit do not get the version history, also when the role changes while the panel is open.
+  const history = page.getByRole('button', {name:'Version history'});
+  await history.click();
+  await page.getByRole('complementary', {name:'Version history'}).waitFor();
+  await page.evaluate(() => { window.role = 'viewer'; });
+  await page.getByRole('complementary', {name:'Version history'}).waitFor({state:'detached'});
+  assert.equal(await history.count(), 0);
+  await page.evaluate(() => { window.role = 'editor'; });
+  await history.waitFor();
+  await page.evaluate(() => { window.role = undefined; });
+  console.log('PASS only the owner and editors get the version history');
   console.log('PASS workspace theme, saved choice, return to the workspace theme and a visible offline warning in the editor');
 }
 // The Shell unmounts the editor before it reloads the page. The newest edit must be in the draft when that is done,

@@ -229,7 +229,7 @@ export class App {
       onAccess: (role)=>{
         if (role) {
           this.access=role;
-          if (this.readOnly) {this.localDraft?.close();this.localDraft=undefined;this.recoveredDraft=undefined;}
+          if (this.readOnly) {if (this.panel==='history') this.panel=null; this.localDraft?.close();this.localDraft=undefined;this.recoveredDraft=undefined;}
           else if (!this.localDraft) this.startDraft(id);
           return;
         }

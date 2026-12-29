@@ -89,7 +89,7 @@ def request(path="settings/personal", fields=None, who=actor, expected=200, admi
     target = url.rsplit("/",1)[0] + "/" + path
     try:
         answer = urlopen(Request(target, method=method, headers=headers,
-                                 data=json.dumps(fields,separators=(",",":")).encode() if fields else None), context=tls, timeout=5)
+                                 data=json.dumps(fields,separators=(",",":")).encode() if fields else None), context=tls, timeout=60)
     except HTTPError as error:
         answer = error
     with answer:

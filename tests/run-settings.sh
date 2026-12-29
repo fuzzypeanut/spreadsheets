@@ -22,7 +22,11 @@ docker run --rm --network none -v "$root:/fixtures" -v "$PWD/components/deploy/t
 target=()
 fixture() {
     docker run --rm --network "${project}_postgres" --user 999:999 "${target[@]}" -v "$root/client:/fixture" \
-        -v "$tests:/tests:ro" "$python" python -B /tests/settings.py "$@"
+        -v "$tests:/tests:ro" "$python" python -B "/tests/${script:-settings}.py" "$@"
+}
+database() {
+    compose exec -T postgres sh -ec 'export PGUSER=postgres PGPASSWORD="$(cat /run/fp/admin-password)"
+        psql -X -v ON_ERROR_STOP=1 -d fp_spreadsheets -At'
 }
 compose up -d --wait postgres
 fixture prepare
@@ -47,6 +51,12 @@ docker run --rm --network "${project}_postgres" -v "$root/client:/fixture:ro" \
 docker run -d --name "$project-spreadsheets" --network "${project}_postgres" --network-alias client \
     --read-only --cap-drop ALL --security-opt no-new-privileges -v "$root/client:/run/fp/workload:ro" -v "$root/client:/fixture:ro" "$spreadsheets" >/dev/null
 fixture crud || { docker logs "$project-spreadsheets"; docker logs "$project-authorization"; exit 1; }
+script=content fixture prepare
+for role in viewer commenter; do
+    echo "INSERT INTO workbook_grant SELECT organization, id, '46de3c9a-04d8-41ce-a54e-dde67e4dcbac', '$role' FROM workbook
+        WHERE title='Shared' ON CONFLICT (organization, workbook_id, recipient) DO UPDATE SET role=excluded.role" | database >/dev/null
+    script=content fixture readers "$role"
+done
 docker restart "$project-spreadsheets" >/dev/null
 fixture persisted
 # A successful diagnosis writes one content-free receipt. Denials add none.

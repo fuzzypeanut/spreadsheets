@@ -349,7 +349,9 @@ async fn read(app: &App, who: &Claims, query: Selection) -> Result<Value,Fault> 
         if matches!(query.operation,Some(Operation::Comment)) {
             return comments::list(&mut tx,who,id,query.sheet.as_deref().ok_or(INVALID)?).await;
         }
+        let earlier = reading::earlier(&role);
         if query.history {
+            if !earlier { return Err(DENIED); }
             let entries: Vec<Value> = sqlx::query_scalar(
                 "SELECT jsonb_build_object('revision',history.revision,'changedAt',history.changed_at,'actor',history.actor)
                  FROM (
@@ -365,8 +367,17 @@ async fn read(app: &App, who: &Claims, query: Selection) -> Result<Value,Fault> 
             let after = (entries.len()>50).then(|| entries[49]["revision"].clone());
             return Ok(json!({"items":entries.into_iter().take(50).collect::<Vec<_>>(),"before":after}));
         }
+        if let (Some(Operation::Chunk),Some(version),Some(offset)) = (query.operation,query.version,query.offset.filter(|offset| *offset>0)) {
+            if let Some((data,rest)) = reading::part(&mut tx,who,id,version,offset).await? {
+                tx.commit().await?;
+                return Ok(chunk(id,version,&current_title,&role,offset,&data,rest));
+            }
+            // The part kept for this member has expired, and the workbook has changed since.
+            if version<revision && !earlier { return Err(STALE); }
+        }
         let (title, content, revision) = if let Some(version) = query.version {
             if version<1 || version>revision { return Err(MISSING); }
+            if version<revision && !earlier { return Err(DENIED); }
             let content=at_revision(&mut tx,org,owner,id,version).await?;
             (content["title"].as_str().ok_or(INVALID)?.to_owned(),content,version)
         } else {
@@ -378,12 +389,10 @@ async fn read(app: &App, who: &Claims, query: Selection) -> Result<Value,Fault> 
             if offset>0 && query.version.is_none() { return Err(INVALID); }
             let encoded=serde_json::to_vec(&content).map_err(|_| UNAVAILABLE)?;
             let remaining=encoded.get(offset..).ok_or(INVALID)?;
-            let length=remaining.len().min(512*1024);
-            return Ok(json!({
-                "id":id,"revision":revision,"title":title,"role":role,"offset":offset,
-                "nextOffset":(length<remaining.len()).then_some(offset+length),
-                "contentChunk":URL_SAFE_NO_PAD.encode(&remaining[..length]),
-            }));
+            let length=remaining.len().min(reading::CHUNK);
+            if length<remaining.len() { reading::begin(&mut tx,who,id,revision,&encoded).await?; }
+            tx.commit().await?;
+            return Ok(chunk(id,revision,&title,&role,offset,&remaining[..length],remaining.len()-length));
         }
         let full=json!({"id":id,"revision":revision,"title":title,"content":content,"role":role});
         if serde_json::to_vec(&full).map_err(|_|UNAVAILABLE)?.len()>4*1024*1024 {
@@ -395,6 +404,14 @@ async fn read(app: &App, who: &Claims, query: Selection) -> Result<Value,Fault> 
     let next = (items.len()>25).then(|| items[24].id);
     items.truncate(25);
     Ok(json!({"items":items,"nextCursor":next}))
+}
+
+fn chunk(id: Uuid, revision: i64, title: &str, role: &str, offset: usize, data: &[u8], rest: usize) -> Value {
+    json!({
+        "id":id,"revision":revision,"title":title,"role":role,"offset":offset,
+        "nextOffset":(rest>0).then_some(offset+data.len()),
+        "contentChunk":URL_SAFE_NO_PAD.encode(data),
+    })
 }
 
 pub(super) async fn office_listing(app: &App, who: &Claims, search: &str, after: Option<Uuid>, count: i64)

@@ -6,6 +6,7 @@ mod edits;
 mod live;
 mod imports;
 mod office;
+mod reading;
 mod sharing;
 mod validation;
 
@@ -185,6 +186,7 @@ async fn main() -> Result<()> {
     let tls = ServerConfig::builder().with_client_cert_verifier(client).with_single_cert(certs, key)?;
     let draft_key = draft_key(&db, config.draft_key).await?;
     tokio::spawn(fp_office_provider::expire_transfers(db.clone()));
+    tokio::spawn(reading::expire(db.clone()));
     let app = Router::new()
         .merge(fp_office_provider::router::<App>())
         .route("/api/v1/plugins/org.fuzzypeanut.spreadsheets/workbooks/{id}/recipients",

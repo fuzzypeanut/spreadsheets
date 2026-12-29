@@ -92,6 +92,25 @@ pub(super) fn apply(workbook: &mut Value, change: Value) -> Result<(), Fault> {
     Ok(())
 }
 
+/// Several edits as one, in which the last change of a cell replaces the ones before it. Nothing when one of the edits
+/// changes more than cells.
+pub(super) fn join(changes: impl Iterator<Item=Value>) -> Option<Value> {
+    let mut sheets: BTreeMap<String,BTreeMap<(u32,u32),Option<Value>>> = BTreeMap::new();
+    for change in changes {
+        if change.as_object()?.len()!=1 { return None; }
+        let delta: Delta = serde_json::from_value(change).ok()?;
+        for edits in delta.cells {
+            sheets.entry(edits.sheet).or_default()
+                .extend(edits.entries.into_iter().map(|(row,col,data)| ((row,col),data)));
+        }
+    }
+    let cells: Vec<Value> = sheets.into_iter().map(|(sheet,entries)| {
+        let entries: Vec<_> = entries.into_iter().map(|((row,col),data)| (row,col,data)).collect();
+        json!({"sheet":sheet,"entries":entries})
+    }).collect();
+    Some(json!({"cells":cells}))
+}
+
 // Move one complete range into immutable history in the same transaction as its checkpoint.
 pub(super) async fn compact(db: &mut PgConnection, tenant: &str, id: Uuid, checkpoint: i64,
     revision: i64) -> Result<(),Fault>
@@ -140,6 +159,16 @@ mod tests {
         let expected=workbook.clone();
         assert!(apply(&mut workbook,delta).is_ok());
         assert_eq!(workbook,expected);
+    }
+
+    #[test]
+    fn joined_edits_hold_only_the_last_content_of_each_cell() {
+        let edit=|entries: Value| json!({"cells":[{"sheet":"x","entries":entries}]});
+        let joined=join([edit(json!([[0,0,{"v":"first"}],[1,0,{"v":"kept"}]])),edit(json!([[0,0,{"v":"second"}]])),
+            json!({"cells":[{"sheet":"y","entries":[[0,0,{"v":1}]]},{"sheet":"x","entries":[[0,0,null]]}]})].into_iter());
+        assert_eq!(joined,Some(json!({"cells":[{"sheet":"x","entries":[[0,0,null],[1,0,{"v":"kept"}]]},
+            {"sheet":"y","entries":[[0,0,{"v":1}]]}]})));
+        assert_eq!(join([edit(json!([[0,0,null]])),json!({"cells":[],"title":"Other"})].into_iter()),None);
     }
 
     #[test]

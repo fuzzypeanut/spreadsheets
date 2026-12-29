@@ -3,6 +3,7 @@ use sqlx::PgConnection;
 
 // One edit is at most 2 MiB. A reply stays under the 4 MiB the workbook route also keeps.
 const MAX_REPLY: usize = 4 * 1024 * 1024 - 64 * 1024;
+const MAX_JOINED: i64 = 8;
 
 #[derive(Deserialize,Serialize)]
 #[serde(deny_unknown_fields,rename_all="camelCase")]
@@ -36,7 +37,8 @@ pub(super) async fn sync(app:&App,who:&Claims,id:Uuid,since:Option<i64>,presence
         ORDER BY actor LIMIT 32").bind(tenant).bind(id).bind(who.sub).fetch_all(&mut *tx).await?;
     let since=since.unwrap_or(revision);
     if since<1 || since>revision { return Err(INVALID); }
-    let (edits,reset)=changes(&mut tx,tenant,id,since,revision).await?;
+    let (edits,reset)=if reading::earlier(&role) { changes(&mut tx,tenant,id,since,revision).await? }
+        else { current(&mut tx,tenant,id,since,revision).await? };
     tx.commit().await?;
     Ok(json!({"revision":revision,"role":role,"peers":peers,"edits":edits,"reset":reset}))
 }
@@ -46,14 +48,34 @@ async fn changes(db:&mut PgConnection,tenant:&str,id:Uuid,since:i64,revision:i64
 {
     let end=revision.min(since+3);
     if end==since { return Ok((Vec::new(),false)); }
-    let edits:Vec<(i64,Value)>=sqlx::query_as(
-        "SELECT revision,jsonb_build_object('revision',revision,'actor',actor,'delta',delta)
-         FROM workbook_edit_range($1,$2,$3,$4) ORDER BY revision",
+    let Some(edits)=range(db,tenant,id,since,end).await? else { return Ok((Vec::new(),true)); };
+    let edits=edits.into_iter().map(|(revision,actor,delta)| json!({"revision":revision,"actor":actor,"delta":delta})).collect();
+    Ok((bounded(edits,MAX_REPLY),false))
+}
+
+/// What a viewer or commenter needs: one edit with the present content of every cell that changed. Content that a later
+/// edit replaced is not in it. When the range is long or changes more than cells, the workbook is read again instead.
+async fn current(db:&mut PgConnection,tenant:&str,id:Uuid,since:i64,revision:i64)
+    -> Result<(Vec<Value>,bool),Fault>
+{
+    if since==revision { return Ok((Vec::new(),false)); }
+    if revision-since>MAX_JOINED { return Ok((Vec::new(),true)); }
+    let Some(edits)=range(db,tenant,id,since,revision).await? else { return Ok((Vec::new(),true)); };
+    let actor=edits.last().map(|(_,actor,_)| *actor);
+    let Some(delta)=edits::join(edits.into_iter().map(|(_,_,delta)| delta)) else { return Ok((Vec::new(),true)); };
+    let edit=json!({"revision":revision,"actor":actor,"delta":delta});
+    if edit.to_string().len()>MAX_REPLY { return Ok((Vec::new(),true)); }
+    Ok((vec![edit],false))
+}
+
+/// Every edit after `since` up to `end`, or nothing when a saved or restored snapshot is among them.
+async fn range(db:&mut PgConnection,tenant:&str,id:Uuid,since:i64,end:i64) -> Result<Option<Vec<(i64,Uuid,Value)>>,Fault> {
+    let edits:Vec<(i64,Uuid,Value)>=sqlx::query_as(
+        "SELECT revision,actor,delta FROM workbook_edit_range($1,$2,$3,$4) ORDER BY revision",
     ).bind(tenant).bind(id).bind(since).bind(end).fetch_all(db).await?;
     let complete=edits.len() as i64==end-since &&
-        edits.iter().enumerate().all(|(offset,(number,_))| *number==since+1+offset as i64);
-    if !complete { return Ok((Vec::new(),true)); }
-    Ok((bounded(edits.into_iter().map(|(_,value)|value).collect(),MAX_REPLY),false))
+        edits.iter().enumerate().all(|(offset,(number,_,_))| *number==since+1+offset as i64);
+    Ok(complete.then_some(edits))
 }
 
 /// The leading edits that fit in one reply, never fewer than one. The caller asks again for the rest.
