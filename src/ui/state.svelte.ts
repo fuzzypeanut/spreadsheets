@@ -11,7 +11,7 @@ import {
   fillInputOps, adjustDecimals, removeDuplicatesOps, selectionStats, findAll, replaceOps, forEachExisting,
   type ClipData, type ClearWhat, type BorderMode, type PasteMode, type SortKey, type FindOptions, type FindMatch,
 } from '../model/commands';
-import { refusedText } from '../model/limits';
+import { refused } from '../model/limits';
 import { whyInvalid, validationAt, listItems } from '../model/rules';
 import { parseRangeRef, validName, rangeText } from '../model/a1';
 import { measureCell, measureWrappedHeight } from '../render/renderer';
@@ -174,7 +174,7 @@ export class App {
 
   /** Says so when the service would refuse the changes. They are then not made. */
   private refused(ops: Op[]): boolean {
-    const problem = this.services.native && refusedText(ops);
+    const problem = this.services.native && refused(ops, this.wb);
     if (problem) this.dialog = { kind: 'message', title: 'Not changed', message: problem };
     return !!problem;
   }
@@ -1088,6 +1088,7 @@ export class App {
   }
 
   addRows(n: number) {
+    n = Math.floor(n);
     const d = this.sheet.meta.dims;
     if (d.rows + n > MAX_ROWS) return this.notify('The sheet has reached the maximum number of rows.', 'error');
     this.apply([{ t: 'meta', s: this.sheetId, key: 'dims', value: { rows: d.rows + n, cols: d.cols } }], `Add ${n} rows`);
@@ -1095,7 +1096,8 @@ export class App {
 
   freeze(rows: number | null, cols: number | null) {
     const f = this.sheet.meta.frozen;
-    const nf = { rows: rows ?? f.rows, cols: cols ?? f.cols };
+    const { dims } = this.sheet.meta;
+    const nf = { rows: Math.min(rows ?? f.rows, dims.rows), cols: Math.min(cols ?? f.cols, dims.cols) };
     if (nf.rows > 100 || nf.cols > 30) return this.notify('Too many rows or columns to freeze.', 'error');
     this.apply([{ t: 'meta', s: this.sheetId, key: 'frozen', value: nf }], 'Freeze');
   }

@@ -370,6 +370,16 @@ async function limits() {
   await paste('one\ttwo', '<table><tr><td style="color:red;background:var(--x)">one</td><td style="color:oklch(0.5 0.2 200);background-color:Yellow">two</td></tr></table>');
   await page.waitForFunction(() => window.sent.some(body => body.includes('two')), undefined, {timeout:10_000});
   assert.deepEqual((await page.evaluate(() => window.sent.join())).match(/"(?:color|fill)":"[^"]*"/g), ['"color":"#ff0000"', '"fill":"#ffff00"']);
+  // The service refuses an empty color, which a new rule had for the middle of its color scale.
+  await page.evaluate(() => { window.sent = []; });
+  await page.getByRole('menuitem', {name:'Format'}).or(page.getByRole('button', {name:'Format', exact:true})).first().click();
+  await page.getByText('Conditional formatting', {exact:false}).first().click();
+  await page.getByTestId('cf-add').click();
+  await page.getByTestId('cf-value-0').fill('10');
+  await page.getByTestId('cf-save').click();
+  await page.waitForFunction(() => window.sent.some(body => body.includes('"gt"')), undefined, {timeout:10_000});
+  assert.doesNotMatch(await page.evaluate(() => window.sent.join()), /"scale"/);
+  await page.getByRole('button', {name:/close/i}).first().click();
 
   const box = await canvas.boundingBox();
   await page.mouse.click(box.x + 560, box.y + 260);

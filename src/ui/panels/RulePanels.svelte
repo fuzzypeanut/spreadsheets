@@ -41,7 +41,9 @@
     if (!ranges) return (err = 'Enter a valid range, for example A1:B10.');
     const { rangeText: _rt, ...rest } = cfEdit;
     const rule: CondFormat = { ...rest, ranges, values: rest.values.slice(0, rest.type === 'formula' ? 1 : operandCount(rest.type)).map((v) => (rest.type === 'formula' ? v.replace(/^=/, '') : v)) };
-    if (rule.type === 'colorScale' && rule.scale && !rule.scale.mid) delete rule.scale.mid;
+    // The service refuses an empty color.
+    if (rule.type !== 'colorScale') delete rule.scale;
+    else if (!rule.scale?.mid) delete rule.scale?.mid;
     const list = cfList.some((c) => c.id === rule.id) ? cfList.map((c) => (c.id === rule.id ? rule : c)) : [...cfList, rule];
     app.setCondFormats(list);
     cfEdit = null;
