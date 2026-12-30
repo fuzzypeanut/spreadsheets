@@ -656,12 +656,14 @@
   }
 
   /** A chart that gets the focus of the keyboard comes into view. */
-  function showChart(id: string) {
+  function showChart(e: FocusEvent, id: string) {
+    // Not under the mouse: the button would move away between press and release.
+    if (!(e.target as HTMLElement).matches(':focus-visible')) return;
     const c = app.sheet.meta.charts.find((x) => x.id === id);
     if (!c) return;
     const nearest = (at: number, size: number, from: number, view: number) => (at < from || size > view ? at : Math.max(from, at + size - view));
-    scroller.scrollLeft = nearest(c.x * app.zoom, c.w * app.zoom, scroller.scrollLeft, width - geo.hw);
-    scroller.scrollTop = nearest(c.y * app.zoom, c.h * app.zoom, scroller.scrollTop, height - geo.hh);
+    scroller.scrollLeft = nearest(c.x * app.zoom, c.w * app.zoom, scroller.scrollLeft, scroller.clientWidth - geo.hw);
+    scroller.scrollTop = nearest(c.y * app.zoom, c.h * app.zoom, scroller.scrollTop, scroller.clientHeight - geo.hh);
   }
 
   function forwardWheel(e: WheelEvent) {
@@ -710,7 +712,7 @@
         data-testid="chart"
         onpointerdown={(e) => chartPointer(e, chart.id, 'move')}
         ondblclick={() => { app.selectedChart = chart.id; app.panel = 'chart'; }}
-        onfocus={() => showChart(chart.id)}
+        onfocusin={(e) => showChart(e, chart.id)}
         onkeydown={(e) => chartKey(e, chart.id)}
       >
         <ChartView chart={{ ...chart, w: d.w, h: d.h }} {data} />
