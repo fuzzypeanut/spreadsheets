@@ -124,7 +124,7 @@ test('pasted markup keeps its formatting under the policy of the workspace', asy
   await page.evaluate(() => {
     const data = new DataTransfer();
     data.setData('text/plain', 'x');
-    data.setData('text/html', '<table><tr>' + ['black', 'windowtext', 'inherit', 'yellow', 'rgba(255, 0, 0, 0.5)', 'hsl(120, 100%, 25%)', 'color(display-p3 1 0 0)', '#abc']
+    data.setData('text/html', '<table><tr>' + ['black', 'windowtext', 'inherit', 'yellow', 'rgba(255, 0, 0, 0.5)', 'hsl(120, 100%, 25%)', 'nocolor', '#abc']
       .map((color) => `<td style="color:${color};background-color:${color}">c</td>`).join('') + '<td style="color:black">c</td></tr></table>');
     document.querySelector('[data-testid="cell-editor"]')!.dispatchEvent(new ClipboardEvent('paste', { clipboardData: data, bubbles: true, cancelable: true }));
   });
