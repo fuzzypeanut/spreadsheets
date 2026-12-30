@@ -68,6 +68,7 @@ export function buildMenus(app: App): { label: string; items: () => MenuItem[] }
         sep,
         { label: 'Cut', shortcut: `${MOD}X`, disabled: ro, action: () => app.copyToSystem(true) },
         { label: 'Copy', shortcut: `${MOD}C`, action: () => app.copyToSystem(false) },
+        { label: 'Copy chart as picture', disabled: !app.commandChart, action: () => app.commandChart && app.copyChartPicture(app.commandChart) },
         { label: 'Paste', shortcut: `${MOD}V`, disabled: ro, action: () => app.pasteFromSystem('all') },
         {
           label: 'Paste special', disabled: ro,

@@ -63,6 +63,37 @@ describe('sort, merge, duplicates', () => {
 });
 
 describe('clipboard model', () => {
+  it('writes the cells for other programs as the grid shows them', () => {
+    const wb = book({ A1: 'Title', A2: 'a < b', B2: 1200, A3: true, B3: '=1/0', A4: 5, B4: -5 });
+    const s = wb.sheets[0];
+    wb.apply(mergeOps(wb, s.id, [R(0, 0, 0, 1)], 'all'));
+    const style = (r: number, c: number, st: object) => wb.apply([{ t: 'cell', s: s.id, r, c, cell: { ...s.get(r, c), s: st } }]);
+    style(0, 0, { bold: true, fill: '#1a73e8', valign: 'middle' });
+    style(1, 1, { fmt: '#,##0.00' });
+    style(3, 1, { fmt: '0;[Red]0', halign: 'left' });
+    wb.apply([{ t: 'meta', s: s.id, key: 'condFormats', value: [{ id: 'cf1', ranges: [R(3, 0)], type: 'gt', values: ['1'], style: { fill: '#b7e1cd' } }] }]);
+    const { html } = copyData(wb, s.id, R(0, 0, 3, 1));
+    const cells = [...html.matchAll(/<td([^>]*)>(.*?)<\/td>/g)].map((m) => [m[1].trim(), m[2]]);
+    expect(html).toMatch(/<colgroup><col width="\d+"><col width="\d+"><\/colgroup>/);
+    expect(cells).toEqual([
+      ['colspan="2" style="font-weight:bold;background-color:#1a73e8;vertical-align:middle"', 'Title'],
+      ['style=""', 'a &lt; b'], ['style="text-align:right"', '1,200.00'],
+      ['style="text-align:center"', 'TRUE'], ['style="text-align:center"', '#DIV/0!'],
+      ['style="background-color:#b7e1cd;text-align:right"', '5'], [expect.stringMatching(/^style="color:[^;]+;text-align:left"$/), '5'],
+    ]);
+  });
+
+  it('writes the visible part of a merged cell', () => {
+    const wb = book({ A1: 'x', A3: 'y', B1: 'b' });
+    const s = wb.sheets[0];
+    wb.apply(mergeOps(wb, s.id, [R(0, 0, 3, 0)], 'all'));
+    s.rows.hidden2 = new Set([1]);
+    const { html } = copyData(wb, s.id, R(0, 0, 2, 1));
+    expect(html).toContain('<td rowspan="2" style="">x</td>');
+    expect(html.match(/<tr>/g)).toHaveLength(2);
+    expect(html.match(/<td/g)).toHaveLength(3);
+  });
+
   it('copies TSV with escaping and pastes formulas with relative adjustment', () => {
     const wb = book({ A1: 'a\tb', B1: '=A2+1', A2: 1 });
     const clip = copyData(wb, wb.sheets[0].id, R(0, 0, 1, 1));

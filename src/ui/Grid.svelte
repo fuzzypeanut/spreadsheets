@@ -157,6 +157,7 @@
     });
     appearance.observe(document.documentElement,{attributes:true,attributeFilter:['data-theme']});
     app.focusGrid = () => input?.focus({ preventScroll: true });
+    app.chartImage = (id) => [...(scroller.parentElement?.querySelectorAll<HTMLElement>('.chart') ?? [])].find((el) => el.dataset.chart === id)?.querySelector('svg') ?? null;
     input.focus({ preventScroll: true });
     const volatile = setInterval(() => {
       if (app.wb.engine.formulaCount()) {
@@ -640,6 +641,9 @@
       e.preventDefault();
       app.deleteChart(id);
       app.focusGrid();
+    } else if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 'c') {
+      e.preventDefault();
+      void app.copyChartPicture(id);
     }
   }
 
@@ -683,6 +687,8 @@
         role="figure"
         tabindex="0"
         aria-label={chart.title || 'Chart'}
+        aria-keyshortcuts="Control+C"
+        data-chart={chart.id}
         data-testid="chart"
         onpointerdown={(e) => chartPointer(e, chart.id, 'move')}
         ondblclick={() => { app.selectedChart = chart.id; app.panel = 'chart'; }}
@@ -690,7 +696,10 @@
       >
         <ChartView chart={{ ...chart, w: d.w, h: d.h }} {data} />
         {#if app.selectedChart === chart.id}
-          <button class="chart-edit" onpointerdown={(e) => e.stopPropagation()} onclick={() => (app.panel = 'chart')}>Edit chart</button>
+          <div class="chart-actions" role="presentation" onpointerdown={(e) => e.stopPropagation()}>
+            <button onclick={() => app.copyChartPicture(chart.id)}>Copy as picture</button>
+            <button onclick={() => (app.panel = 'chart')}>Edit chart</button>
+          </div>
           <span class="resize" role="presentation" onpointerdown={(e) => chartPointer(e, chart.id, 'resize')}></span>
         {/if}
       </div>
@@ -788,10 +797,17 @@
   .chart.selected {
     border: 2px solid var(--color-primary);
   }
-  .chart-edit {
+  .chart-actions {
     position: absolute;
     top: 6px;
     right: 6px;
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: flex-end;
+    max-width: calc(100% - 12px);
+    gap: var(--space-1);
+  }
+  .chart-actions button {
     font-size: var(--text-sm);
     padding: 2px var(--space-3);
     border-radius: var(--radius-sm);

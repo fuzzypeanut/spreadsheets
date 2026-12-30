@@ -14,6 +14,7 @@ import {
 import { whyInvalid, validationAt, listItems } from '../model/rules';
 import { parseRangeRef, validName, rangeText } from '../model/a1';
 import { measureCell, measureWrappedHeight } from '../render/renderer';
+import { chartPicture } from '../render/chartPicture';
 import type { Selection } from '../render/renderer';
 import type { Services, FidelityReport, Revision, Presence, CollabSession, AccessLevel, ThemeChoice } from '../services/types';
 import { EXAMPLES } from '../examples/examples';
@@ -896,6 +897,29 @@ export class App {
       } else await navigator.clipboard.writeText(clip.text);
     } catch {
       /* the internal clipboard still works */
+    }
+  }
+
+  /** The chart that a menu command means: the selected one, or the only one on the sheet. */
+  get commandChart(): string | null {
+    const { charts } = this.sheet.meta;
+    return charts.find((c) => c.id === this.selectedChart)?.id ?? (charts.length === 1 ? charts[0].id : null);
+  }
+
+  /** Set by the grid, which draws the charts. */
+  chartImage: (id: string) => SVGSVGElement | null = () => null;
+
+  /** Put a picture of a chart on the system clipboard. It is a copy without a link to the data. */
+  async copyChartPicture(id: string) {
+    const svg = this.chartImage(id);
+    if (!svg) return;
+    if (typeof ClipboardItem === 'undefined' || !navigator.clipboard?.write) return this.notify('This browser cannot copy pictures.', 'error');
+    try {
+      // The browser wants the item at once, as an answer to the click. The picture may follow.
+      await navigator.clipboard.write([new ClipboardItem({ 'image/png': chartPicture(svg) })]);
+      this.notify('Chart copied as a picture.');
+    } catch {
+      this.notify('The chart could not be copied. The browser may have blocked clipboard access.', 'error');
     }
   }
 

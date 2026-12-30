@@ -3,7 +3,8 @@
 import { parseInput, formatValue, MONTHS, DAYS, isDateFormat } from '../engine/format';
 import { rewriteRefs, shiftFormula, type RefInfo } from '../engine/parser';
 import { compareScalars } from '../engine/functions/registry';
-import { cellKey, keyCol, keyRow, LimitError, MAX_COLS, MAX_ROWS, rectContains, type Rect, type Scalar } from '../engine/types';
+import { cellKey, isError, keyCol, keyRow, LimitError, MAX_COLS, MAX_ROWS, rectContains, type Rect, type Scalar } from '../engine/types';
+import { CondFormatter } from './rules';
 import type { Workbook } from './workbook';
 import type { Sheet } from './sheet';
 import type { Border, Cell, CellStyle, Op } from './types';
@@ -228,17 +229,31 @@ function styleCss(st?: CellStyle): string {
   if (st.color) p.push(`color:${st.color}`);
   if (st.fill) p.push(`background-color:${st.fill}`);
   if (st.halign) p.push(`text-align:${st.halign}`);
+  if (st.valign) p.push(`vertical-align:${st.valign}`);
   if (st.font) p.push(`font-family:${st.font}`);
   if (st.size) p.push(`font-size:${st.size}pt`);
   return p.join(';');
 }
 
+/** The formatting of a cell as the grid shows it. Other programs do not know the rules behind it. */
+function shownStyle(wb: Workbook, s: Sheet, row: number, col: number, conditions: CondFormatter): CellStyle {
+  const value = wb.value(s.id, row, col);
+  const own = s.get(row, col)?.s;
+  const color = formatValue(value, wb.formatOf(s.id, row, col)).color;
+  const halign = typeof value === 'number' ? 'right' : typeof value === 'boolean' || isError(value) ? 'center' : undefined;
+  return { halign, ...own, ...(color ? { color } : {}), ...conditions.styleFor(s, row, col) };
+}
+
 export function copyData(wb: Workbook, sheetId: string, rect: Rect, cut = false): ClipData {
   const s = wb.sheet(sheetId);
   const r = clampRect(s, rect);
+  const conditions = new CondFormatter(wb);
+  const merged = new Set<Rect>();
   const cells: (Cell | null)[][] = [];
   const lines: string[] = [];
-  let html = '<meta charset="utf-8"><table style="border-collapse:collapse">';
+  let html = '<meta charset="utf-8"><table style="border-collapse:collapse"><colgroup>';
+  for (let j = r.c1; j <= r.c2; j++) html += `<col width="${Math.round(s.cols.size(j))}">`;
+  html += '</colgroup>';
   for (let i = r.r1; i <= r.r2; i++) {
     if (s.rows.hidden2.has(i)) continue; // skip rows hidden by a filter
     const row: (Cell | null)[] = [];
@@ -249,7 +264,24 @@ export function copyData(wb: Workbook, sheetId: string, rect: Rect, cut = false)
       row.push(c);
       const t = wb.displayText(sheetId, i, j);
       texts.push(tsvEscape(t));
-      html += `<td style="${escapeHtml(styleCss(c?.s))}">${escapeHtml(t).replace(/\n/g, '<br>')}</td>`;
+      if (!c && !s.meta.condFormats.length && !s.meta.merges.length) {
+        html += '<td></td>';
+        continue;
+      }
+      const merge = s.mergeAt(i, j);
+      if (merge && merged.has(merge)) continue;
+      let span = '';
+      let [row0, col0] = [i, j];
+      if (merge) {
+        // The part of the merged cell in the range, without hidden rows. Its content is that of its first cell.
+        merged.add(merge);
+        [row0, col0] = [merge.r1, merge.c1];
+        let rows = 0;
+        for (let k = i; k <= Math.min(merge.r2, r.r2); k++) if (!s.rows.hidden2.has(k)) rows++;
+        const cols = Math.min(merge.c2, r.c2) - j + 1;
+        span = (rows > 1 ? ` rowspan="${rows}"` : '') + (cols > 1 ? ` colspan="${cols}"` : '');
+      }
+      html += `<td${span} style="${escapeHtml(styleCss(shownStyle(wb, s, row0, col0, conditions)))}">${escapeHtml(wb.displayText(sheetId, row0, col0)).replace(/\n/g, '<br>')}</td>`;
     }
     html += '</tr>';
     cells.push(row);
@@ -303,6 +335,8 @@ export function parseHTMLTable(html: string): { text: string; style?: CellStyle 
   const table = template.content.querySelector('table');
   if (!table) return null;
   const out: { text: string; style?: CellStyle }[][] = [];
+  // The workspace's policy leaves the style of parsed markup empty, so the text of the attribute goes to our own element.
+  const css = document.createElement('span').style;
   const occupied = new Set<string>();
   table.querySelectorAll('tr').forEach((tr, ri) => {
     const row = (out[ri] ??= []);
@@ -311,7 +345,7 @@ export function parseHTMLTable(html: string): { text: string; style?: CellStyle 
       while (occupied.has(`${ri},${ci}`)) ci++;
       const el = td as HTMLElement;
       const st: CellStyle = {};
-      const css = el.style;
+      css.cssText = el.getAttribute('style') ?? '';
       const fw = css.fontWeight || (el.querySelector('b,strong') ? 'bold' : '');
       if (fw === 'bold' || Number(fw) >= 600 || td.tagName === 'TH') st.bold = true;
       if (css.fontStyle === 'italic' || el.querySelector('i,em')) st.italic = true;
@@ -320,9 +354,14 @@ export function parseHTMLTable(html: string): { text: string; style?: CellStyle 
       if (css.color) st.color = cssColorToHex(css.color);
       if (css.backgroundColor && !/transparent|rgba\(0, 0, 0, 0\)/.test(css.backgroundColor)) st.fill = cssColorToHex(css.backgroundColor);
       if (['left', 'center', 'right'].includes(css.textAlign)) st.halign = css.textAlign as CellStyle['halign'];
+      if (['top', 'middle'].includes(css.verticalAlign)) st.valign = css.verticalAlign as CellStyle['valign'];
       const text = (el.innerText ?? el.textContent ?? '').replace(/ /g, ' ');
       const br = el.innerHTML.includes('<br') ? el.innerHTML.replace(/<br\s*\/?>/gi, '\n').replace(/<[^>]+>/g, '') : null;
-      row[ci] = { text: br !== null ? decodeEntities(br) : text.trim(), style: Object.keys(st).length ? st : undefined };
+      const content = br !== null ? decodeEntities(br) : text.trim();
+      // Numbers stand on the right by themselves. As an own setting, that would stay when the cell gets a text.
+      const value = parseInput(content).value;
+      if (st.halign === (typeof value === 'number' ? 'right' : typeof value === 'boolean' ? 'center' : null)) delete st.halign;
+      row[ci] = { text: content, style: Object.keys(st).length ? st : undefined };
       const rs = Math.max(1, Math.min(100, Math.trunc(Number(el.getAttribute('rowspan') ?? 1)) || 1));
       const cs = Math.max(1, Math.min(100, Math.trunc(Number(el.getAttribute('colspan') ?? 1)) || 1));
       for (let a = 0; a < rs; a++) for (let b = 0; b < cs; b++) if (a || b) occupied.add(`${ri + a},${ci + b}`);

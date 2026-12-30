@@ -76,7 +76,12 @@ opens an example, `?access=viewer` simulates read-only access.
   threaded comments.
 - **Charts**: column, bar, line, area, pie, scatter; stacked variants; title,
   axis titles, legend placement, series colours; drag to move, resize handle,
-  editor panel; charts update live with their data.
+  editor panel; charts update live with their data. **Copy as picture** puts a
+  chart on the clipboard as a PNG in the light colours, for a document, a slide
+  or another program.
+- **Copying cells** writes a table for other programs with the formatting that the
+  grid shows: number alignment, merged cells, column widths and conditional
+  formatting included, borders not.
 - **Files**: XLSX import/export (ExcelJS, in a Web Worker), CSV/TSV import and
   export, native JSON; every import/export shows a report of anything not
   preserved. See [docs/FILE-FORMATS.md](docs/FILE-FORMATS.md).
