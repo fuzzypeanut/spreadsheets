@@ -144,3 +144,28 @@ for (const [name, content] of Object.entries({
     app.dispose();
   });
 }
+
+it.each([true, false])('saves an edit made while a named version is stored only after it, stored: %s', async (stored) => {
+  const service = new Service();
+  const app = new App(services());
+  await app.openDocument('book');
+  let answer!: (fail: boolean) => void;
+  const create = vi.spyOn(app.services.revisions, 'create').mockImplementation(() => new Promise((resolve, reject) => {
+    answer = (fail) => fail ? reject(new Error('No.')) : resolve({ id: 'one' } as never);
+  }));
+  const version = app.saveRevision('One');
+  const ended = version.catch(() => 'failed');
+  await vi.advanceTimersByTimeAsync(0);
+  expect(create).toHaveBeenCalledOnce();
+  app.wb.applyCollaborativeCells([{ t: 'cell', s: app.sheetId, r: 0, c: 0, cell: { v: 'Later' } }]);
+  (app as unknown as { scheduleSave(): void }).scheduleSave();
+  await vi.advanceTimersByTimeAsync(20_000);
+  expect(service.writes).toHaveLength(0);
+  // Who leaves the editor waits for both.
+  const flushed = app.flushSave();
+  answer(!stored);
+  await ended;
+  await flushed;
+  expect([app.saving, value(service.content), service.writes.length]).toEqual(['saved', 'Later', 1]);
+  app.dispose();
+});
