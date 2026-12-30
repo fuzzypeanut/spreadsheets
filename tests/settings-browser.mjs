@@ -6,13 +6,15 @@ import {chromium} from 'playwright-core';
 const legacy = ["fp-sheets:theme", "dark"], choice = "dark";
 const key = 'org.fuzzypeanut.spreadsheets.theme';
 const snapshot = {revision:0, values:{}};
+// SHELL_CSP of components/gateway/src/browser.rs in the platform. In Chromium it empties the style attributes of parsed HTML.
+const policy = "default-src 'self'; media-src 'self' blob:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'";
 const browser = await chromium.launch({executablePath:process.env.PLAYWRIGHT_CHROMIUM, args:['--no-sandbox']});
 async function open() {
   const context = await browser.newContext();
   const page = await context.newPage();
   await page.route('https://fixture.test/**', route => route.request().url().endsWith('main.js')
     ? route.fulfill({path:'/dist/main.js',contentType:'text/javascript'})
-    : route.fulfill({contentType:'text/html',body:'<main></main>'}));
+    : route.fulfill({contentType:'text/html',body:'<main></main>',headers:{'Content-Security-Policy':policy}}));
   await page.exposeFunction('settings', (path, body) => {
     if (path === '/settings/effective') {
       return {values:Object.fromEntries(Object.entries(snapshot.values).map(([k,value]) => [k,{value,source:'personal'}]))};
@@ -362,7 +364,7 @@ async function limits() {
   assert.equal(await bar.inputValue(), '');
   await paste('a\0b');
   assert.equal(await bar.inputValue(), 'ab');
-  // Firefox passes the names of colors on, under the Shell's policy as well.
+  // Cells from another workbook or a page keep their colors under the policy. Firefox gives the names of colors.
   await go('A7');
   await page.evaluate(() => { window.sent = []; });
   await paste('one\ttwo', '<table><tr><td style="color:red;background:var(--x)">one</td><td style="color:oklch(0.5 0.2 200);background-color:Yellow">two</td></tr></table>');

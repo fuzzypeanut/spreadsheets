@@ -312,6 +312,8 @@ export function parseHTMLTable(html: string): { text: string; style?: CellStyle 
       const el = td as HTMLElement;
       const st: CellStyle = {};
       const css = el.style;
+      // Under the policy of the workspace, Chromium leaves the style of parsed markup empty. A script may set it.
+      if (!css.length && el.hasAttribute('style')) css.cssText = el.getAttribute('style')!;
       const fw = css.fontWeight || (el.querySelector('b,strong') ? 'bold' : '');
       if (fw === 'bold' || Number(fw) >= 600 || td.tagName === 'TH') st.bold = true;
       if (css.fontStyle === 'italic' || el.querySelector('i,em')) st.italic = true;
