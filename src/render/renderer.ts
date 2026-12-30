@@ -26,6 +26,12 @@ export interface Theme {
   invalid: string;
 }
 
+/** Text without a color of its own on a filled cell. The theme's text color only fits the background of the theme. */
+export function textOn(fill: string): string {
+  const [r, g, b] = [1, 3, 5].map((i) => parseInt(fill.slice(i, i + 2), 16));
+  return r * 0.3 + g * 0.59 + b * 0.11 < 62 ? '#ffffff' : '#000000';
+}
+
 export function readTheme(element: Element): Theme {
   const cs = getComputedStyle(element);
   const g = (n: string) => cs.getPropertyValue(n).trim();
@@ -335,8 +341,10 @@ export class GridRenderer {
     const bold = st?.bold || inf.cf?.bold;
     const italic = st?.italic || inf.cf?.italic;
     ctx.font = fontFor(st, z, bold, italic);
-    const color = inf.cf?.color ?? inf.color ?? st?.color ?? theme.text;
-    ctx.fillStyle = isError(inf.value) && !inf.cf?.color && !st?.color ? theme.text : color;
+    const fill = inf.cf?.fill ?? st?.fill;
+    const plain = fill ? textOn(fill) : theme.text;
+    const color = inf.cf?.color ?? inf.color ?? st?.color ?? plain;
+    ctx.fillStyle = isError(inf.value) && !inf.cf?.color && !st?.color ? plain : color;
     const pad = PAD * z;
     const dropdown = rule && (rule.type === 'list' || rule.type === 'listRange') && rule.showDropdown !== false;
     const avail = rc.w - pad * 2 - (dropdown ? 14 * z : 0);

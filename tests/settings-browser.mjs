@@ -394,6 +394,56 @@ async function limits() {
   await chart.waitFor({state:'detached'});
   console.log('PASS a text over the limit stays in the cell editor with a message, and Delete clears the chosen cell instead of a chart');
 }
+async function fills() {
+  const page = await open();
+  await page.setViewportSize({width:1280, height:800});
+  await page.evaluate(async () => {
+    document.documentElement.dataset.theme = 'dark';
+    const meta = {merges:[], condFormats:[{id:'cf', ranges:[{r1:10, c1:2, r2:10, c2:2}], type:'gt', values:['1'], style:{fill:'#c0ffee'}}], validations:[], comments:[], charts:[],
+      rowSizes:[], colSizes:[], hiddenRows:[], hiddenCols:[], gridlines:true, dims:{rows:100, cols:10}, frozen:{rows:0, cols:0}};
+    const s = {bold:true, size:14};
+    const cells = [[2, 2, {v:'MMMM', s:{...s, fill:'#ffff00'}}], [4, 2, {v:'MMMM', s:{...s, fill:'#1f2937'}}],
+      [6, 2, {v:'MMMM', s:{...s, fill:'#ffeedd', color:'#cc0000'}}], [8, 2, {f:'=1/0', s:{...s, fill:'#ddffdd'}}], [10, 2, {v:8888, s}]];
+    const {mount} = await import('/main.js');
+    await mount(document.querySelector('main'), {
+      organization:'example', location:'/workbook/' + crypto.randomUUID(), user:{actorId:'one'}, navigate:()=>true,
+      async request(path) {
+        if (path.includes('operation=draft-key')) return {key:'A'.repeat(43)};
+        if (path.startsWith('/workbooks?')) return {id:'book', revision:1, title:'Fills', content:{format:'fuzzypeanut-sheets', version:1, title:'Fills', names:[], sheets:[{id:'sheet', name:'First', meta, cells}]},
+          role:'owner', starred:false, preview:[], updatedAt:'2026-01-01T00:00:00Z', items:[], entries:[], peers:[], edits:[]};
+        return {items:[], entries:[], values:{}};
+      },
+    });
+  });
+  await page.waitForFunction(() => document.querySelector('.fp-sheets')?.dataset.theme === 'dark');
+  // The color furthest from the fill inside each filled cell is the color of its text.
+  const text = fill => page.getByTestId('grid-canvas').evaluate((canvas, fill) => {
+    const {data, width} = canvas.getContext('2d').getImageData(0, 0, canvas.width, canvas.height), found = [];
+    const wanted = [1, 3, 5].map(i => parseInt(fill.slice(i, i + 2), 16));
+    for (let i = 0; i < data.length; i += 4) if (wanted.every((v, k) => data[i + k] === v)) found.push([i / 4 % width, Math.floor(i / 4 / width)]);
+    const [x1, y1, x2, y2] = [Math.min(...found.map(p => p[0])), Math.min(...found.map(p => p[1])), Math.max(...found.map(p => p[0])), Math.max(...found.map(p => p[1]))];
+    let best = [], far = -1;
+    for (let y = y1 + 2; y < y2 - 2; y++) for (let x = x1 + 2; x < x2 - 2; x++) {
+      const at = [...data.slice((y * width + x) * 4, (y * width + x) * 4 + 3)], distance = at.reduce((sum, v, k) => sum + Math.abs(v - wanted[k]), 0);
+      if (distance > far) [best, far] = [at, distance];
+    }
+    return best.map(v => Math.round(v / 51) * 51).join();
+  }, fill);
+  await page.getByTestId('grid-canvas').waitFor();
+  await page.waitForTimeout(500);
+  const shown = {};
+  for (const fill of ['#ffff00', '#1f2937', '#ffeedd', '#ddffdd', '#c0ffee']) shown[fill] = await text(fill);
+  assert.deepEqual(shown, {'#ffff00':'0,0,0', '#1f2937':'255,255,255', '#ffeedd':'204,0,0', '#ddffdd':'0,0,0', '#c0ffee':'0,0,0'});
+  const name = page.getByRole('textbox', {name:'Name box'});
+  for (const [cell, color] of [['C3', 'rgb(0, 0, 0)'], ['C5', 'rgb(255, 255, 255)'], ['C7', 'rgb(204, 0, 0)'], ['A1', 'rgb(232, 234, 237)']]) {
+    await name.fill(cell);
+    await name.press('Enter');
+    await page.keyboard.press('F2');
+    assert.equal(await page.getByTestId('cell-editor').evaluate(input => getComputedStyle(input).color), color, cell);
+    await page.keyboard.press('Escape');
+  }
+  console.log('PASS text without a color of its own can be read on filled cells in the dark theme');
+}
 const read = page => page.locator(".fp-sheets").getAttribute("data-theme", {timeout:5000});
 try {
   const first = await open();
@@ -416,6 +466,7 @@ try {
   await draftOfOpenPage();
   await malformed();
   await limits();
+  await fills();
   await unavailable();
   console.log('PASS migration once, cross-browser preferences, offline warning and cache isolation');
 } finally { await browser.close(); }

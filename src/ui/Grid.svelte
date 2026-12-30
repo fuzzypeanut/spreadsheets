@@ -2,7 +2,7 @@
   import { onMount } from 'svelte';
   import type { App } from './state.svelte';
   import { Geometry } from '../render/geometry';
-  import { GridRenderer, readTheme, fontFor, type Theme } from '../render/renderer';
+  import { GridRenderer, readTheme, fontFor, textOn, type Theme } from '../render/renderer';
   import { CondFormatter, validationAt, whyInvalid } from '../model/rules';
   import { isError, normRect, type Rect } from '../engine/types';
   import { chartData } from '../model/chartdata';
@@ -196,7 +196,7 @@
     void app.version;
     const rc = cellRect(pos.row, pos.col);
     const st = app.sheet.get(pos.row, pos.col)?.s;
-    return { ...rc, font: fontFor(st, app.zoom), align: st?.halign ?? 'left', fill: st?.fill, color: st?.color };
+    return { ...rc, font: fontFor(st, app.zoom), align: st?.halign ?? 'left', fill: st?.fill, color: st?.color ?? (st?.fill && textOn(st.fill)) };
   });
 
   function clampHit(x: number, y: number) {
