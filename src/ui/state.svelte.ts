@@ -527,6 +527,12 @@ export class App {
 
   // ------------------------------------------------------------ selection & navigation
 
+  /** The keys are for the cells again, not for a chart that was clicked before. */
+  private setSelection(sel: typeof this.sel) {
+    this.sel = sel;
+    this.selectedChart = null;
+  }
+
   selectCell(row: number, col: number, extend = false, add = false) {
     const s = this.sheet;
     row = Math.max(0, Math.min(row, s.meta.dims.rows - 1));
@@ -535,12 +541,12 @@ export class App {
       const a = this.sel.active;
       const ranges = [...this.sel.ranges];
       ranges[ranges.length - 1] = normRect({ r1: a.row, c1: a.col, r2: row, c2: col });
-      this.sel = { ranges, active: { ...a }, focus: { row, col } };
+      this.setSelection({ ranges, active: { ...a }, focus: { row, col } });
     } else {
       const m = s.mergeAt(row, col);
       const r = m ? { ...m } : { r1: row, c1: col, r2: row, c2: col };
       const at = m ? { row: m.r1, col: m.c1 } : { row, col };
-      this.sel = { ranges: add ? [...this.sel.ranges, r] : [r], active: at, focus: { row, col } };
+      this.setSelection({ ranges: add ? [...this.sel.ranges, r] : [r], active: at, focus: { row, col } });
     }
     this.findMatch = null;
     this.scrollTick++;
@@ -548,24 +554,24 @@ export class App {
 
   selectRect(r: Rect, active?: { row: number; col: number }) {
     const n = normRect(r);
-    this.sel = { ranges: [n], active: active ?? { row: n.r1, col: n.c1 }, focus: { row: n.r2, col: n.c2 } };
+    this.setSelection({ ranges: [n], active: active ?? { row: n.r1, col: n.c1 }, focus: { row: n.r2, col: n.c2 } });
     this.scrollTick++;
   }
 
   selectAll() {
     const d = this.sheet.meta.dims;
-    this.sel = { ranges: [{ r1: 0, c1: 0, r2: d.rows - 1, c2: d.cols - 1 }], active: { ...this.sel.active }, focus: { row: d.rows - 1, col: d.cols - 1 } };
+    this.setSelection({ ranges: [{ r1: 0, c1: 0, r2: d.rows - 1, c2: d.cols - 1 }], active: { ...this.sel.active }, focus: { row: d.rows - 1, col: d.cols - 1 } });
   }
 
   selectColumns(c1: number, c2: number, add = false) {
     const d = this.sheet.meta.dims;
     const r = { r1: 0, c1: Math.min(c1, c2), r2: d.rows - 1, c2: Math.max(c1, c2) };
-    this.sel = { ranges: add ? [...this.sel.ranges, r] : [r], active: { row: 0, col: c1 }, focus: { row: d.rows - 1, col: c2 } };
+    this.setSelection({ ranges: add ? [...this.sel.ranges, r] : [r], active: { row: 0, col: c1 }, focus: { row: d.rows - 1, col: c2 } });
   }
   selectRows(r1: number, r2: number, add = false) {
     const d = this.sheet.meta.dims;
     const r = { r1: Math.min(r1, r2), c1: 0, r2: Math.max(r1, r2), c2: d.cols - 1 };
-    this.sel = { ranges: add ? [...this.sel.ranges, r] : [r], active: { row: r1, col: 0 }, focus: { row: r2, col: d.cols - 1 } };
+    this.setSelection({ ranges: add ? [...this.sel.ranges, r] : [r], active: { row: r1, col: 0 }, focus: { row: r2, col: d.cols - 1 } });
   }
 
   /** Arrow-key movement (merge and hidden-row aware). */
@@ -637,7 +643,7 @@ export class App {
       if (col > r.c2) { col = r.c1; row = row + 1 > r.r2 ? r.r1 : row + 1; }
       if (col < r.c1) { col = r.c2; row = row - 1 < r.r1 ? r.r2 : row - 1; }
     }
-    this.sel = { ranges: [r], active: { row, col }, focus: { ...this.sel.focus } };
+    this.setSelection({ ranges: [r], active: { row, col }, focus: { ...this.sel.focus } });
     this.scrollTick++;
   }
 
@@ -686,6 +692,7 @@ export class App {
     const text = initial ?? this.wb.inputText(this.sheetId, row, col);
     this.editor = { sheetId: this.sheetId, row, col, text, caret: text.length, origin, point: null, quick: initial !== undefined };
     this.copyRect = null;
+    this.selectedChart = null;
   }
 
   setEditText(text: string, caret: number) {

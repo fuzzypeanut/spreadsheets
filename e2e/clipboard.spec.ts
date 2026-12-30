@@ -73,6 +73,24 @@ test('a chart is copied as a picture in the light colours, by button, menu and k
   await page.keyboard.press('ArrowDown');
   await page.keyboard.press('Control+c');
   await expect.poll(() => page.evaluate(() => navigator.clipboard.readText())).toBe('Feb');
+
+  // The same after typing a value.
+  await page.getByTestId('chart').click({ position: { x: 40, y: 40 } });
+  await page.keyboard.type('Mar');
+  await page.keyboard.press('Shift+Enter');
+  await page.keyboard.press('Control+c');
+  await expect.poll(() => page.evaluate(() => navigator.clipboard.readText())).toBe('Jan');
+
+  // The same after a choice of cells without the mouse, and when the chart is gone.
+  await page.getByTestId('chart').click({ position: { x: 40, y: 40 } });
+  await page.evaluate(() => (window as any).__fpSheets.selectRect({ r1: 1, c1: 0, r2: 1, c2: 0 }));
+  await page.keyboard.press('Control+c');
+  await expect.poll(() => page.evaluate(() => navigator.clipboard.readText())).toBe('Jan');
+  await page.getByTestId('chart').click({ position: { x: 40, y: 40 } });
+  await page.evaluate(() => { const app = (window as any).__fpSheets; const id = app.selectedChart; app.deleteChart(id); app.selectedChart = id; });
+  await page.evaluate(() => navigator.clipboard.writeText('nothing'));
+  await page.keyboard.press('Control+c');
+  await expect.poll(() => page.evaluate(() => navigator.clipboard.readText())).toBe('Jan');
 });
 
 test('a chart shows the focus of the keyboard, and a repeated notice is new for a screen reader', async ({ page }) => {
@@ -84,7 +102,23 @@ test('a chart shows the focus of the keyboard, and a repeated notice is new for 
   await expect(page.getByTestId('chart')).toBeFocused();
   for (const theme of ['light', 'dark']) {
     await page.evaluate((theme) => (window as any).__fpSheets.setTheme(theme), theme);
-    expect(await page.getByTestId('chart').evaluate((el) => getComputedStyle(el).outline)).toMatch(/^2px solid /);
+    expect(await page.getByTestId('chart').evaluate((el) => { const { outlineStyle, outlineWidth } = getComputedStyle(el); return outlineStyle + ' ' + outlineWidth; })).toBe('solid 2px');
+  }
+  // The focus is never on a chart out of view, above or below.
+  for (const [cell, y] of [['A300', 0], ['A1', 4000]] as const) {
+    await page.evaluate(({ cell, y }) => {
+      const app = (window as any).__fpSheets;
+      app.updateChart(app.sheet.meta.charts[0].id, { y });
+      const row = Number(cell.slice(1)) - 1;
+      app.selectRect({ r1: row, c1: 0, r2: row, c2: 0 });
+      app.focusGrid();
+    }, { cell, y });
+    await page.waitForTimeout(200);
+    await page.keyboard.press('Escape');
+    await page.keyboard.press('Shift+Tab');
+    await expect(page.getByTestId('chart')).toBeFocused();
+    await expect(page.getByTestId('chart')).toBeInViewport({ ratio: 0.9 });
+    expect(await page.locator('.overlay').evaluate((el) => [el.scrollTop, el.scrollLeft])).toEqual([0, 0]);
   }
   await page.keyboard.press('Control+c');
   const notice = await page.getByRole('status').getByTestId('toast').elementHandle();

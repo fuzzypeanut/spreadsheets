@@ -480,17 +480,19 @@
     if (!ed) {
       if (e.key === 'Tab' && leaving) return;
       if (e.key !== 'Shift') leaving = e.key === 'Escape';
+      // Undo or another member may have removed it.
+      const chart = app.sheet.meta.charts.find((c) => c.id === app.selectedChart)?.id;
       if (e.key === 'Delete' || e.key === 'Backspace') {
-        if (app.selectedChart) {
-          app.deleteChart(app.selectedChart);
+        if (chart) {
+          app.deleteChart(chart);
           e.preventDefault();
           return;
         }
       }
       // A click selects a chart, and the focus stays here.
-      if (app.selectedChart && (e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 'c') {
+      if (chart && (e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 'c') {
         e.preventDefault();
-        void app.copyChartPicture(app.selectedChart);
+        void app.copyChartPicture(chart);
         return;
       }
       if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === 'v') {
@@ -498,10 +500,7 @@
         return; // let the paste event fire
       }
       const rows = Math.max(1, Math.floor((height - geo.hh - geo.fh) / (21 * app.zoom)) - 1);
-      const cells = JSON.stringify(app.primary);
       if (gridKey(app, e, rows)) e.preventDefault();
-      // As after a click on a cell, the keys are for the cells again.
-      if (JSON.stringify(app.primary) !== cells) app.selectedChart = null;
       return;
     }
     if (ed.origin !== 'cell') return;
@@ -656,6 +655,15 @@
     }
   }
 
+  /** A chart that gets the focus of the keyboard comes into view. */
+  function showChart(id: string) {
+    const c = app.sheet.meta.charts.find((x) => x.id === id);
+    if (!c) return;
+    const nearest = (at: number, size: number, from: number, view: number) => (at < from || size > view ? at : Math.max(from, at + size - view));
+    scroller.scrollLeft = nearest(c.x * app.zoom, c.w * app.zoom, scroller.scrollLeft, width - geo.hw);
+    scroller.scrollTop = nearest(c.y * app.zoom, c.h * app.zoom, scroller.scrollTop, height - geo.hh);
+  }
+
   function forwardWheel(e: WheelEvent) {
     if (e.ctrlKey || e.metaKey) return onWheel(e);
     scroller.scrollLeft += e.deltaX;
@@ -686,7 +694,8 @@
     </div>
   </div>
 
-  <div class="overlay" style="clip-path: inset({geo.hh}px 0 0 {geo.hw}px)" onwheel={forwardWheel}>
+  <div class="overlay" style="clip-path: inset({geo.hh}px 0 0 {geo.hw}px)" onwheel={forwardWheel}
+    onscroll={(e) => { e.currentTarget.scrollTop = e.currentTarget.scrollLeft = 0; }}>
     {#each charts as { chart, data } (chart.id)}
       {@const d = chartDrag?.id === chart.id ? chartDrag : chart}
       <div
@@ -701,6 +710,7 @@
         data-testid="chart"
         onpointerdown={(e) => chartPointer(e, chart.id, 'move')}
         ondblclick={() => { app.selectedChart = chart.id; app.panel = 'chart'; }}
+        onfocus={() => showChart(chart.id)}
         onkeydown={(e) => chartKey(e, chart.id)}
       >
         <ChartView chart={{ ...chart, w: d.w, h: d.h }} {data} />
