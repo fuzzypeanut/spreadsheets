@@ -534,7 +534,9 @@ export class App {
 
   // ------------------------------------------------------------ selection & navigation
 
+  // Delete removes a selected chart, so choosing cells ends its selection.
   selectCell(row: number, col: number, extend = false, add = false) {
+    this.selectedChart = null;
     const s = this.sheet;
     row = Math.max(0, Math.min(row, s.meta.dims.rows - 1));
     col = Math.max(0, Math.min(col, s.meta.dims.cols - 1));
@@ -554,22 +556,26 @@ export class App {
   }
 
   selectRect(r: Rect, active?: { row: number; col: number }) {
+    this.selectedChart = null;
     const n = normRect(r);
     this.sel = { ranges: [n], active: active ?? { row: n.r1, col: n.c1 }, focus: { row: n.r2, col: n.c2 } };
     this.scrollTick++;
   }
 
   selectAll() {
+    this.selectedChart = null;
     const d = this.sheet.meta.dims;
     this.sel = { ranges: [{ r1: 0, c1: 0, r2: d.rows - 1, c2: d.cols - 1 }], active: { ...this.sel.active }, focus: { row: d.rows - 1, col: d.cols - 1 } };
   }
 
   selectColumns(c1: number, c2: number, add = false) {
+    this.selectedChart = null;
     const d = this.sheet.meta.dims;
     const r = { r1: 0, c1: Math.min(c1, c2), r2: d.rows - 1, c2: Math.max(c1, c2) };
     this.sel = { ranges: add ? [...this.sel.ranges, r] : [r], active: { row: 0, col: c1 }, focus: { row: d.rows - 1, col: c2 } };
   }
   selectRows(r1: number, r2: number, add = false) {
+    this.selectedChart = null;
     const d = this.sheet.meta.dims;
     const r = { r1: Math.min(r1, r2), c1: 0, r2: Math.max(r1, r2), c2: d.cols - 1 };
     this.sel = { ranges: add ? [...this.sel.ranges, r] : [r], active: { row: r1, col: 0 }, focus: { row: r2, col: d.cols - 1 } };
@@ -691,6 +697,7 @@ export class App {
       return;
     }
     const text = initial ?? this.wb.inputText(this.sheetId, row, col);
+    this.selectedChart = null;
     this.editor = { sheetId: this.sheetId, row, col, text, caret: text.length, origin, point: null, quick: initial !== undefined };
     this.copyRect = null;
   }
