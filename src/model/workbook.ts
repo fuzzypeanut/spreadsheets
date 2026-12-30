@@ -430,6 +430,7 @@ export class Workbook implements EngineSource {
       m.hiddenCols = shiftList(m.hiddenCols);
       m.dims = { ...m.dims, cols: Math.max(1, m.dims.cols + (del ? -op.n : op.n)) };
     }
+    m.frozen = { rows: Math.min(m.frozen.rows, m.dims.rows), cols: Math.min(m.frozen.cols, m.dims.cols) };
     target.syncAxes();
 
     // Named ranges.
@@ -507,7 +508,8 @@ export class Workbook implements EngineSource {
       version: 1,
       title: this.title,
       sheets: this.sheets.map((s) => s.toJSON()),
-      names: [...this.names.values()],
+      // A deleted sheet leaves its names here for Undo. The service refuses names without their sheet.
+      names: [...this.names.values()].filter((name) => this.byId.has(name.sheetId)),
     };
   }
 
