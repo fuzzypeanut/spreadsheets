@@ -34,7 +34,7 @@ async function copied(page: Page, copy: () => Promise<void>) {
     await navigator.clipboard.writeText('other');
   });
   await copy();
-  await expect(page.getByTestId('toast')).toHaveText('Chart copied as a picture.');
+  await expect(page.getByTestId('toast')).toHaveText('Chart copied as a picture. Add a description after pasting.');
   return picture(page, [[1, 1]]);
 }
 
@@ -65,6 +65,32 @@ test('a chart is copied as a picture in the light colours, by button, menu and k
   expect(await copied(page, () => menu(page, 'Edit', 'Copy chart as picture'))).toEqual(first);
   await page.getByTestId('chart').focus();
   expect(await copied(page, () => page.keyboard.press('Control+c'))).toEqual(first);
+
+  // A click selects the chart and leaves the focus in the grid.
+  await clickCell(page, 'A2');
+  await page.getByTestId('chart').click({ position: { x: 40, y: 40 } });
+  expect(await copied(page, () => page.keyboard.press('Control+c'))).toEqual(first);
+  await page.keyboard.press('ArrowDown');
+  await page.keyboard.press('Control+c');
+  await expect.poll(() => page.evaluate(() => navigator.clipboard.readText())).toBe('Feb');
+});
+
+test('a chart shows the focus of the keyboard, and a repeated notice is new for a screen reader', async ({ page }) => {
+  await openHosted(page);
+  await chart(page);
+  await clickCell(page, 'A1');
+  await page.keyboard.press('Escape');
+  await page.keyboard.press('Shift+Tab');
+  await expect(page.getByTestId('chart')).toBeFocused();
+  for (const theme of ['light', 'dark']) {
+    await page.evaluate((theme) => (window as any).__fpSheets.setTheme(theme), theme);
+    expect(await page.getByTestId('chart').evaluate((el) => getComputedStyle(el).outline)).toMatch(/^2px solid /);
+  }
+  await page.keyboard.press('Control+c');
+  const notice = await page.getByRole('status').getByTestId('toast').elementHandle();
+  await page.keyboard.press('Control+c');
+  await expect.poll(() => notice!.evaluate((el) => el.isConnected)).toBe(false);
+  await expect(page.getByTestId('toast')).toBeVisible();
 });
 
 test('every kind of chart becomes a picture, also for a viewer', async ({ page }) => {
@@ -98,10 +124,23 @@ test('pasted markup keeps its formatting under the policy of the workspace', asy
   await page.evaluate(() => {
     const data = new DataTransfer();
     data.setData('text/plain', 'x');
+    data.setData('text/html', '<table><tr>' + ['black', 'windowtext', 'inherit', 'yellow', 'rgba(255, 0, 0, 0.5)', 'hsl(120, 100%, 25%)', 'color(display-p3 1 0 0)', '#abc']
+      .map((color) => `<td style="color:${color};background-color:${color}">c</td>`).join('') + '<td style="color:black">c</td></tr></table>');
+    document.querySelector('[data-testid="cell-editor"]')!.dispatchEvent(new ClipboardEvent('paste', { clipboardData: data, bubbles: true, cancelable: true }));
+  });
+  const colors = await page.evaluate(() => Array.from({ length: 9 }, (_, c) => (window as any).__fpSheets.sheet.get(0, c).s ?? null));
+  // The service stores only colours of this form, and refuses the workbook otherwise.
+  for (const s of colors) for (const color of [s?.fill, s?.color]) if (color !== undefined) expect(color).toMatch(/^#[0-9a-f]{6}$/);
+  expect(colors.map((s) => s?.fill ?? null)).toEqual(['#000000', '#000000', null, '#ffff00', '#ff8080', '#008000', null, '#aabbcc', null]);
+  expect(colors[8]).toBeNull();
+  await clickCell(page, 'A3');
+  await page.evaluate(() => {
+    const data = new DataTransfer();
+    data.setData('text/plain', 'x');
     data.setData('text/html', '<table><tr><td style="font-weight:bold;background-color:#ff0000;text-align:right">text</td><td style="text-align:right">1,200</td></tr></table>');
     document.querySelector('[data-testid="cell-editor"]')!.dispatchEvent(new ClipboardEvent('paste', { clipboardData: data, bubbles: true, cancelable: true }));
   });
-  const styles = await page.evaluate(() => [0, 1].map((c) => (window as any).__fpSheets.sheet.get(0, c).s));
+  const styles = await page.evaluate(() => [0, 1].map((c) => (window as any).__fpSheets.sheet.get(2, c).s));
   expect(styles[0]).toEqual({ bold: true, fill: '#ff0000', halign: 'right' });
   expect(styles[1]?.halign).toBeUndefined();
 });

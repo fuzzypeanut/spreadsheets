@@ -351,8 +351,10 @@ export function parseHTMLTable(html: string): { text: string; style?: CellStyle 
       if (css.fontStyle === 'italic' || el.querySelector('i,em')) st.italic = true;
       if (css.textDecoration.includes('underline')) st.underline = true;
       if (css.textDecoration.includes('line-through')) st.strike = true;
-      if (css.color) st.color = cssColorToHex(css.color);
-      if (css.backgroundColor && !/transparent|rgba\(0, 0, 0, 0\)/.test(css.backgroundColor)) st.fill = cssColorToHex(css.backgroundColor);
+      const color = cssColorToHex(css.color), fill = cssColorToHex(css.backgroundColor);
+      if (fill) st.fill = fill;
+      // Other programs write black for every cell. Without a fill it is the colour of the theme here.
+      if (color && (fill || color !== '#000000')) st.color = color;
       if (['left', 'center', 'right'].includes(css.textAlign)) st.halign = css.textAlign as CellStyle['halign'];
       if (['top', 'middle'].includes(css.verticalAlign)) st.valign = css.verticalAlign as CellStyle['valign'];
       const text = (el.innerText ?? el.textContent ?? '').replace(/ /g, ' ');
@@ -378,10 +380,25 @@ function decodeEntities(s: string): string {
   return t.value;
 }
 
-export function cssColorToHex(c: string): string {
-  const m = /rgba?\((\d+),\s*(\d+),\s*(\d+)/.exec(c);
-  if (!m) return c;
-  return '#' + [m[1], m[2], m[3]].map((x) => Number(x).toString(16).padStart(2, '0')).join('');
+let colorReader: CanvasRenderingContext2D | null | undefined;
+
+/** '#rrggbb', the only form that is stored. Null for no colour, a transparent one, and a word such as inherit. */
+export function cssColorToHex(c: string): string | null {
+  if (!c || /^(?:inherit|initial|unset|revert|revert-layer|currentcolor|transparent)$/i.test(c)) return null;
+  colorReader ??= document.createElement('canvas').getContext('2d');
+  if (!colorReader) return null;
+  const read = (before: string) => {
+    colorReader!.fillStyle = before;
+    colorReader!.fillStyle = c;
+    return String(colorReader!.fillStyle);
+  };
+  const color = read('#000000');
+  // An unreadable value leaves what was set before.
+  if (color !== read('#ffffff')) return null;
+  if (/^#[0-9a-f]{6}$/.test(color)) return color;
+  const [, r, g, b, a] = (/^rgba\((\d+), (\d+), (\d+), ([\d.]+)\)$/.exec(color) ?? []).map(Number);
+  // On white, as on paper.
+  return a > 0 ? '#' + [r, g, b].map((x) => Math.round(255 + (x - 255) * a).toString(16).padStart(2, '0')).join('') : null;
 }
 
 export type PasteMode = 'all' | 'values' | 'formats' | 'formulas';

@@ -917,7 +917,7 @@ export class App {
     try {
       // The browser wants the item at once, as an answer to the click. The picture may follow.
       await navigator.clipboard.write([new ClipboardItem({ 'image/png': chartPicture(svg) })]);
-      this.notify('Chart copied as a picture.');
+      this.notify('Chart copied as a picture. Add a description after pasting.');
     } catch {
       this.notify('The chart could not be copied. The browser may have blocked clipboard access.', 'error');
     }

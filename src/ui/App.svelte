@@ -121,9 +121,14 @@
 {/if}
 <Popups {app} />
 <Dialogs {app} />
-{#if app.toast}
-  <div class="toast" class:error={app.toast.kind === 'error'} role="status" data-testid="toast">{app.toast.text}</div>
-{/if}
+<!-- Always there, and with a new element for each notice, so that a screen reader also reads the same text again. -->
+<div role="status">
+  {#key app.toast}
+    {#if app.toast}
+      <div class="toast" class:error={app.toast.kind === 'error'} data-testid="toast">{app.toast.text}</div>
+    {/if}
+  {/key}
+</div>
 
 <style>
   .retry[aria-disabled='true'] {opacity:.6;}

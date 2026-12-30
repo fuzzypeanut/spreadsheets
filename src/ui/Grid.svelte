@@ -487,12 +487,21 @@
           return;
         }
       }
+      // A click selects a chart, and the focus stays here.
+      if (app.selectedChart && (e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 'c') {
+        e.preventDefault();
+        void app.copyChartPicture(app.selectedChart);
+        return;
+      }
       if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === 'v') {
         pasteValues = true;
         return; // let the paste event fire
       }
       const rows = Math.max(1, Math.floor((height - geo.hh - geo.fh) / (21 * app.zoom)) - 1);
+      const cells = JSON.stringify(app.primary);
       if (gridKey(app, e, rows)) e.preventDefault();
+      // As after a click on a cell, the keys are for the cells again.
+      if (JSON.stringify(app.primary) !== cells) app.selectedChart = null;
       return;
     }
     if (ed.origin !== 'cell') return;
@@ -687,7 +696,7 @@
         role="figure"
         tabindex="0"
         aria-label={chart.title || 'Chart'}
-        aria-keyshortcuts="Control+C"
+        aria-keyshortcuts="Control+C Meta+C"
         data-chart={chart.id}
         data-testid="chart"
         onpointerdown={(e) => chartPointer(e, chart.id, 'move')}
@@ -697,7 +706,9 @@
         <ChartView chart={{ ...chart, w: d.w, h: d.h }} {data} />
         {#if app.selectedChart === chart.id}
           <div class="chart-actions" role="presentation" onpointerdown={(e) => e.stopPropagation()}>
-            <button onclick={() => app.copyChartPicture(chart.id)}>Copy as picture</button>
+            {#if d.w * app.zoom >= 240}
+              <button onclick={() => app.copyChartPicture(chart.id)}>Copy as picture</button>
+            {/if}
             <button onclick={() => (app.panel = 'chart')}>Edit chart</button>
           </div>
           <span class="resize" role="presentation" onpointerdown={(e) => chartPointer(e, chart.id, 'resize')}></span>
@@ -797,6 +808,10 @@
   .chart.selected {
     border: 2px solid var(--color-primary);
   }
+  .chart:focus-visible {
+    outline: 2px solid var(--color-focus);
+    outline-offset: 2px;
+  }
   .chart-actions {
     position: absolute;
     top: 6px;
@@ -808,6 +823,8 @@
     gap: var(--space-1);
   }
   .chart-actions button {
+    min-height: 24px;
+    white-space: nowrap;
     font-size: var(--text-sm);
     padding: 2px var(--space-3);
     border-radius: var(--radius-sm);
