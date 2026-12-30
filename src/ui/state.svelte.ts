@@ -11,6 +11,7 @@ import {
   fillInputOps, adjustDecimals, removeDuplicatesOps, selectionStats, findAll, replaceOps, forEachExisting,
   type ClipData, type ClearWhat, type BorderMode, type PasteMode, type SortKey, type FindOptions, type FindMatch,
 } from '../model/commands';
+import { refusedText } from '../model/limits';
 import { whyInvalid, validationAt, listItems } from '../model/rules';
 import { parseRangeRef, validName, rangeText } from '../model/a1';
 import { measureCell, measureWrappedHeight } from '../render/renderer';
@@ -171,10 +172,17 @@ export class App {
     return true;
   }
 
+  /** Says so when the service would refuse the changes. They are then not made. */
+  private refused(ops: Op[]): boolean {
+    const problem = this.services.native && refusedText(ops);
+    if (problem) this.dialog = { kind: 'message', title: 'Not changed', message: problem };
+    return !!problem;
+  }
+
   /** Apply ops as one undoable step, remembering the selection for undo. */
   apply(ops: Op[], label: string): boolean {
     if (!ops.length) return false;
-    if (!this.guard()) return false;
+    if (!this.guard() || this.refused(ops)) return false;
     this.wb.apply(ops, label, { sheetId: this.sheetId, sel: $state.snapshot(this.sel) });
     return true;
   }
@@ -720,11 +728,13 @@ export class App {
         return false;
       }
     }
-    this.editor = null;
-    if (sid !== this.sheetId) this.sheetId = sid;
     const multi = fillSelection && this.sel.ranges.some((r) => r.r1 !== r.r2 || r.c1 !== r.c2);
     const ops = multi ? fillInputOps(this.wb, sid, this.sel.ranges, text, { row: ed.row, col: ed.col }) : inputOps(this.wb, sid, ed.row, ed.col, text);
     const unchanged = !multi && this.wb.inputText(sid, ed.row, ed.col) === text;
+    // The text stays in the cell editor.
+    if (!unchanged && this.refused(ops)) return false;
+    this.editor = null;
+    if (sid !== this.sheetId) this.sheetId = sid;
     if (!unchanged) this.apply([...ops, ...this.autoHeightOps(sid, ops)], 'Edit cell');
     if (move === 'down') this.advance(1, 0);
     else if (move === 'up') this.advance(-1, 0);
@@ -902,6 +912,7 @@ export class App {
   /** Paste clipboard content (text/plain + text/html) at the selection. */
   pasteData(text: string, html: string, mode: PasteMode = 'all') {
     if (!this.guard()) return;
+    text = text.replaceAll('\0', '');
     const target = this.primary;
     const at = { row: target.r1, col: target.c1 };
     const norm = (t: string) => t.replace(/\r\n?/g, '\n').replace(/\n+$/, '');

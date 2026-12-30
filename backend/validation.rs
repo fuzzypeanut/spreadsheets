@@ -236,3 +236,24 @@ pub(super) fn names(text: &RawValue, sheets: &HashSet<&str>) -> Result<(),Fault>
     let Names(names) = read(text)?;
     if names.iter().all(|name| sheets.contains(name.sheet_id.as_str())) { Ok(()) } else { Err(INVALID) }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The editor has the same limits in src/model/limits.ts, and its tests read the same file.
+    #[test]
+    fn texts_shared_with_the_editor() {
+        let examples: Vec<serde_json::Value> = serde_json::from_str(include_str!("stored-text.json")).unwrap();
+        assert!(!examples.is_empty());
+        for example in examples {
+            let count = example["repeat"].as_u64().unwrap_or(0) as usize;
+            let text = example["text"].as_str().unwrap().to_owned() + &"é".repeat(count);
+            let mut content = serde_json::Map::new();
+            content.insert(example["key"].as_str().unwrap().to_owned(), text.into());
+            let content = serde_json::Value::Object(content).to_string();
+            let stored = values(content.as_bytes()).is_ok() && cell(&RawValue::from_string(content).unwrap()).is_ok();
+            assert_eq!(stored, example["stored"], "{example}");
+        }
+    }
+}

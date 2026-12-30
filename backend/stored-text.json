@@ -1,0 +1,11 @@
+[
+  {"key":"v","text":"text","stored":true},
+  {"key":"v","text":"","repeat":16384,"stored":true},
+  {"key":"v","text":"","repeat":16385,"stored":false},
+  {"key":"v","text":"a\u0000b","stored":false},
+  {"key":"f","text":"A1+1","stored":true},
+  {"key":"f","text":"","repeat":2048,"stored":true},
+  {"key":"f","text":"","repeat":2049,"stored":false},
+  {"key":"note","text":"","repeat":16384,"stored":true},
+  {"key":"note","text":"","repeat":16385,"stored":false}
+]
