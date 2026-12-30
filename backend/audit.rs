@@ -117,7 +117,7 @@ impl Delivery {
         );
         let event = json!({
             "id": change.audit_id, "organizationId": self.organization, "actorId": change.actor,
-            "action": action, "outcome": "success", "target": change.workbook_id,
+            "action": action, "outcome": if change.operation == "content-refused" { "denied" } else { "success" }, "target": change.workbook_id,
             "occurredAt": change.changed_at, "requestId": change.request_id
         });
         self.client

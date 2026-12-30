@@ -225,6 +225,11 @@ SELECT has_table_privilege(runtime, 'editor_setting_audit', 'UPDATE, DELETE, TRU
 FROM (SELECT rolname AS runtime FROM pg_roles WHERE rolname IN ('fp_spreadsheets_r', 'fp_spreadsheets_runtime')) roles;
 SQL
 echo "PASS the application cannot change its settings receipts or audit rows"
+# tests/shown.py was refused several times in a row. A minute can end between two of them.
+refusals="SELECT count(*)>0, coalesce(max(n),0)<=2, bool_and(empty) FROM (SELECT count(*) n, bool_and(response='{}') empty FROM workbook_mutation
+    WHERE action='content-refused' GROUP BY actor,workbook_id,date_trunc('minute',occurred_at)) refused"
+database <<<"$refusals" | grep -Fx 't|t|t' >/dev/null
+echo "PASS refused reads of content are recorded with IDs only"
 # One record that Audit never takes does not hold back the later ones.
 script=content fixture audited
 docker run -d --name "$project-audit" --memory 128m --network "container:$project-authorization" --user 999:999 -v "$root/client:/fixture:ro" \

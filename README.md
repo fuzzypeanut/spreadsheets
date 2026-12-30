@@ -152,6 +152,8 @@ The service does not calculate. The browser that chooses content stores the fini
 - `TODAY` and other values that change by themselves are as new as the last save or opening by an editor,
 - a range follows inserted and deleted rows and columns. When nobody can know where it is now, as after a restored version, a person chooses it again under **Data > Shown in other applications**, where an owner or editor can also end it.
 
+The audit records stored and ended content, and a refused read of content that exists as `content-refused` with the outcome `denied`: the member and the workbook, at most once a minute, without the content. The answer to the member does not say whether the content exists.
+
 A viewer or commenter can insert only fixed copies. The service keeps at most 50 shared results and 16 MiB for each workbook, 10 private ones for each member and workbook for up to 30 days, and deletes them with the workbook.
 
 ## Access and earlier versions

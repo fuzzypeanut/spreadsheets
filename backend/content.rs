@@ -416,7 +416,9 @@ pub(super) async fn read(State(app): State<Arc<App>>, headers: HeaderMap, body: 
         if reference.is_empty() || reference.len() > 512 || !reference.bytes().all(|c| c.is_ascii_alphanumeric() || b"._:~-".contains(&c)) {
             return Err(INVALID);
         }
-        found(&app,&who,&reference).await
+        let answer = found(&app,&who,&reference).await;
+        if let Err(Fault(StatusCode::NOT_FOUND | StatusCode::CONFLICT,..)) = &answer { refused(&app,&who,&reference).await; }
+        answer
     }.await;
     let mut response = match answer {
         Ok(response) => response,
@@ -426,6 +428,25 @@ pub(super) async fn read(State(app): State<Arc<App>>, headers: HeaderMap, body: 
     };
     response.headers_mut().insert(header::CACHE_CONTROL,header::HeaderValue::from_static("no-store"));
     response
+}
+
+/// Records that this member did not get content that exists, at most once a minute for a workbook. The platform records no
+/// refused calls of a browser, and a browser could leave them out.
+async fn refused(app: &App, who: &Claims, reference: &str) {
+    let Ok(result) = Uuid::parse_str(reference) else { return; };
+    let written = async {
+        let book: Option<Uuid> = sqlx::query_scalar("SELECT workbook_id FROM workbook_content WHERE organization=$1 AND id=$2 AND state<>'gone'")
+            .bind(&who.organization_id).bind(result).fetch_optional(&app.db).await?;
+        let Some(book) = book else { return Ok(()); };
+        let minute = chrono::Utc::now().timestamp() / 60;
+        let digest = Sha256::digest([b"content-refused".as_slice(),book.as_bytes(),&minute.to_be_bytes()].concat()).to_vec();
+        let request = Uuid::from_slice(&digest[..16]).expect("sixteen bytes");
+        sqlx::query("INSERT INTO workbook_mutation (organization,actor,request_id,workbook_id,request_hash,action,response,audit_id)
+                     VALUES ($1,$2,$3,$4,$5,'content-refused','{}',$6) ON CONFLICT (organization,actor,request_id) DO NOTHING")
+            .bind(&who.organization_id).bind(who.sub).bind(request).bind(book).bind(&digest).bind(Uuid::new_v4()).execute(&app.db).await?;
+        Ok::<_,sqlx::Error>(())
+    }.await;
+    if written.is_err() { eprintln!("Spreadsheets: a refused read of content was not recorded"); }
 }
 
 /// Where a reference leads, for who opens its source here.

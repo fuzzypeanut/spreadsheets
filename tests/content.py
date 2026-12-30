@@ -168,7 +168,8 @@ def audit():
         def do_POST(self):
             event = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             never[:] = never or [event["id"]]
-            self.send_response(409 if event["id"] in never else 201)
+            outcome = "denied" if event["action"].endswith(".content-refused") else "success"
+            self.send_response(409 if event["id"] in never or event["outcome"] != outcome else 201)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", "2")
             self.end_headers()
