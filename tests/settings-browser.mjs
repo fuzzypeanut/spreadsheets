@@ -403,6 +403,9 @@ async function fills() {
       rowSizes:[], colSizes:[], hiddenRows:[], hiddenCols:[], gridlines:true, dims:{rows:100, cols:10}, frozen:{rows:0, cols:0}};
     const s = {bold:true, size:14};
     const cells = [[2, 2, {v:'MMMM', s:{...s, fill:'#ffff00'}}], [4, 2, {v:'MMMM', s:{...s, fill:'#1f2937'}}],
+      [12, 2, {v:'MMMM', s:{...s, fill:'#434343'}}], [14, 2, {v:'MMMM', s:{...s, fill:'#1f4e79'}}], [16, 2, {v:'MMMM', s:{...s, fill:'#fc0'}}],
+      // This text runs over the next cell, which is empty.
+      [18, 2, {v:'M'.repeat(16), s:{...s, fill:'#ffe100'}}],
       [6, 2, {v:'MMMM', s:{...s, fill:'#ffeedd', color:'#cc0000'}}], [8, 2, {f:'=1/0', s:{...s, fill:'#ddffdd'}}], [10, 2, {v:8888, s}]];
     const {mount} = await import('/main.js');
     await mount(document.querySelector('main'), {
@@ -417,25 +420,29 @@ async function fills() {
   });
   await page.waitForFunction(() => document.querySelector('.fp-sheets')?.dataset.theme === 'dark');
   // The color furthest from the fill inside each filled cell is the color of its text.
-  const text = fill => page.getByTestId('grid-canvas').evaluate((canvas, fill) => {
+  const text = (fill, beside = false) => page.getByTestId('grid-canvas').evaluate((canvas, [fill, beside]) => {
     const {data, width} = canvas.getContext('2d').getImageData(0, 0, canvas.width, canvas.height), found = [];
     const wanted = [1, 3, 5].map(i => parseInt(fill.slice(i, i + 2), 16));
     for (let i = 0; i < data.length; i += 4) if (wanted.every((v, k) => data[i + k] === v)) found.push([i / 4 % width, Math.floor(i / 4 / width)]);
     const [x1, y1, x2, y2] = [Math.min(...found.map(p => p[0])), Math.min(...found.map(p => p[1])), Math.max(...found.map(p => p[0])), Math.max(...found.map(p => p[1]))];
+    const from = beside ? x2 + 4 : x1 + 2, to = beside ? x2 + 60 : x2 - 2, back = beside ? [31, 31, 31] : wanted;
     let best = [], far = -1;
-    for (let y = y1 + 2; y < y2 - 2; y++) for (let x = x1 + 2; x < x2 - 2; x++) {
-      const at = [...data.slice((y * width + x) * 4, (y * width + x) * 4 + 3)], distance = at.reduce((sum, v, k) => sum + Math.abs(v - wanted[k]), 0);
+    for (let y = y1 + 2; y < y2 - 2; y++) for (let x = from; x < to; x++) {
+      const at = [...data.slice((y * width + x) * 4, (y * width + x) * 4 + 3)], distance = at.reduce((sum, v, k) => sum + Math.abs(v - back[k]), 0);
       if (distance > far) [best, far] = [at, distance];
     }
     return best.map(v => Math.round(v / 51) * 51).join();
-  }, fill);
+  }, [fill, beside]);
   await page.getByTestId('grid-canvas').waitFor();
   await page.waitForTimeout(500);
   const shown = {};
-  for (const fill of ['#ffff00', '#1f2937', '#ffeedd', '#ddffdd', '#c0ffee']) shown[fill] = await text(fill);
-  assert.deepEqual(shown, {'#ffff00':'0,0,0', '#1f2937':'255,255,255', '#ffeedd':'204,0,0', '#ddffdd':'0,0,0', '#c0ffee':'0,0,0'});
+  for (const fill of ['#ffff00', '#1f2937', '#434343', '#1f4e79', '#ffcc00', '#ffeedd', '#ddffdd', '#c0ffee', '#ffe100']) shown[fill] = await text(fill);
+  // On dark fills the light text of the theme stays.
+  const light = '255,255,255', black = '0,0,0';
+  assert.deepEqual(shown, {'#ffff00':black, '#1f2937':light, '#434343':light, '#1f4e79':light, '#ffcc00':black, '#ffeedd':'204,0,0', '#ddffdd':black, '#c0ffee':black, '#ffe100':black});
+  assert.equal(await text('#ffe100', true), light);
   const name = page.getByRole('textbox', {name:'Name box'});
-  for (const [cell, color] of [['C3', 'rgb(0, 0, 0)'], ['C5', 'rgb(255, 255, 255)'], ['C7', 'rgb(204, 0, 0)'], ['A1', 'rgb(232, 234, 237)']]) {
+  for (const [cell, color] of [['C3', 'rgb(0, 0, 0)'], ['C5', 'rgb(232, 234, 237)'], ['C7', 'rgb(204, 0, 0)'], ['A1', 'rgb(232, 234, 237)']]) {
     await name.fill(cell);
     await name.press('Enter');
     await page.keyboard.press('F2');

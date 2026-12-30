@@ -26,10 +26,19 @@ export interface Theme {
   invalid: string;
 }
 
-/** Text without a color of its own on a filled cell. The theme's text color only fits the background of the theme. */
-export function textOn(fill: string): string {
-  const [r, g, b] = [1, 3, 5].map((i) => parseInt(fill.slice(i, i + 2), 16));
-  return r * 0.3 + g * 0.59 + b * 0.11 < 62 ? '#ffffff' : '#000000';
+/** Relative luminance as WCAG defines it, of a color with 3, 4, 6 or 8 digits. */
+function luminance(color: string): number {
+  const hex = color.length < 6 ? color.replace(/[^#]/g, '$&$&') : color;
+  const [r, g, b] = [1, 3, 5].map((i) => parseInt(hex.slice(i, i + 2), 16) / 255).map((v) => (v <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4));
+  return r * 0.2126 + g * 0.7152 + b * 0.0722;
+}
+
+/** The color of text without one of its own: the theme's, or black or white on a fill where that is hard to read. */
+export function textOn(fill: string | undefined, text: string): string {
+  if (!fill) return text;
+  const back = luminance(fill) + 0.05, own = luminance(text) + 0.05;
+  if (Math.max(back, own) / Math.min(back, own) >= 3) return text;
+  return back / 0.05 >= 1.05 / back ? '#000000' : '#ffffff';
 }
 
 export function readTheme(element: Element): Theme {
@@ -341,9 +350,9 @@ export class GridRenderer {
     const bold = st?.bold || inf.cf?.bold;
     const italic = st?.italic || inf.cf?.italic;
     ctx.font = fontFor(st, z, bold, italic);
-    const fill = inf.cf?.fill ?? st?.fill;
-    const plain = fill ? textOn(fill) : theme.text;
-    const color = inf.cf?.color ?? inf.color ?? st?.color ?? plain;
+    const plain = textOn(inf.cf?.fill ?? st?.fill, theme.text);
+    const chosen = inf.cf?.color ?? inf.color ?? st?.color;
+    const color = chosen ?? plain;
     ctx.fillStyle = isError(inf.value) && !inf.cf?.color && !st?.color ? plain : color;
     const pad = PAD * z;
     const dropdown = rule && (rule.type === 'list' || rule.type === 'listRange') && rule.showDropdown !== false;
@@ -406,6 +415,7 @@ export class GridRenderer {
 
     // Overflow into empty neighbours for text.
     let left = rc.x, right = rc.x + rc.w;
+    const parts = [{ x: rc.x, w: rc.w, color: ctx.fillStyle as string }];
     if (tw > avail && typeof inf.value !== 'number' && !dropdown) {
       const need = tw + pad * 2;
       if (inf.align === 'left' || inf.align === 'center') {
@@ -437,14 +447,15 @@ export class GridRenderer {
         for (let x = rc.x + rc.w, cc = c + 1; x < right - 1; x += geo.colW(cc), cc++) {
           ctx.fillStyle = fillOf(cc) ?? theme.bg;
           ctx.fillRect(x - 1, rc.y, 2, rc.h - 1);
+          parts.push({ x, w: geo.colW(cc), color: chosen ?? textOn(fillOf(cc), theme.text) });
         }
         for (let x = rc.x, cc = c - 1; x > left + 1; cc--) {
           ctx.fillStyle = fillOf(cc) ?? theme.bg;
           ctx.fillRect(x - 1, rc.y, 2, rc.h - 1);
           x -= geo.colW(cc);
+          parts.push({ x, w: geo.colW(cc), color: chosen ?? textOn(fillOf(cc), theme.text) });
         }
         ctx.restore();
-        ctx.fillStyle = color;
       }
     }
     void clip;
@@ -454,13 +465,17 @@ export class GridRenderer {
     if (inf.align === 'left') x = left === rc.x ? rc.x + pad : left + pad;
     else if (inf.align === 'right') x = innerRight - pad - tw;
     else x = rc.x + (rc.w - tw) / 2;
-    ctx.save();
-    ctx.beginPath();
-    ctx.rect(left, rc.y, right - left, rc.h);
-    ctx.clip();
-    ctx.fillText(text, x, y);
-    this.decorate(st, inf, x, y, tw, fontPx);
-    ctx.restore();
+    // Text that runs over other cells is drawn in one piece where its color stays the same.
+    for (const color of new Set(parts.map((part) => part.color))) {
+      ctx.save();
+      ctx.beginPath();
+      for (const part of parts) if (part.color === color) ctx.rect(part.x, rc.y, part.w, rc.h);
+      ctx.clip();
+      ctx.fillStyle = color;
+      ctx.fillText(text, x, y);
+      this.decorate(st, inf, x, y, tw, fontPx);
+      ctx.restore();
+    }
   }
 
   private decorate(st: CellStyle | undefined, inf: CellInfo, x: number, y: number, w: number, fontPx: number) {
