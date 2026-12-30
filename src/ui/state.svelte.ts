@@ -118,6 +118,7 @@ export class App {
   private userName = 'You';
   private sessionRevision = false;
   private saveJob: Promise<void> | null = null;
+  private versionJob: Promise<void> | null = null;
   private editGeneration = 0;
   private retryDelay = RETRY_MS;
 
@@ -349,6 +350,8 @@ export class App {
   async flushSave() {
     if (this.saveTimer) clearTimeout(this.saveTimer);
     this.saveTimer = null;
+    // Two saves at a time could not tell which changes each of them has.
+    while (this.versionJob) await this.versionJob;
     if (this.saveJob) return this.saveJob;
     if (!this.docId || this.saving === 'saved') return;
     this.saveJob = this.writePending();
@@ -458,12 +461,13 @@ export class App {
   }
 
   async saveRevision(label: string): Promise<Revision> {
-    await this.flushSave();
+    do await this.flushSave(); while (this.versionJob || this.saveJob);
     const { shown } = this;
     // The version can hold changes that an earlier save did not store.
     shown?.saving();
-    const revision = await this.services.revisions.create(this.docId, this.wb.toJSON(), label || 'Named version', this.userName);
-    shown?.saved();
+    const stored = this.services.revisions.create(this.docId, this.wb.toJSON(), label || 'Named version', this.userName);
+    this.versionJob = stored.then(() => shown?.saved(), () => {}).finally(() => { this.versionJob = null; });
+    const revision = await stored;
     void this.shown?.renew();
     return revision;
   }

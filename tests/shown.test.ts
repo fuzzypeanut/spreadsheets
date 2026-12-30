@@ -177,6 +177,20 @@ describe('keeping it present', () => {
     expect(sent.at(-1)).toMatchObject({ source: { r1: 7, r2: 8 } });
   });
 
+  it('keeps the choice of a person when the deletion of the earlier range is undone', async () => {
+    const wb = rows();
+    const { sent, shown, save } = setup(wb, [row(range(wb, 2, 0, 4, 0))]);
+    wb.apply([{ t: 'delete', s: wb.sheets[0].id, axis: 'row', i: 2, n: 3 }]);
+    save();
+    await shown.renew();
+    expect(sent.at(-1)).toMatchObject({ action: 'gone' });
+    expect(await shown.choose('one', range(wb, 4, 0, 5, 0))).toBe('stored');
+    wb.undo();
+    save();
+    await shown.renew();
+    expect(last(sent)).toEqual(['r7', 'r8']);
+  });
+
   it('is back at the start after everything was undone, whatever the changes were', () => {
     let seed = 7;
     const pick = (n: number) => (seed = (seed * 1103515245 + 12345) % 2147483648) % n;

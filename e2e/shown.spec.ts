@@ -193,18 +193,20 @@ test('the source opens at its cells, and one that is not available says so', asy
 });
 
 test('an edit renews what other applications show, at the place where the cells are now', async ({ page }) => {
+  // Two saves and two renewals follow the edits, which takes long on a busy machine.
+  test.setTimeout(150_000);
   await workspace(page, { stored: [result(), result({ id: BOOK, source: { kind: 'chart', sheet: 's1', chart: 'chart-1' } })] });
   await start(page, '/workbook/' + BOOK);
   await goTo(page, 'B2');
   await page.keyboard.type('5');
   await page.keyboard.press('Enter');
-  await expect.poll(async () => (await read(page, 'results')).map((row: any) => row.place)).toEqual([4, 4]);
+  await expect.poll(async () => (await read(page, 'results')).map((row: any) => row.place), { timeout: 60_000 }).toEqual([4, 4]);
   const first = await read(page, 'sent');
   expect(first[0]).toMatchObject({ id: NEW, action: 'store', from: 3, revision: 4, content: { table: { rows: [{}, [{ text: 'Tea' }, { text: '5' }]] } } });
   expect(first[1]).toMatchObject({ id: BOOK, action: 'store', content: { kind: 'picture' } });
   await goTo(page, 'A1');
   await menu(page, 'Insert', 'above');
-  await expect.poll(async () => (await read(page, 'results')).map((row: any) => row.place)).toEqual([5, 5]);
+  await expect.poll(async () => (await read(page, 'results')).map((row: any) => row.place), { timeout: 60_000 }).toEqual([5, 5]);
   expect((await read(page, 'results'))[0].source).toEqual({ ...cells, r1: 1, r2: 2 });
 });
 

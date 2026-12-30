@@ -120,6 +120,7 @@ export class ShownContent {
     const now = this.settled();
     if (now?.revision !== state.revision || now.wb !== state.wb) return 'changed';
     await change(this.request, route(this.book), 'PUT', { id, action: 'choose', from: stored.place, revision: state.revision, source, content });
+    this.trails.delete(id);
     return 'stored';
   }
 
