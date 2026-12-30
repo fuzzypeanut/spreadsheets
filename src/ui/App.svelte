@@ -13,8 +13,9 @@
   import { untilAvailable } from '../native/availability';
   import { localServices } from '../services/local';
   import type { Services } from '../services/types';
+  import type { Source } from '../model/shown';
 
-  let { services = localServices(), initialId }: { services?: Services; initialId?: string } = $props();
+  let { services = localServices(), initialId, source }: { services?: Services; initialId?: string; source?: Source } = $props();
   const app = new App(services);
   let ready = $state(false);
   let problem = $state('Could not open this workbook.');
@@ -63,6 +64,7 @@
         if (!services.native) app.notify('Storage is unavailable; changes will not be saved.', 'error');
         else if ((e as { status?: number })?.status === undefined) problem = 'This workbook could not be read. The stored workbook was not changed.';
       }
+      if (source && app.docId === initialId) app.goToSource(source);
       ready = true;
     })();
     const beforeUnload = (e: BeforeUnloadEvent) => {

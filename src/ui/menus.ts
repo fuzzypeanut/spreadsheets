@@ -204,6 +204,7 @@ export function buildMenus(app: App): { label: string; items: () => MenuItem[] }
         sep,
         { label: 'Named ranges', action: () => (app.panel = 'names') },
         { label: 'Data validation', disabled: ro, action: () => (app.panel = 'validation') },
+        ...(app.services.shown ? [{ label: 'Shown in other applications', disabled: ro, action: () => (app.dialog = { kind: 'shown' as const }) }] : []),
         sep,
         {
           label: 'Remove duplicates', disabled: ro,

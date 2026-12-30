@@ -141,6 +141,19 @@ Copies are exported only in the native `.json` format (`application/json`), up t
 
 Pull requests use the platform revision in `compat/suite.json`. Weekly and manually dispatched CI test the same application against the newest platform `v*` tag's contracts and deployment fixtures (main until the first tag). The SDK and design system stay pinned. These checks do not authorize a release or change the suite manifest.
 
+## Content in other applications
+
+Spreadsheets provides the interface `fp.content.provider` 1.0.0 (platform [PRD 0101](https://github.com/fuzzypeanut/fuzzypeanut/blob/main/prds/Todo/0101-insert-content.md)): a member can insert cells or a chart into a document or a presentation, as a fixed copy or as an element that follows the workbook. The interface delivers a finished table or a PNG picture, never HTML. Hidden rows and columns are left out of a table. A chart shows the same data as in the workbook.
+
+The service does not calculate. The browser that chooses content stores the finished result with the workbook, up to 200 rows, 50 columns and 1 MiB, or 2 MiB for a picture. After every save, and when an owner or editor opens the workbook, the editor stores the results again that are older than the workbook. So
+
+- every read checks the member's present access to the workbook,
+- until an editor's browser has renewed a result, the owner and editors get it marked as outdated, and viewers and commenters get nothing, because old values can hold what was removed since,
+- `TODAY` and other values that change by themselves are as new as the last save or opening by an editor,
+- a range follows inserted and deleted rows and columns. When nobody can know where it is now, as after a restored version, a person chooses it again under **Data > Shown in other applications**, where an owner or editor can also end it.
+
+A viewer or commenter can insert only fixed copies. The service keeps at most 50 shared results and 16 MiB for each workbook, 10 private ones for each member and workbook for up to 30 days, and deletes them with the workbook.
+
 ## Access and earlier versions
 
 Viewers and commenters read only the present workbook. The version history, earlier versions, the content of earlier edits and the discussions of removed sheets are for the owner and editors, because they can hold content that was removed before the workbook was shared. A large workbook is read in parts of one revision, which the service keeps for that member for ten minutes.

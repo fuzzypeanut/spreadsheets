@@ -32,7 +32,7 @@ DECLARE
     -- Rows that name their organization, in an order that the foreign keys allow.
     purged CONSTANT text[] := ARRAY[
         'workbook_revision', 'workbook_grant', 'workbook_group_grant', 'workbook_star', 'workbook_edit',
-        'workbook_edit_archive', 'workbook_reply', 'workbook_thread', 'workbook_presence', 'workbook_reading',
+        'workbook_edit_archive', 'workbook_reply', 'workbook_thread', 'workbook_presence', 'workbook_reading', 'workbook_content',
         'workbook', 'workbook_mutation', 'workbook_upload_chunk', 'workbook_upload', 'office_import_chunk',
         'office_import', 'office_create', 'office_export', 'editor_settings', 'editor_setting_receipt',
         'editor_setting_audit'];

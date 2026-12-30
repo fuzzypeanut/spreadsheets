@@ -1,10 +1,13 @@
 import {Preferences} from './preferences';
 import {mount as mountComponent, unmount} from 'svelte';
 import App from './ui/App.svelte';
+import ContentPicker from './native/ContentPicker.svelte';
+import ContentSource from './native/ContentSource.svelte';
 import Library from './native/Library.svelte';
 import {draftsWritten} from './native/drafts';
 import {hostedServices,type Request} from './native/services';
 import type {ThemeChoice} from './services/types';
+import type {Source} from './model/shown';
 import './styles/tokens.css';
 
 interface Context {
@@ -13,12 +16,20 @@ interface Context {
   location:string;
   navigate(path:string):boolean;
   request:Request;
+  /** The Shell shows this application in a dialog, in which a member chooses content for another application. */
+  contentPicker?:{choose(choice:{reference:string;name:string;live:boolean}):void;cancel():void};
+  /** A member opens the source of content in another application. The reference is untrusted. */
+  contentSource?:{reference:string};
 }
 declare const sheetsStyles:string;
+
+/** What the next opened workbook shows first. It is only in memory, and only for that one opening. */
+let arriving:{book:string;source:Source|undefined}|undefined;
 
 export async function mount(target:HTMLElement,context:Context) {
   const document=target.ownerDocument;
   const root=document.createElement('div');
+  const {contentPicker,contentSource}=context;
   const route=/^\/workbook\/([a-f0-9-]{36})$/i.exec(context.location.split('?')[0]);
   root.className=route?'fp-sheets fp-sheets-editor':'fp-sheets';
   const stylesheet=new CSSStyleSheet();
@@ -53,8 +64,18 @@ export async function mount(target:HTMLElement,context:Context) {
   const navigate=(path:string)=>context.navigate(path);
   try {
     const base='/apps/'+encodeURIComponent(context.organization)+'/org.fuzzypeanut.spreadsheets';
-    const component=route
-      ? mountComponent(App,{target:root,props:{initialId:route[1],services:{
+    const place=context.location.split('?')[0];
+    const source=arriving?.book===route?.[1]?arriving?.source:undefined;
+    arriving=undefined;
+    const component=contentPicker && place==='/content-picker'
+      ? mountComponent(ContentPicker,{target:root,props:{request,choose:choice=>contentPicker.choose(choice)}})
+      : contentSource && place==='/content-source'
+      ? mountComponent(ContentSource,{target:root,props:{request,base,reference:contentSource.reference,found:(book,from)=>{
+        arriving={book,source:from};
+        navigate('/workbook/'+book);
+      }}})
+      : route
+      ? mountComponent(App,{target:root,props:{initialId:route[1],source,services:{
         ...hostedServices(request,context.user.actorId,context.organization,navigate),
         theme: {
           choice: () => choice,

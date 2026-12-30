@@ -48,7 +48,7 @@ struct Summary {
     preview: Value,
 }
 
-fn unique_header<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
+pub(super) fn unique_header<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
     let mut values = headers.get_all(name).iter();
     let value = values.next()?.to_str().ok()?;
     values.next().is_none().then_some(value)
@@ -253,6 +253,7 @@ pub(super) async fn workbooks(
     } else if action == "delete" {
         sqlx::query("UPDATE workbook SET deleted_at=now(),revision=$4 WHERE organization=$1 AND actor=$2 AND id=$3")
             .bind(org).bind(owner).bind(id).bind(revision).execute(&mut *tx).await?;
+        sqlx::query("DELETE FROM workbook_content WHERE organization=$1 AND workbook_id=$2").bind(org).bind(id).execute(&mut *tx).await?;
     } else {
         let before = current.as_ref().map(|row| (row.4,row.1));
         let restored = if action == "restore" {

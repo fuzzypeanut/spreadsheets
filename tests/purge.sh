@@ -47,6 +47,8 @@ INSERT INTO workbook_thread (organization, workbook_id, id, sheet, anchor, autho
 INSERT INTO workbook_reply (organization, workbook_id, thread_id, id, author, body) VALUES (:'org', :'item', :'part', gen_random_uuid(), :'actor', 'Test');
 INSERT INTO workbook_presence (organization, workbook_id, actor, selection, expires_at) VALUES (:'org', :'item', :'actor', '{}', now());
 INSERT INTO workbook_reading (organization, actor, workbook_id, revision, body) VALUES (:'org', :'actor', :'item', 1, 'body');
+INSERT INTO workbook_content (organization, workbook_id, id, actor, stored_by, shared, source, place_revision, revision, state, kind, name, alt, body, mark)
+    VALUES (:'org', :'item', :'part', :'actor', :'actor', true, '{}', 1, 1, 'ready', 'table', 'Test', '', '{}', '');
 INSERT INTO workbook_upload (organization, actor, id) VALUES (:'org', :'actor', :'part');
 INSERT INTO workbook_upload_chunk (organization, actor, upload_id, offset_bytes, body) VALUES (:'org', :'actor', :'part', 0, 'body');
 INSERT INTO workbook_mutation (organization, actor, request_id, workbook_id, request_hash, action, response, audit_id) VALUES (:'org', :'actor', gen_random_uuid(), :'item', 'digest', 'create', '{}', gen_random_uuid());
@@ -86,7 +88,7 @@ fill org-first 1
 rows >"$work/both"
 # The rows of the first organization reach every table that is purged, or the test would prove nothing about it.
 lists=$(sed -n '/purged CONSTANT/,/;/p' maintenance/purge.sql | grep -o "'[a-z_]*'" | tr -d "'")
-[[ $(wc -l <<<"$lists") -ge 21 ]] || fail "purge.sql lists only $(wc -l <<<"$lists") tables to purge"
+[[ $(wc -l <<<"$lists") -ge 22 ]] || fail "purge.sql lists only $(wc -l <<<"$lists") tables to purge"
 for table in $lists; do
     [[ $(grep -c "^INSERT INTO public.$table " "$work/both") -gt $(grep -c "^INSERT INTO public.$table " "$work/second" || true) ]] \
         || fail "the test puts no row of the first organization into $table; add one to fill"

@@ -23,6 +23,7 @@ mount(App, {
 | `SharingService` | `access(docId)` → `owner / editor / commenter / viewer`; members list. Viewers and commenters get a read-only editor. | `LocalSharing` — owner, or `?access=viewer`. |
 | `CommentsService` | Threaded cell comments: `list / add / reply / setResolved / remove`. | `workbookComments` — stored in the workbook (undoable, saved with it). |
 | `ImportExportService` | `importFile(File)` and `exportWorkbook(wb, format)` with a `FidelityReport`. | `files` — CSV/TSV/XLSX/JSON in the browser. |
+| `shown` | Optional, hosted only: told about every change and save, it keeps the results that other applications show as new as the workbook, and lists, renews and removes them. | None. |
 | `ThemeService` | Optional, hosted only: `choice / current / set / subscribe`. The choice is `system` (follow the workspace), `light` or `dark`. | None. The standalone editor keeps light or dark in the browser. |
 
 ## Operations (for collaboration and auditing)

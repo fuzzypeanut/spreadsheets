@@ -3,6 +3,7 @@
   import Modal from './Modal.svelte';
   import FindReplace from './FindReplace.svelte';
   import SortDialog from './SortDialog.svelte';
+  import ShownElsewhere from './ShownElsewhere.svelte';
   import { EXAMPLES } from '../examples/examples';
   import { FUNCTIONS } from '../engine/functions/registry';
   import type { DocumentInfo } from '../services/types';
@@ -64,6 +65,8 @@
     <FindReplace {app} replace={d.replace} />
   {:else if d.kind === 'sort'}
     <SortDialog {app} />
+  {:else if d.kind === 'shown'}
+    <ShownElsewhere {app} onclose={close} />
   {:else if d.kind === 'prompt'}
     <Modal title={d.title} onclose={close}>
       <label class="field">{d.label}<input data-testid="prompt-input" bind:value onkeydown={(e) => {

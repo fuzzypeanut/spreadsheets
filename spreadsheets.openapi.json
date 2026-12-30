@@ -2,6 +2,224 @@
   "openapi": "3.1.0",
   "info": {"title": "FuzzyPeanut Spreadsheets", "version": "1.0.0"},
   "paths": {
+    "/api/v1/plugins/org.fuzzypeanut.spreadsheets/workbooks/{id}/content": {
+      "parameters": [
+        {
+          "name": "id",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string",
+            "format": "uuid"
+          }
+        }
+      ],
+      "get": {
+        "summary": "List what other applications show of this workbook",
+        "responses": {
+          "200": {
+            "description": "Results without their content: shared ones for the owner and editors, private ones for the member who stored them"
+          },
+          "404": {
+            "description": "Workbook unavailable in the current scope"
+          }
+        }
+      },
+      "post": {
+        "summary": "Store a finished table or picture for a choice in the picker, and get its reference",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/RequestKey"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "shared",
+                  "source",
+                  "revision",
+                  "content"
+                ],
+                "properties": {
+                  "shared": {
+                    "type": "boolean"
+                  },
+                  "source": {
+                    "type": "object",
+                    "description": "A range {kind: range, sheet, r1, c1, r2, c2, headerRow, headerColumn} or a chart {kind: chart, sheet, chart}."
+                  },
+                  "revision": {
+                    "type": "integer",
+                    "minimum": 1
+                  },
+                  "content": {
+                    "type": "object",
+                    "description": "The finished table or PNG picture as in fp.content.provider 1.0.0, with kind, name, alt and mark. At most 200 rows, 50 columns and 1 MiB, or 2 MiB for a picture."
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "The reference"
+          },
+          "409": {
+            "description": "The workbook has another revision"
+          },
+          "413": {
+            "description": "Too many results or bytes"
+          },
+          "422": {
+            "description": "The content exceeds a limit"
+          }
+        }
+      },
+      "put": {
+        "summary": "Bring a result to the present workbook, choose its source again or remove it",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/RequestKey"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "id",
+                  "action"
+                ],
+                "properties": {
+                  "id": {
+                    "type": "string",
+                    "format": "uuid"
+                  },
+                  "action": {
+                    "enum": [
+                      "choose",
+                      "store",
+                      "same",
+                      "later",
+                      "large",
+                      "gone",
+                      "remove"
+                    ]
+                  },
+                  "from": {
+                    "type": "integer",
+                    "minimum": 1
+                  },
+                  "revision": {
+                    "type": "integer",
+                    "minimum": 1
+                  },
+                  "source": {
+                    "type": "object",
+                    "description": "A range {kind: range, sheet, r1, c1, r2, c2, headerRow, headerColumn} or a chart {kind: chart, sheet, chart}."
+                  },
+                  "content": {
+                    "type": "object",
+                    "description": "The finished table or PNG picture as in fp.content.provider 1.0.0, with kind, name, alt and mark. At most 200 rows, 50 columns and 1 MiB, or 2 MiB for a picture."
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Stored, or removed"
+          },
+          "404": {
+            "description": "The result is not available to this member"
+          },
+          "409": {
+            "description": "Another editor changed the result first"
+          },
+          "413": {
+            "description": "Too many bytes"
+          },
+          "422": {
+            "description": "The content exceeds a limit"
+          }
+        }
+      }
+    },
+    "/api/v1/plugins/org.fuzzypeanut.spreadsheets/source": {
+      "post": {
+        "summary": "Find the workbook and the place of a reference, for a member who may read the workbook",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "reference"
+                ],
+                "properties": {
+                  "reference": {
+                    "type": "string",
+                    "maxLength": 512
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "workbook, source, and current: whether the place is right for the present revision"
+          },
+          "404": {
+            "description": "The source is not available"
+          }
+        }
+      }
+    },
+    "/api/v1/plugins/org.fuzzypeanut.spreadsheets/read": {
+      "post": {
+        "summary": "The interface fp.content.provider 1.0.0, see its contract",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "reference"
+                ],
+                "properties": {
+                  "reference": {
+                    "type": "string",
+                    "maxLength": 512
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "A table or a picture"
+          },
+          "404": {
+            "description": "The source is not available"
+          },
+          "409": {
+            "description": "Only older values exist, and this member may not read them"
+          }
+        }
+      }
+    },
     "/api/v1/plugins/org.fuzzypeanut.spreadsheets/settings/personal": {
       "get": {
         "operationId": "readPersonalSettings",

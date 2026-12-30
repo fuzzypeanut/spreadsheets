@@ -4,7 +4,8 @@ import { files } from '../io/files';
 import { workbookComments } from '../services/local';
 import {transient,watched} from './availability';
 import {LocalDraftJournal} from './drafts';
-import {cellOnly,cellOps,disjoint,emptyDelta,withCells,workbookDelta,type WorkbookDelta} from './delta';
+import {cellOnly,cellOps,disjoint,emptyDelta,headers,withCells,workbookDelta,type WorkbookDelta} from './delta';
+import {ShownContent} from './shown';
 
 export type Request = <T>(path: string, init?: RequestInit) => Promise<T>;
 export interface Summary { id: string; title: string; revision: number; updatedAt: string; role: AccessLevel; starred: boolean; preview: string[][] }
@@ -33,7 +34,7 @@ function readable(saved:Saved):Saved {
   return saved;
 }
 
-async function loadWorkbook(request:Request,path:string):Promise<Saved> {
+export async function loadWorkbook(request:Request,path:string):Promise<Saved> {
   try { return readable(await request<Saved>(path)); }
   catch(error) {
     if ((error as {status?:number})?.status!==413) throw error;
@@ -129,6 +130,7 @@ export function hostedServices(request: Request, actor: string, organization:str
   const roles = new Map<string,AccessLevel>();
   const savedWorkbooks = new Map<string,WorkbookJSON>();
   const open = new Map<string,CollaborationHandlers>();
+  const shown = new Map<string,ShownContent>();
   /** Saves without a known result. Without a delta, the whole workbook is sent. The same key applies one at most once. */
   interface Operation {key:string;revision:number;delta?:WorkbookDelta;content:WorkbookJSON}
   const pending = new Map<string,Operation>();
@@ -179,6 +181,7 @@ export function hostedServices(request: Request, actor: string, organization:str
         if (!accept(workbookDelta(base,fresh.content),base)) return false;
         revisions.set(id,fresh.revision);
         savedWorkbooks.set(id,fresh.content);
+        shown.get(id)?.gap(fresh.revision);
         continue;
       }
       let current=base;
@@ -190,7 +193,7 @@ export function hostedServices(request: Request, actor: string, organization:str
       }
     }
   };
-  const save = async (id:string,doc:WorkbookJSON,budget={requests:CATCH_UP_REQUESTS}):Promise<void> => {
+  const save = async (id:string,doc:WorkbookJSON,budget:{requests:number;repeated?:boolean}={requests:CATCH_UP_REQUESTS}):Promise<void> => {
     const previous=savedWorkbooks.get(id);
     const revision=revisions.get(id);
     if (!previous || revision===undefined) throw new Error('Open the workbook before saving.');
@@ -201,10 +204,13 @@ export function hostedServices(request: Request, actor: string, organization:str
         // A refused edit was never saved: its cells are still part of doc.
         if ((error as {status?:number})?.status!==412) throw error;
       }
-      return save(id,doc,budget);
+      return save(id,doc,{...budget,repeated:true});
     }
     const delta=workbookDelta(previous,doc);
     if (emptyDelta(delta)) return;
+    // Rows that are inserted and deleted in one save can look like a change of cells only. Others must see that cells moved.
+    if (budget.repeated) shown.get(id)?.unsure();
+    if (shown.get(id)?.moving) delta.sheets??=headers(doc);
     if (delta.cells.reduce((count,sheet)=>count+sheet.entries.length,0)>50_000 ||
         new Blob([JSON.stringify(delta)]).size>2*1024*1024) {
       await snapshot(id,doc);
@@ -288,6 +294,7 @@ export function hostedServices(request: Request, actor: string, organization:str
               handlers.onSnapshot?.(fresh.content);
               savedWorkbooks.set(id,fresh.content);
               revisions.set(id,fresh.revision);
+              shown.get(id)?.reset(fresh.revision);
             } else {
               let current=savedWorkbooks.get(id);
               if (!current) return;
@@ -341,6 +348,8 @@ export function hostedServices(request: Request, actor: string, organization:str
         revisions.set(id,saved.revision);
         savedWorkbooks.set(id,saved.content);
         pending.delete(id);
+        // The editor replaces its workbook first.
+        setTimeout(()=>{shown.get(id)?.reset(saved.revision);void shown.get(id)?.renew();});
         return saved.content;
       },
       async get(id,version) { return (await loadWorkbook(request,path(id)+'&version='+encodeURIComponent(version))).content; },
@@ -358,6 +367,24 @@ export function hostedServices(request: Request, actor: string, organization:str
       async setMember(id,principal,role) {
         await change(request,path(id)+'&operation=sharing','PUT',{recipient:principal,role:role??'revoked'});
       },
+    },
+    shown(id,settled) {
+      const content=new ShownContent(request,id,()=>{
+        const wb=settled(),revision=revisions.get(id);
+        return wb && revision!==undefined ? {wb,revision} : undefined;
+      },revisions.get(id));
+      shown.set(id,content);
+      return {
+        changed:event=>content.changed(event),
+        saving:()=>content.saving(),
+        saved:()=>content.saved(revisions.get(id)!),
+        reset:()=>content.reset(),
+        renew:()=>content.renew(),
+        list:()=>content.list(),
+        choose:(result,source)=>content.choose(result,source),
+        remove:result=>content.remove(result),
+        close:()=>{content.close();if (shown.get(id)===content) shown.delete(id);},
+      };
     },
     localDraft(id,onError) {
       const journal=new LocalDraftJournal(request,organization,actor,id,onError);

@@ -22,7 +22,7 @@ export function sameContent(left:unknown,right:unknown):boolean {
   return keys.length===Object.keys(b).length && keys.every(key=>Object.hasOwn(b,key) && sameContent(a[key],b[key]));
 }
 
-function headers(workbook:WorkbookJSON) {
+export function headers(workbook:WorkbookJSON) {
   return workbook.sheets.map(({id,name,meta})=>({id,name,meta}));
 }
 

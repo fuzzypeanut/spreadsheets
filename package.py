@@ -52,7 +52,9 @@ manifest = {
     "platform": ">=1.0.0 <2.0.0", "sdks": {"rust": ">=0.1.0 <0.2.0", "typescript": ">=0.1.0 <0.2.0"},
     "dependencies": [{"id":"org.fuzzypeanut.files","range":">=1.0.0-dev.16 <2.0.0","optional":False}],
     "capabilities": {"provided": [{"id":plugin+".resources","version":"1.0.0","route":"personal",
-        "contract":{"path":"/office-resources.openapi.json","digest":stage(Path(__file__).with_name("office-resources.openapi.json"))}}], "consumed": []},
+        "contract":{"path":"/office-resources.openapi.json","digest":stage(Path(__file__).with_name("office-resources.openapi.json"))}},
+        {"id":plugin+".content","version":"1.0.0","interface":"fp.content.provider","route":"personal",
+        "contract":{"path":"/fp.content.provider-1.0.0.openapi.json","digest":stage(Path(__file__).with_name("fp.content.provider-1.0.0.openapi.json"))}}], "consumed": []},
     "settings": [
         {
             "id": "org.fuzzypeanut.spreadsheets.theme",
@@ -82,7 +84,7 @@ manifest = {
                     "requests": [{"id":action,"optional":False}]},
     "services": [{"id":"api","image":{"repository":repository,"digest":digest},"port":8080,
                   "health":{"liveness":health,"readiness":health},"resources":{"cpuMillis":500,"memoryMiB":384},
-                  "storage":{"database":True},"audit":True,"migration":{"targetRevision":"0014","mode":"expand"}}],
+                  "storage":{"database":True},"audit":True,"migration":{"targetRevision":"0015","mode":"expand"}}],
     "registrations": {"navigation":{"version":"1.0.0","parent":"org.fuzzypeanut.files"},
                       "contributions":[{"id":"open-editor","point":"org.fuzzypeanut.files.office-editors",
                                         "version":"1.0.0","handler":"open-editor","label":"Open in Spreadsheets",

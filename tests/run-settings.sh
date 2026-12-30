@@ -58,6 +58,15 @@ for role in viewer commenter; do
         WHERE title='Shared' ON CONFLICT (organization, workbook_id, recipient) DO UPDATE SET role=excluded.role" | database >/dev/null
     script=content fixture readers "$role"
 done
+script=shown fixture owner
+for role in viewer commenter editor; do
+    echo "INSERT INTO workbook_grant SELECT organization, workbook_id, '46de3c9a-04d8-41ce-a54e-dde67e4dcbac', '$role' FROM workbook_content
+        WHERE shared LIMIT 1 ON CONFLICT (organization, workbook_id, recipient) DO UPDATE SET role=excluded.role" | database >/dev/null
+    script=shown fixture reader "$role"
+done
+echo "DELETE FROM workbook_grant WHERE workbook_id IN (SELECT workbook_id FROM workbook_content)" | database >/dev/null
+script=shown fixture withdrawn
+script=shown fixture places
 # Locks the table until $1 requests wait for it, and for $2 more seconds. It returns when the lock is there.
 hold() {
     database <<SQL &
@@ -239,8 +248,8 @@ fixture two-organizations after
 
 # Validate only the synthetic settings transcript. Keep service keys out of this container.
 docker run --rm -i -v "$tests/manifest-requirements.lock:/requirements.lock:ro" \
-    -v "$PWD/contracts/settings/v1.openapi.json:/settings.json:ro" \
-    -v "$root/client/settings.jsonl:/responses:ro" "$python" sh -se <<'CHECK'
+    -v "$PWD/contracts/settings/v1.openapi.json:/settings.json:ro" -v "$tests/../fp.content.provider-1.0.0.openapi.json:/content.json:ro" \
+    -v "$root/client/settings.jsonl:/responses:ro" -v "$root/client/shown.jsonl:/shown:ro" "$python" sh -se <<'CHECK'
 pip install -q --disable-pip-version-check --no-cache-dir --require-hashes -r /requirements.lock
 python - <<'PYTEST'
 import json
@@ -255,5 +264,11 @@ for line in Path('/responses').read_text().splitlines():
     seen.add(schema)
 assert seen == {"Snapshot", "Write", "Effective", "Diagnosis", "Conflict"}, seen
 print("PASS live settings exchanges conform to the platform settings v1 contract")
+contract = json.loads(Path('/content.json').read_text())
+shown = [json.loads(line) for line in Path('/shown').read_text().splitlines()]
+for instance in shown:
+    Draft202012Validator({**contract, "$ref": "#/components/schemas/Content"}, format_checker=Draft202012Validator.FORMAT_CHECKER).validate(instance)
+assert {instance["kind"] for instance in shown} == {"table", "picture"}
+print("PASS the shown content conforms to fp.content.provider 1.0")
 PYTEST
 CHECK

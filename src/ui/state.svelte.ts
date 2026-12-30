@@ -1,3 +1,4 @@
+import type { Source } from '../model/shown';
 import {sameContent} from '../native/delta';
 // Application controller: owns the workbook, selection, editing state and all
 // user-facing actions. Svelte components read its reactive fields and call its methods.
@@ -16,7 +17,7 @@ import { parseRangeRef, validName, rangeText } from '../model/a1';
 import { measureCell, measureWrappedHeight } from '../render/renderer';
 import { chartPicture } from '../render/chartPicture';
 import type { Selection } from '../render/renderer';
-import type { Services, FidelityReport, Revision, Presence, CollabSession, AccessLevel, ThemeChoice } from '../services/types';
+import type { Services, FidelityReport, Revision, Presence, CollabSession, AccessLevel, ShownElsewhere, ThemeChoice } from '../services/types';
 import { EXAMPLES } from '../examples/examples';
 
 export type PanelKind = null | 'cf' | 'validation' | 'chart' | 'comments' | 'history' | 'names';
@@ -25,6 +26,7 @@ export type DialogState =
   | null
   | { kind: 'find'; replace: boolean }
   | { kind: 'sort' }
+  | { kind: 'shown' }
   | { kind: 'open' }
   | { kind: 'examples' }
   | { kind: 'import'; file: File }
@@ -104,6 +106,8 @@ export class App {
   /** Set by the grid: moves keyboard focus back to the sheet. */
   focusGrid: () => void = () => {};
   services: Services;
+  private renewing: Promise<void> | undefined;
+  private shown: ReturnType<NonNullable<Services['shown']>> | undefined;
   private localDraft: ReturnType<NonNullable<Services['localDraft']>> | undefined;
   recoveredDraft=$state.raw<{revision:number;content:WorkbookJSON;discard():Promise<void>}>();
   draftNotice=$state('');
@@ -145,6 +149,7 @@ export class App {
     this.unsub = wb.onChange((e: ChangeEvent) => {
       this.version++;
       if (e.local && e.ops.length) {
+        this.shown?.changed(e);
         this.collab?.send(e.ops);
         this.scheduleSave();
       }
@@ -210,6 +215,8 @@ export class App {
     const wb = doc ? Workbook.fromJSON(doc) : Workbook.blank();
     this.docId = id;
     this.collab?.leave();
+    this.shown?.close();
+    this.shown = undefined;
     this.access = access;
     this.setWorkbook(wb);
     if (!stored) await this.services.persistence.save(id, wb.toJSON());
@@ -265,6 +272,27 @@ export class App {
     if (!this.readOnly) this.startDraft(id);
     this.sessionRevision = false;
     if (!this.services.native) setDocHash(id);
+    this.shown = this.services.shown?.(id, () => (this.docId === id && this.saving === 'saved' && !this.readOnly ? this.wb : undefined));
+    // Somebody may have closed the workbook before their last change reached the other applications.
+    void this.shown?.renew();
+  }
+
+  /** Cells and charts of this workbook that other applications show. */
+  shownElsewhere() { return this.shown?.list() ?? Promise.resolve([]); }
+  /** Other applications show the selected cells from now on. */
+  showSelection({ id, source: before }: ShownElsewhere) {
+    if (before.kind !== 'range') return Promise.resolve('changed' as const);
+    const source: Source = { ...before, sheet: this.sheetId, ...$state.snapshot(this.primary) };
+    return this.shown?.choose(id, source) ?? Promise.resolve('changed' as const);
+  }
+  stopShowing(id: string) { return this.shown?.remove(id) ?? Promise.resolve(); }
+
+  /** Goes to the place from which another application shows content. */
+  goToSource(source: Source) {
+    if (!this.wb.hasSheet(source.sheet)) return;
+    this.switchSheet(source.sheet);
+    if (source.kind === 'range') this.selectRect(source);
+    else if (this.sheet.meta.charts.some(({ id }) => id === source.chart)) this.selectedChart = source.chart;
   }
 
   private startDraft(id:string) {
@@ -279,6 +307,7 @@ export class App {
   setWorkbook(wb: Workbook) {
     this.editor = null;
     this.wb = wb;
+    this.shown?.reset();
     this.attach(wb);
     this.sheetId = wb.sheets[0].id;
     this.sel = structuredClone(ORIGIN);
@@ -333,7 +362,10 @@ export class App {
         const generation = this.editGeneration;
         this.saving = 'saving';
         const json = this.wb.toJSON();
+        const shown = this.shown;
+        shown?.saving();
         await this.services.persistence.save(docId, json);
+        shown?.saved();
         if (!this.services.native && !this.sessionRevision) {
           this.sessionRevision = true;
           await this.services.revisions.create(docId, json, 'Edited', this.userName);
@@ -343,6 +375,7 @@ export class App {
       this.saving = 'saved';
       this.retryDelay = RETRY_MS;
       this.localDraft?.confirmed();
+      this.renewing = this.shown?.renew();
       if (!this.services.native) setTitle(this.wb.title);
     } catch (error) {
       this.saving = 'error';
@@ -361,6 +394,8 @@ export class App {
     if (!this.services.returnToLibrary) return;
     if (this.editor) this.commitEdit('none');
     await this.flushSave();
+    // What other applications show follows the save. It must not hold the member back for long.
+    await Promise.race([this.renewing, new Promise((resolve) => setTimeout(resolve, 3000))]);
     if (this.saving === 'saved') this.services.returnToLibrary();
   }
 
@@ -412,6 +447,7 @@ export class App {
   }
 
   dispose() {
+    this.shown?.close();
     // Text in an open cell editor reaches the local draft here. Autosave no longer runs.
     if (this.editor) this.commitEdit('none');
     this.localDraft?.close();
@@ -423,7 +459,9 @@ export class App {
 
   async saveRevision(label: string): Promise<Revision> {
     await this.flushSave();
-    return this.services.revisions.create(this.docId, this.wb.toJSON(), label || 'Named version', this.userName);
+    const revision = await this.services.revisions.create(this.docId, this.wb.toJSON(), label || 'Named version', this.userName);
+    void this.shown?.renew();
+    return revision;
   }
 
   async restoreRevision(rev: Revision) {

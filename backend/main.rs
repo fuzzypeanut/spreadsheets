@@ -3,6 +3,7 @@ mod audit;
 mod book;
 mod books;
 mod comments;
+mod content;
 mod edits;
 mod live;
 mod imports;
@@ -248,6 +249,10 @@ async fn main() -> Result<()> {
         .route("/api/v1/plugins/org.fuzzypeanut.spreadsheets/workbooks/{id}/recipients",
             axum::routing::post(sharing::search).layer(DefaultBodyLimit::max(4096)))
         .route(PATH, any(books::workbooks))
+        .route("/api/v1/plugins/org.fuzzypeanut.spreadsheets/workbooks/{id}/content",
+            axum::routing::get(content::list).post(content::add).put(content::change).layer(DefaultBodyLimit::max(content::MAX_BODY)))
+        .route("/api/v1/plugins/org.fuzzypeanut.spreadsheets/source", axum::routing::post(content::source).layer(DefaultBodyLimit::max(4096)))
+        .route("/api/v1/plugins/org.fuzzypeanut.spreadsheets/read", axum::routing::post(content::read).layer(DefaultBodyLimit::max(4096)))
         .route("/api/v1/plugins/org.fuzzypeanut.spreadsheets/settings/{level}", axum::routing::get(settings::get).put(settings::put).layer(DefaultBodyLimit::max(16384)))
         .route("/api/v1/plugins/org.fuzzypeanut.spreadsheets/settings/diagnosis/{member}", axum::routing::get(settings::diagnose).layer(DefaultBodyLimit::max(1024)))
         .route("/health", axum::routing::get(health))

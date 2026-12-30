@@ -1,8 +1,17 @@
 // Integration boundaries. FuzzyPeanut supplies production implementations of
 // these interfaces; this app ships replaceable local adapters for development.
 import type { Op, WorkbookJSON, CommentThread } from '../model/types';
-import type { Workbook } from '../model/workbook';
+import type { ChangeEvent, Workbook } from '../model/workbook';
 import type { Rect } from '../engine/types';
+import type { Source } from '../model/shown';
+
+/** Cells or a chart of a workbook that other applications show. */
+export interface ShownElsewhere {
+  id: string;
+  source: Source;
+  /** Unsure: rows or columns may have moved in a way that the range could not follow. A person has to choose it again. */
+  state: 'ready' | 'large' | 'gone' | 'unsure';
+}
 
 export interface User {
   id: string;
@@ -169,6 +178,24 @@ export interface Services {
     close():void;
     recovery():Promise<(WorkbookDraft & {discard():Promise<void>}) | undefined>;
     revision():number|undefined;
+  };
+  /**
+   * Keeps what other applications show of the workbook as new as the workbook. `settled` answers with the open workbook
+   * while it is exactly the saved one and this member may edit it.
+   */
+  shown?(id:string,settled:()=>Workbook|undefined):{
+    changed(event:ChangeEvent):void;
+    /** Around a save: what changed before `saving` is stored when `saved` is called. */
+    saving():void;
+    saved():void;
+    /** The workbook was replaced by another content. */
+    reset():void;
+    /** Ends when everything is stored, or cannot be stored now. */
+    renew():Promise<void>;
+    close():void;
+    list():Promise<ShownElsewhere[]>;
+    choose(id:string,source:Source):Promise<'stored'|'changed'|'later'|'large'>;
+    remove(id:string):Promise<void>;
   };
   createWorkbook?(doc: WorkbookJSON): Promise<void>;
   navigateWorkbook?(id: string): boolean;

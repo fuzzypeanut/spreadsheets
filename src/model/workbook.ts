@@ -16,6 +16,8 @@ export interface Txn {
 export interface ChangeEvent {
   ops: Op[];
   local: boolean;
+  /** From undo or redo. */
+  replayed?: boolean;
   stats?: RecalcStats;
 }
 
@@ -177,7 +179,7 @@ export class Workbook implements EngineSource {
   undo(): Txn | null {
     const t = this.undoStack.pop();
     if (!t) return null;
-    const inv = this.applyRaw(t.inverse, true);
+    const inv = this.applyRaw(t.inverse, true, true);
     const redo = { label: t.label, inverse: inv, ui: t.ui };
     this.redoStack.push(redo);
     return t;
@@ -186,12 +188,12 @@ export class Workbook implements EngineSource {
   redo(): Txn | null {
     const t = this.redoStack.pop();
     if (!t) return null;
-    const inv = this.applyRaw(t.inverse, true);
+    const inv = this.applyRaw(t.inverse, true, true);
     this.undoStack.push({ label: t.label, inverse: inv, ui: t.ui });
     return t;
   }
 
-  private applyRaw(ops: Op[], local: boolean): Op[] {
+  private applyRaw(ops: Op[], local: boolean, replayed = false): Op[] {
     const invGroups: Op[][] = [];
     const changedCells: { sheetId: string; row: number; col: number }[] = [];
     let rebuild = false;
@@ -205,7 +207,7 @@ export class Workbook implements EngineSource {
     else if (changedCells.length) stats = this.engine.update(changedCells);
     if (stats) this.lastStats = stats;
     this.refreshFilters();
-    this.emit({ ops, local, stats });
+    this.emit({ ops, local, stats, ...(replayed ? { replayed } : {}) });
     const inverse: Op[] = [];
     for (let i = invGroups.length - 1; i >= 0; i--) for (const op of invGroups[i]) inverse.push(op);
     return inverse;

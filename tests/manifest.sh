@@ -55,6 +55,11 @@ assert asset["digest"] == "sha256:" + hashlib.sha256(Path("/dist/main.js").read_
 contract = Path("/contracts/capabilities/office-resources.openapi.json").read_bytes()
 assert contract == Path("/app/office-resources.openapi.json").read_bytes()
 assert manifest["capabilities"]["provided"][0]["contract"]["digest"] == "sha256:" + hashlib.sha256(contract).hexdigest()
+[shown] = [one for one in manifest["capabilities"]["provided"] if one.get("interface")]
+content = Path("/contracts/services/fp.content.provider-1.0.0.openapi.json").read_bytes()
+assert content == Path("/app/fp.content.provider-1.0.0.openapi.json").read_bytes()
+assert (shown["interface"], shown["version"], shown["route"]) == ("fp.content.provider", "1.0.0", "personal")
+assert shown["contract"]["digest"] == "sha256:" + hashlib.sha256(content).hexdigest()
 assert manifest["services"][0]["migration"]["targetRevision"] == max(p.name.split("_")[0] for p in Path("/app/migrations").glob("*.sql"))
 print("PASS signed spreadsheets manifest, native module, Office contract and migration target")
 PYTEST

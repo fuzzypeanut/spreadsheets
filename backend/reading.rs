@@ -92,6 +92,7 @@ pub(super) async fn expire(db: PgPool) {
     loop {
         // A failure is repaired by the next round. Expired rows are never read.
         let _ = sqlx::query("DELETE FROM workbook_reading WHERE expires_at<=now()").execute(&db).await;
+        let _ = sqlx::query("DELETE FROM workbook_content WHERE expires_at<=now()").execute(&db).await;
         // A new upload removes those of the same member at once. Others would stay for good.
         let _ = sqlx::query("DELETE FROM workbook_upload WHERE updated_at<now()-interval '1 day'").execute(&db).await;
         tokio::time::sleep(std::time::Duration::from_secs(300)).await;
