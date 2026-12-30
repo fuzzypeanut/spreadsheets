@@ -312,13 +312,19 @@ export function parseHTMLTable(html: string): { text: string; style?: CellStyle 
       const el = td as HTMLElement;
       const st: CellStyle = {};
       const css = el.style;
+      // Under the policy of the workspace, Chromium leaves the style of parsed markup empty. A script may set it.
+      if (!css.length && el.hasAttribute('style')) css.cssText = el.getAttribute('style')!;
       const fw = css.fontWeight || (el.querySelector('b,strong') ? 'bold' : '');
       if (fw === 'bold' || Number(fw) >= 600 || td.tagName === 'TH') st.bold = true;
       if (css.fontStyle === 'italic' || el.querySelector('i,em')) st.italic = true;
       if (css.textDecoration.includes('underline')) st.underline = true;
       if (css.textDecoration.includes('line-through')) st.strike = true;
-      if (css.color) st.color = cssColorToHex(css.color);
-      if (css.backgroundColor && !/transparent|rgba\(0, 0, 0, 0\)/.test(css.backgroundColor)) st.fill = cssColorToHex(css.backgroundColor);
+      const color = css.color && cssColorToHex(css.color);
+      if (color) st.color = color;
+      if (css.backgroundColor && !/transparent|rgba\(0, 0, 0, 0\)/.test(css.backgroundColor)) {
+        const fill = cssColorToHex(css.backgroundColor);
+        if (fill) st.fill = fill;
+      }
       if (['left', 'center', 'right'].includes(css.textAlign)) st.halign = css.textAlign as CellStyle['halign'];
       const text = (el.innerText ?? el.textContent ?? '').replace(/ /g, ' ');
       const br = el.innerHTML.includes('<br') ? el.innerHTML.replace(/<br\s*\/?>/gi, '\n').replace(/<[^>]+>/g, '') : null;
@@ -339,9 +345,20 @@ function decodeEntities(s: string): string {
   return t.value;
 }
 
-export function cssColorToHex(c: string): string {
+/** The color as #rrggbb. Undefined for one that has no such form. Firefox gives the names of colors as they were written. */
+export function cssColorToHex(c: string): string | undefined {
   const m = /rgba?\((\d+),\s*(\d+),\s*(\d+)/.exec(c);
-  if (!m) return c;
+  if (!m) {
+    const context = document.createElement('canvas').getContext('2d');
+    if (!context) return;
+    // A canvas ignores what is not a color, and keeps the one before.
+    const [one, two] = ['#000000', '#ffffff'].map((before) => {
+      context.fillStyle = before;
+      context.fillStyle = c;
+      return String(context.fillStyle);
+    });
+    return one === two && /^#[\da-f]{6}$/.test(one) ? one : undefined;
+  }
   return '#' + [m[1], m[2], m[3]].map((x) => Number(x).toString(16).padStart(2, '0')).join('');
 }
 

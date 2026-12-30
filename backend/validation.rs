@@ -236,3 +236,41 @@ pub(super) fn names(text: &RawValue, sheets: &HashSet<&str>) -> Result<(),Fault>
     let Names(names) = read(text)?;
     if names.iter().all(|name| sheets.contains(name.sheet_id.as_str())) { Ok(()) } else { Err(INVALID) }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The editor has the same limits in src/model/limits.ts, and its tests read the same file.
+    #[test]
+    fn texts_shared_with_the_editor() {
+        let examples: Vec<serde_json::Value> = serde_json::from_str(include_str!("stored-text.json")).unwrap();
+        assert!(!examples.is_empty());
+        for example in examples {
+            let count = example["repeat"].as_u64().unwrap_or(0) as usize;
+            let text = |key: &str| example[key].as_str().map(|text| text.to_owned() + &"é".repeat(count));
+            let raw = |value: serde_json::Value| RawValue::from_string(value.to_string()).unwrap();
+            let stored = if let Some(title) = text("title") {
+                books::title(Some(&title)).is_ok()
+            } else if let Some(name) = text("sheet") {
+                sheet_name(&name)
+            } else if example["dims"].is_object() || example["merges"].is_u64() {
+                let or = |key: &str, other| if example[key].is_null() { other } else { example[key].clone() };
+                let merges = vec![json!({}); example["merges"].as_u64().unwrap_or(0) as usize];
+                meta(&raw(json!({"merges":merges,"condFormats":[],"validations":[],"charts":[],"comments":[],"rowSizes":[],
+                    "colSizes":[],"hiddenRows":[],"hiddenCols":[],"gridlines":true,"dims":or("dims",json!({"rows":9,"cols":9})),
+                    "frozen":or("frozen",json!({"rows":0,"cols":0}))}))).is_ok()
+            } else if example["scale"].is_object() || example["colors"].is_array() {
+                let key = if example["colors"].is_array() { "colors" } else { "scale" };
+                values(json!({"rule":{key:example[key]}}).to_string().as_bytes()).is_ok()
+            } else {
+                let content = raw(match example["style"].as_str() {
+                    Some(style) => json!({"s":{style:text("text")}}),
+                    None => json!({example["key"].as_str().unwrap():text("text")}),
+                });
+                values(content.get().as_bytes()).is_ok() && cell(&content).is_ok()
+            };
+            assert_eq!(stored, example["stored"], "{example}");
+        }
+    }
+}

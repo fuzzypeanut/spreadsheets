@@ -6,13 +6,15 @@ import {chromium} from 'playwright-core';
 const legacy = ["fp-sheets:theme", "dark"], choice = "dark";
 const key = 'org.fuzzypeanut.spreadsheets.theme';
 const snapshot = {revision:0, values:{}};
+// SHELL_CSP of components/gateway/src/browser.rs in the platform. In Chromium it empties the style attributes of parsed HTML.
+const policy = "default-src 'self'; media-src 'self' blob:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'";
 const browser = await chromium.launch({executablePath:process.env.PLAYWRIGHT_CHROMIUM, args:['--no-sandbox']});
 async function open() {
   const context = await browser.newContext();
   const page = await context.newPage();
   await page.route('https://fixture.test/**', route => route.request().url().endsWith('main.js')
     ? route.fulfill({path:'/dist/main.js',contentType:'text/javascript'})
-    : route.fulfill({contentType:'text/html',body:'<main></main>'}));
+    : route.fulfill({contentType:'text/html',body:'<main></main>',headers:{'Content-Security-Policy':policy}}));
   await page.exposeFunction('settings', (path, body) => {
     if (path === '/settings/effective') {
       return {values:Object.fromEntries(Object.entries(snapshot.values).map(([k,value]) => [k,{value,source:'personal'}]))};
@@ -311,6 +313,87 @@ async function unavailable() {
   assert.equal(await page.getByRole('button', {name:'Try again'}).count(), 0);
   console.log('PASS a workbook that does not load says so and can be tried again at once');
 }
+// A text that the service refuses is not entered, and stays in the cell editor. Delete removes the content of a chosen cell, not a chart.
+async function limits() {
+  const page = await open();
+  await page.setViewportSize({width:1280, height:800});
+  await page.evaluate(async () => {
+    const meta = {merges:[], condFormats:[], validations:[], comments:[], rowSizes:[], colSizes:[], hiddenRows:[], hiddenCols:[], gridlines:true,
+      charts:[{id:'chart', type:'column', range:'A1:B2', title:'', headers:true, labels:true, legend:'bottom', x:400, y:150, w:300, h:200}],
+      dims:{rows:100, cols:10}, frozen:{rows:0, cols:0}};
+    const content = {format:'fuzzypeanut-sheets', version:1, title:'Limits', names:[], sheets:[{id:'sheet', name:'First', meta, cells:[[0, 1, {v:'Sum'}], [1, 0, {v:'Tea'}], [1, 1, {v:3}]]}]};
+    const {mount} = await import('/main.js');
+    await mount(document.querySelector('main'), {
+      organization:'example', location:'/workbook/' + crypto.randomUUID(), user:{actorId:'one'}, navigate:()=>true,
+      async request(path, options) {
+        if (options?.body) (window.sent ??= []).push(options.body);
+        if (path.includes('operation=draft-key')) return {key:'A'.repeat(43)};
+        if (path.startsWith('/workbooks?')) return {id:'book', revision:1, title:'Limits', content, role:'owner', starred:false, preview:[], updatedAt:'2026-01-01T00:00:00Z', items:[], entries:[], peers:[], edits:[]};
+        return {items:[], entries:[], values:{}};
+      },
+    });
+  });
+  const canvas = page.getByTestId('grid-canvas');
+  await canvas.waitFor();
+  const name = page.getByRole('textbox', {name:'Name box'}), bar = page.getByRole('textbox', {name:'Formula bar'});
+  const go = async cell => { await name.fill(cell); await name.press('Enter'); };
+  const refused = async pattern => {
+    const dialog = page.getByRole('dialog', {name:'Not changed'});
+    await dialog.getByText(pattern).waitFor({timeout:5000});
+    await dialog.getByRole('button', {name:'OK'}).click();
+    await dialog.waitFor({state:'detached'});
+  };
+  await go('A5');
+  const formula = '=1' + '+1'.repeat(2100);
+  await page.keyboard.insertText(formula);
+  await page.keyboard.press('Enter');
+  await refused(/at most 4,096 bytes/);
+  assert.equal(await bar.inputValue(), formula);
+  await page.keyboard.press('Escape');
+  const paste = (text, html = '') => page.evaluate(([text, html]) => {
+    let target = document.activeElement;
+    while (target.shadowRoot?.activeElement) target = target.shadowRoot.activeElement;
+    const data = new DataTransfer();
+    data.setData('text/plain', text);
+    if (html) data.setData('text/html', html);
+    target.dispatchEvent(new ClipboardEvent('paste', {clipboardData:data, bubbles:true, cancelable:true, composed:true}));
+  }, [text, html]);
+  await go('A6');
+  await paste('x'.repeat(33_000));
+  await refused(/at most 32,768 bytes, and this text has 33,000/);
+  assert.equal(await bar.inputValue(), '');
+  await paste('a\0b');
+  assert.equal(await bar.inputValue(), 'ab');
+  // Cells from another workbook or a page keep their colors under the policy. Firefox gives the names of colors.
+  await go('A7');
+  await page.evaluate(() => { window.sent = []; });
+  await paste('one\ttwo', '<table><tr><td style="color:red;background:var(--x)">one</td><td style="color:oklch(0.5 0.2 200);background-color:Yellow">two</td></tr></table>');
+  await page.waitForFunction(() => window.sent.some(body => body.includes('two')), undefined, {timeout:10_000});
+  assert.deepEqual((await page.evaluate(() => window.sent.join())).match(/"(?:color|fill)":"[^"]*"/g), ['"color":"#ff0000"', '"fill":"#ffff00"']);
+  // The service refuses an empty color, which a new rule had for the middle of its color scale.
+  await page.evaluate(() => { window.sent = []; });
+  await page.getByRole('menuitem', {name:'Format'}).or(page.getByRole('button', {name:'Format', exact:true})).first().click();
+  await page.getByText('Conditional formatting', {exact:false}).first().click();
+  await page.getByTestId('cf-add').click();
+  await page.getByTestId('cf-value-0').fill('10');
+  await page.getByTestId('cf-save').click();
+  await page.waitForFunction(() => window.sent.some(body => body.includes('"gt"')), undefined, {timeout:10_000});
+  assert.doesNotMatch(await page.evaluate(() => window.sent.join()), /"scale"/);
+  await page.getByRole('button', {name:/close/i}).first().click();
+
+  const box = await canvas.boundingBox();
+  await page.mouse.click(box.x + 560, box.y + 260);
+  const chart = page.locator('.selected').first();
+  await chart.waitFor({timeout:5000});
+  await go('B2');
+  await page.keyboard.press('Delete');
+  assert.equal(await bar.inputValue(), '');
+  await page.mouse.click(box.x + 560, box.y + 260);
+  await chart.waitFor({timeout:5000});
+  await page.keyboard.press('Delete');
+  await chart.waitFor({state:'detached'});
+  console.log('PASS a text over the limit stays in the cell editor with a message, and Delete clears the chosen cell instead of a chart');
+}
 const read = page => page.locator(".fp-sheets").getAttribute("data-theme", {timeout:5000});
 try {
   const first = await open();
@@ -332,6 +415,7 @@ try {
   await editor();
   await draftOfOpenPage();
   await malformed();
+  await limits();
   await unavailable();
   console.log('PASS migration once, cross-browser preferences, offline warning and cache isolation');
 } finally { await browser.close(); }

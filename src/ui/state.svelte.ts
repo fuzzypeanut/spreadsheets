@@ -11,6 +11,7 @@ import {
   fillInputOps, adjustDecimals, removeDuplicatesOps, selectionStats, findAll, replaceOps, forEachExisting,
   type ClipData, type ClearWhat, type BorderMode, type PasteMode, type SortKey, type FindOptions, type FindMatch,
 } from '../model/commands';
+import { refused } from '../model/limits';
 import { whyInvalid, validationAt, listItems } from '../model/rules';
 import { parseRangeRef, validName, rangeText } from '../model/a1';
 import { measureCell, measureWrappedHeight } from '../render/renderer';
@@ -171,10 +172,17 @@ export class App {
     return true;
   }
 
+  /** Says so when the service would refuse the changes. They are then not made. */
+  private refused(ops: Op[]): boolean {
+    const problem = this.services.native && refused(ops, this.wb);
+    if (problem) this.dialog = { kind: 'message', title: 'Not changed', message: problem };
+    return !!problem;
+  }
+
   /** Apply ops as one undoable step, remembering the selection for undo. */
   apply(ops: Op[], label: string): boolean {
     if (!ops.length) return false;
-    if (!this.guard()) return false;
+    if (!this.guard() || this.refused(ops)) return false;
     this.wb.apply(ops, label, { sheetId: this.sheetId, sel: $state.snapshot(this.sel) });
     return true;
   }
@@ -526,7 +534,9 @@ export class App {
 
   // ------------------------------------------------------------ selection & navigation
 
+  // Delete removes a selected chart, so choosing cells ends its selection.
   selectCell(row: number, col: number, extend = false, add = false) {
+    this.selectedChart = null;
     const s = this.sheet;
     row = Math.max(0, Math.min(row, s.meta.dims.rows - 1));
     col = Math.max(0, Math.min(col, s.meta.dims.cols - 1));
@@ -546,22 +556,26 @@ export class App {
   }
 
   selectRect(r: Rect, active?: { row: number; col: number }) {
+    this.selectedChart = null;
     const n = normRect(r);
     this.sel = { ranges: [n], active: active ?? { row: n.r1, col: n.c1 }, focus: { row: n.r2, col: n.c2 } };
     this.scrollTick++;
   }
 
   selectAll() {
+    this.selectedChart = null;
     const d = this.sheet.meta.dims;
     this.sel = { ranges: [{ r1: 0, c1: 0, r2: d.rows - 1, c2: d.cols - 1 }], active: { ...this.sel.active }, focus: { row: d.rows - 1, col: d.cols - 1 } };
   }
 
   selectColumns(c1: number, c2: number, add = false) {
+    this.selectedChart = null;
     const d = this.sheet.meta.dims;
     const r = { r1: 0, c1: Math.min(c1, c2), r2: d.rows - 1, c2: Math.max(c1, c2) };
     this.sel = { ranges: add ? [...this.sel.ranges, r] : [r], active: { row: 0, col: c1 }, focus: { row: d.rows - 1, col: c2 } };
   }
   selectRows(r1: number, r2: number, add = false) {
+    this.selectedChart = null;
     const d = this.sheet.meta.dims;
     const r = { r1: Math.min(r1, r2), c1: 0, r2: Math.max(r1, r2), c2: d.cols - 1 };
     this.sel = { ranges: add ? [...this.sel.ranges, r] : [r], active: { row: r1, col: 0 }, focus: { row: r2, col: d.cols - 1 } };
@@ -683,6 +697,7 @@ export class App {
       return;
     }
     const text = initial ?? this.wb.inputText(this.sheetId, row, col);
+    this.selectedChart = null;
     this.editor = { sheetId: this.sheetId, row, col, text, caret: text.length, origin, point: null, quick: initial !== undefined };
     this.copyRect = null;
   }
@@ -720,11 +735,13 @@ export class App {
         return false;
       }
     }
-    this.editor = null;
-    if (sid !== this.sheetId) this.sheetId = sid;
     const multi = fillSelection && this.sel.ranges.some((r) => r.r1 !== r.r2 || r.c1 !== r.c2);
     const ops = multi ? fillInputOps(this.wb, sid, this.sel.ranges, text, { row: ed.row, col: ed.col }) : inputOps(this.wb, sid, ed.row, ed.col, text);
     const unchanged = !multi && this.wb.inputText(sid, ed.row, ed.col) === text;
+    // The text stays in the cell editor.
+    if (!unchanged && this.refused(ops)) return false;
+    this.editor = null;
+    if (sid !== this.sheetId) this.sheetId = sid;
     if (!unchanged) this.apply([...ops, ...this.autoHeightOps(sid, ops)], 'Edit cell');
     if (move === 'down') this.advance(1, 0);
     else if (move === 'up') this.advance(-1, 0);
@@ -902,6 +919,7 @@ export class App {
   /** Paste clipboard content (text/plain + text/html) at the selection. */
   pasteData(text: string, html: string, mode: PasteMode = 'all') {
     if (!this.guard()) return;
+    text = text.replaceAll('\0', '');
     const target = this.primary;
     const at = { row: target.r1, col: target.c1 };
     const norm = (t: string) => t.replace(/\r\n?/g, '\n').replace(/\n+$/, '');
@@ -1070,6 +1088,7 @@ export class App {
   }
 
   addRows(n: number) {
+    n = Math.floor(n);
     const d = this.sheet.meta.dims;
     if (d.rows + n > MAX_ROWS) return this.notify('The sheet has reached the maximum number of rows.', 'error');
     this.apply([{ t: 'meta', s: this.sheetId, key: 'dims', value: { rows: d.rows + n, cols: d.cols } }], `Add ${n} rows`);
@@ -1077,7 +1096,8 @@ export class App {
 
   freeze(rows: number | null, cols: number | null) {
     const f = this.sheet.meta.frozen;
-    const nf = { rows: rows ?? f.rows, cols: cols ?? f.cols };
+    const { dims } = this.sheet.meta;
+    const nf = { rows: Math.min(rows ?? f.rows, dims.rows), cols: Math.min(cols ?? f.cols, dims.cols) };
     if (nf.rows > 100 || nf.cols > 30) return this.notify('Too many rows or columns to freeze.', 'error');
     this.apply([{ t: 'meta', s: this.sheetId, key: 'frozen', value: nf }], 'Freeze');
   }
