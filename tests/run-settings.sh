@@ -59,11 +59,16 @@ for role in viewer commenter; do
     script=content fixture readers "$role"
 done
 script=shown fixture owner
+refused_reader="SELECT count(*) FROM workbook_mutation WHERE action='content-refused' AND actor='46de3c9a-04d8-41ce-a54e-dde67e4dcbac'"
+refused_before=$(database <<<"$refused_reader")
+[[ $refused_before -gt 0 ]]
 for role in viewer commenter editor; do
     echo "INSERT INTO workbook_grant SELECT organization, workbook_id, '46de3c9a-04d8-41ce-a54e-dde67e4dcbac', '$role' FROM workbook_content
         WHERE shared LIMIT 1 ON CONFLICT (organization, workbook_id, recipient) DO UPDATE SET role=excluded.role" | database >/dev/null
     script=shown fixture reader "$role"
 done
+[[ $(database <<<"$refused_reader") == "$refused_before" ]]
+echo "PASS content that is only out of date is not recorded as a refusal"
 echo "DELETE FROM workbook_grant WHERE workbook_id IN (SELECT workbook_id FROM workbook_content)" | database >/dev/null
 script=shown fixture withdrawn
 script=shown fixture places

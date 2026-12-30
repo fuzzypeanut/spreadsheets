@@ -417,7 +417,8 @@ pub(super) async fn read(State(app): State<Arc<App>>, headers: HeaderMap, body: 
             return Err(INVALID);
         }
         let answer = found(&app,&who,&reference).await;
-        if let Err(Fault(StatusCode::NOT_FOUND | StatusCode::CONFLICT,..)) = &answer { refused(&app,&who,&reference).await; }
+        // Content that is only out of date is no question of access.
+        if let Err(Fault(StatusCode::NOT_FOUND,..)) = &answer { refused(&app,&who,&reference).await; }
         answer
     }.await;
     let mut response = match answer {
@@ -430,17 +431,29 @@ pub(super) async fn read(State(app): State<Arc<App>>, headers: HeaderMap, body: 
     response
 }
 
-/// Records that this member did not get content that exists, at most once a minute for a workbook. The platform records no
+/// Makes the request IDs of these records unknown to members. An ID that a member could work out could be used first, for a
+/// change of their own, and the record would be missing. Another process records the same refusal once more.
+static UNKNOWN: std::sync::LazyLock<Uuid> = std::sync::LazyLock::new(Uuid::new_v4);
+
+fn refusal(key: Uuid, book: Uuid, minute: i64) -> (Uuid,Vec<u8>) {
+    let request = Sha256::digest([b"content-refused".as_slice(),key.as_bytes(),book.as_bytes(),&minute.to_be_bytes()].concat());
+    let known = Sha256::digest([b"content-refused".as_slice(),book.as_bytes(),&minute.to_be_bytes()].concat());
+    (Uuid::from_slice(&request[..16]).expect("sixteen bytes"),known.to_vec())
+}
+
+/// Records that this member may not read content that exists, at most once a minute for a workbook. The platform records no
 /// refused calls of a browser, and a browser could leave them out.
 async fn refused(app: &App, who: &Claims, reference: &str) {
     let Ok(result) = Uuid::parse_str(reference) else { return; };
     let written = async {
-        let book: Option<Uuid> = sqlx::query_scalar("SELECT workbook_id FROM workbook_content WHERE organization=$1 AND id=$2 AND state<>'gone'")
+        // What has expired and what a deleted workbook had is gone, not forbidden.
+        let book: Option<Uuid> = sqlx::query_scalar("SELECT workbook_id FROM workbook_content c WHERE organization=$1 AND id=$2 AND state<>'gone'
+                AND (shared OR expires_at>now())
+                AND EXISTS(SELECT 1 FROM workbook w WHERE w.organization=c.organization AND w.id=c.workbook_id AND w.deleted_at IS NULL)")
             .bind(&who.organization_id).bind(result).fetch_optional(&app.db).await?;
         let Some(book) = book else { return Ok(()); };
         let minute = chrono::Utc::now().timestamp() / 60;
-        let digest = Sha256::digest([b"content-refused".as_slice(),book.as_bytes(),&minute.to_be_bytes()].concat()).to_vec();
-        let request = Uuid::from_slice(&digest[..16]).expect("sixteen bytes");
+        let (request,digest) = refusal(*UNKNOWN,book,minute);
         sqlx::query("INSERT INTO workbook_mutation (organization,actor,request_id,workbook_id,request_hash,action,response,audit_id)
                      VALUES ($1,$2,$3,$4,$5,'content-refused','{}',$6) ON CONFLICT (organization,actor,request_id) DO NOTHING")
             .bind(&who.organization_id).bind(who.sub).bind(request).bind(book).bind(&digest).bind(Uuid::new_v4()).execute(&app.db).await?;
@@ -523,6 +536,16 @@ mod tests {
         part(b"IHDR",&[&width.to_be_bytes()[..],&height.to_be_bytes(),&rest].concat())
     }
     fn file(parts: &[Vec<u8>]) -> Vec<u8> { [b"\x89PNG\r\n\x1a\n".to_vec(),parts.concat()].concat() }
+
+    #[test]
+    fn a_refusal_has_an_id_that_a_member_cannot_work_out() {
+        let (key,book) = (Uuid::new_v4(),Uuid::new_v4());
+        let first = refusal(key,book,7);
+        assert_eq!(first,refusal(key,book,7));
+        for (key,book,minute) in [(Uuid::new_v4(),book,7),(key,Uuid::new_v4(),7),(key,book,8)] {
+            assert_ne!(refusal(key,book,minute).0,first.0);
+        }
+    }
 
     #[test]
     fn a_picture_keeps_only_what_makes_it_up() {
