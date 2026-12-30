@@ -323,7 +323,8 @@ async function limits() {
     const {mount} = await import('/main.js');
     await mount(document.querySelector('main'), {
       organization:'example', location:'/workbook/' + crypto.randomUUID(), user:{actorId:'one'}, navigate:()=>true,
-      async request(path) {
+      async request(path, options) {
+        if (options?.body) (window.sent ??= []).push(options.body);
         if (path.includes('operation=draft-key')) return {key:'A'.repeat(43)};
         if (path.startsWith('/workbooks?')) return {id:'book', revision:1, title:'Limits', content, role:'owner', starred:false, preview:[], updatedAt:'2026-01-01T00:00:00Z', items:[], entries:[], peers:[], edits:[]};
         return {items:[], entries:[], values:{}};
@@ -347,19 +348,26 @@ async function limits() {
   await refused(/at most 4,096 bytes/);
   assert.equal(await bar.inputValue(), formula);
   await page.keyboard.press('Escape');
-  const paste = text => page.evaluate(text => {
+  const paste = (text, html = '') => page.evaluate(([text, html]) => {
     let target = document.activeElement;
     while (target.shadowRoot?.activeElement) target = target.shadowRoot.activeElement;
     const data = new DataTransfer();
     data.setData('text/plain', text);
+    if (html) data.setData('text/html', html);
     target.dispatchEvent(new ClipboardEvent('paste', {clipboardData:data, bubbles:true, cancelable:true, composed:true}));
-  }, text);
+  }, [text, html]);
   await go('A6');
   await paste('x'.repeat(33_000));
   await refused(/at most 32,768 bytes, and this text has 33,000/);
   assert.equal(await bar.inputValue(), '');
   await paste('a\0b');
   assert.equal(await bar.inputValue(), 'ab');
+  // Firefox passes the names of colors on, under the Shell's policy as well.
+  await go('A7');
+  await page.evaluate(() => { window.sent = []; });
+  await paste('one\ttwo', '<table><tr><td style="color:red;background:var(--x)">one</td><td style="color:oklch(0.5 0.2 200);background-color:Yellow">two</td></tr></table>');
+  await page.waitForFunction(() => window.sent.some(body => body.includes('two')), undefined, {timeout:10_000});
+  assert.deepEqual((await page.evaluate(() => window.sent.join())).match(/"(?:color|fill)":"[^"]*"/g), ['"color":"#ff0000"', '"fill":"#ffff00"']);
 
   const box = await canvas.boundingBox();
   await page.mouse.click(box.x + 560, box.y + 260);

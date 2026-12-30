@@ -7,5 +7,14 @@
   {"key":"f","text":"","repeat":2048,"stored":true},
   {"key":"f","text":"","repeat":2049,"stored":false},
   {"key":"note","text":"","repeat":16384,"stored":true},
-  {"key":"note","text":"","repeat":16385,"stored":false}
+  {"key":"note","text":"","repeat":16385,"stored":false},
+  {"style":"color","text":"#fff","stored":true},
+  {"style":"color","text":"#12345678","stored":true},
+  {"style":"color","text":"red","stored":false},
+  {"style":"fill","text":"#12345","stored":false},
+  {"style":"fill","text":"rgb(1, 2, 3)","stored":false},
+  {"style":"font","text":"Noto Sans, 日本","stored":true},
+  {"style":"font","text":"A+B","stored":false},
+  {"style":"font","text":"","repeat":64,"stored":true},
+  {"style":"font","text":"","repeat":65,"stored":false}
 ]

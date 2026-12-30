@@ -8,7 +8,8 @@ const cell = (content: object) => [{ t: 'cell' as const, s: 'sheet', r: 0, c: 0,
 describe('texts that the service stores', () => {
   it('has the same answer as the service for every shared example', () => {
     const examples = JSON.parse(readFileSync(join(process.cwd(), 'backend/stored-text.json'), 'utf8'));
-    const differ = examples.filter(({ key, text, repeat = 0, stored }: any) => !refusedText(cell({ [key]: text + 'é'.repeat(repeat) })) !== stored);
+    const differ = examples.filter(({ key, style, text, repeat = 0, stored }: any) =>
+      !refusedText(cell(style ? { s: { [style]: text + 'é'.repeat(repeat) } } : { [key]: text + 'é'.repeat(repeat) })) !== stored);
     expect(differ).toEqual([]);
   });
 

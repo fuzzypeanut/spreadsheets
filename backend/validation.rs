@@ -249,9 +249,10 @@ mod tests {
         for example in examples {
             let count = example["repeat"].as_u64().unwrap_or(0) as usize;
             let text = example["text"].as_str().unwrap().to_owned() + &"é".repeat(count);
-            let mut content = serde_json::Map::new();
-            content.insert(example["key"].as_str().unwrap().to_owned(), text.into());
-            let content = serde_json::Value::Object(content).to_string();
+            let content = match example["style"].as_str() {
+                Some(style) => json!({"s":{style:text}}),
+                None => json!({example["key"].as_str().unwrap():text}),
+            }.to_string();
             let stored = values(content.as_bytes()).is_ok() && cell(&RawValue::from_string(content).unwrap()).is_ok();
             assert_eq!(stored, example["stored"], "{example}");
         }
