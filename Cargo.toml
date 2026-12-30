@@ -21,8 +21,8 @@ rustls = { version = "=0.23.46", default-features = false, features = ["ring", "
 serde = { version = "=1.0.228", features = ["derive"] }
 serde_json = { version = "=1.0.149", features = ["raw_value"] }
 sha2 = "=0.10.9"
-fuzzypeanut-sdk = { git = "https://github.com/fuzzypeanut/fuzzypeanut", rev = "3856585237667eb51fcf155b4a47f934b28a7d50" }
-fp-office-provider = { git = "https://github.com/fuzzypeanut/fuzzypeanut", rev = "3856585237667eb51fcf155b4a47f934b28a7d50" }
+fuzzypeanut-sdk = { git = "https://github.com/fuzzypeanut/fuzzypeanut", rev = "9cf0aeed525c11fa3f6ce1b92905ac2cc0756e5f" }
+fp-office-provider = { git = "https://github.com/fuzzypeanut/fuzzypeanut", rev = "9cf0aeed525c11fa3f6ce1b92905ac2cc0756e5f" }
 sqlx = { version = "=0.8.6", default-features = false, features = ["runtime-tokio", "tls-rustls-ring-webpki", "postgres", "chrono", "uuid", "migrate", "macros"] }
 tokio = { version = "=1.54.1", features = ["macros", "rt-multi-thread", "signal", "sync", "time"] }
 uuid = { version = "=1.21.0", features = ["serde", "v4"] }
