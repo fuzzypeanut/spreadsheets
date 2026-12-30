@@ -697,6 +697,7 @@ export class App {
       if (col > r.c2) { col = r.c1; row = row + 1 > r.r2 ? r.r1 : row + 1; }
       if (col < r.c1) { col = r.c2; row = row - 1 < r.r1 ? r.r2 : row - 1; }
     }
+    this.selectedChart = null;
     this.sel = { ranges: [r], active: { row, col }, focus: { ...this.sel.focus } };
     this.scrollTick++;
   }
