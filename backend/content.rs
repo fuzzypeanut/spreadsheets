@@ -283,7 +283,7 @@ pub(super) async fn add(State(app): State<Arc<App>>, headers: HeaderMap, RoutePa
         .bind(org).bind(id).bind(new.shared).bind(who.sub).bind(json!(new.source)).bind(revision).fetch_optional(&mut *tx).await?;
     if let Some(result) = known {
         store(&mut tx,&who,result,Some(&new.source),revision,&content).await?;
-        limits(&mut tx,&who,id,true).await?;
+        limits(&mut tx,&who,id,who.sub).await?;
         tx.commit().await?;
         return Ok((StatusCode::CREATED,Json(json!({"id":result}))).into_response());
     }
@@ -299,7 +299,7 @@ pub(super) async fn add(State(app): State<Arc<App>>, headers: HeaderMap, RoutePa
             SELECT id FROM workbook_content WHERE organization=$1 AND workbook_id=$2 AND actor=$3 AND NOT shared ORDER BY id=$5 DESC,taken_at DESC OFFSET $4)")
             .bind(org).bind(id).bind(who.sub).bind(PRIVATE).bind(result).execute(&mut *tx).await?;
     }
-    limits(&mut tx,&who,id,true).await?;
+    limits(&mut tx,&who,id,who.sub).await?;
     let response = json!({"id":result});
     books::record(&mut tx,&who,request,id,&digest,"content",&response).await?;
     tx.commit().await?;
@@ -314,13 +314,12 @@ async fn lock(db: &mut PgConnection, name: &str) -> Result<(),Fault> {
 }
 
 /// Runs after the change, which its transaction takes back on a refusal.
-async fn limits(db: &mut PgConnection, who: &Claims, id: Uuid, member: bool) -> Result<(),Fault> {
+async fn limits(db: &mut PgConnection, who: &Claims, id: Uuid, member: Uuid) -> Result<(),Fault> {
     let (count,bytes): (i64,i64) = sqlx::query_as("SELECT count(*),coalesce(sum(bytes),0)::bigint FROM workbook_content WHERE organization=$1 AND workbook_id=$2 AND shared")
         .bind(&who.organization_id).bind(id).fetch_one(&mut *db).await?;
     if count > SHARED || bytes > SHARED_BYTES { return Err(TOO_MANY); }
-    if !member { return Ok(()); }
     let bytes: i64 = sqlx::query_scalar("SELECT coalesce(sum(bytes),0)::bigint FROM workbook_content WHERE organization=$1 AND actor=$2")
-        .bind(&who.organization_id).bind(who.sub).fetch_one(db).await?;
+        .bind(&who.organization_id).bind(member).fetch_one(db).await?;
     if bytes > MEMBER_BYTES { Err(TOO_MANY) } else { Ok(()) }
 }
 
@@ -349,10 +348,14 @@ pub(super) async fn change(State(app): State<Arc<App>>, headers: HeaderMap, Rout
         || content.is_some() != matches!(action,Action::Choose | Action::Store) { return Err(INVALID); }
     let content = content.map(Content::accept).transpose()?;
     let mut tx = app.db.begin().await?;
+    // The bytes count for the member who chose the result. That never changes. The locks have the same order as in add.
+    let owner: Option<Uuid> = sqlx::query_scalar("SELECT actor FROM workbook_content WHERE organization=$1 AND workbook_id=$2 AND id=$3")
+        .bind(&who.organization_id).bind(id).bind(result).fetch_optional(&mut *tx).await?;
+    if let Some(owner) = owner { lock(&mut tx,&format!("{}/{owner}/content",who.organization_id)).await?; }
     let (present,role) = locked(&mut tx,&who,id,&groups).await?;
     lock(&mut tx,&format!("{}/{id}/content",who.organization_id)).await?;
-    let (shared,member,place,stored,state,kind): (bool,Uuid,i64,i64,String,String) = sqlx::query_as(
-        "SELECT shared,actor,place_revision,revision,state,source->>'kind' FROM workbook_content
+    let (shared,member,place,stored,state,kind,bytes): (bool,Uuid,i64,i64,String,String,i32) = sqlx::query_as(
+        "SELECT shared,actor,place_revision,revision,state,source->>'kind',bytes FROM workbook_content
          WHERE organization=$1 AND workbook_id=$2 AND id=$3 AND (shared OR expires_at>now())")
         .bind(&who.organization_id).bind(id).bind(result).fetch_optional(&mut *tx).await?.ok_or(UNAVAILABLE_CONTENT)?;
     if if shared { !reading::earlier(&role) } else { member != who.sub } { return Err(UNAVAILABLE_CONTENT); }
@@ -363,8 +366,10 @@ pub(super) async fn change(State(app): State<Arc<App>>, headers: HeaderMap, Rout
     let org = &who.organization_id;
     match action {
         Action::Choose | Action::Store => {
-            store(&mut tx,&who,result,source.as_ref(),revision,content.as_ref().ok_or(INVALID)?).await?;
-            limits(&mut tx,&who,id,false).await?;
+            let content = content.as_ref().ok_or(INVALID)?;
+            store(&mut tx,&who,result,source.as_ref(),revision,content).await?;
+            // What does not grow always has its place.
+            if content.body.len() > bytes as usize { limits(&mut tx,&who,id,member).await?; }
         }
         Action::Remove => return Err(INVALID),
         Action::Gone | Action::Large => {

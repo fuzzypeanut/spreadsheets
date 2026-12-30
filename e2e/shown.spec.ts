@@ -36,6 +36,7 @@ async function workspace(page: Page, options: { role?: string; stored?: unknown[
       if (path === '/settings/personal') return { revision: 0, values: {} };
       if (path.includes('operation=draft-key')) return { key: 'A'.repeat(43) };
       if (path === '/source') {
+        if (w.away-- > 0) throw fail(503);
         const row = w.results.find((one: any) => one.id === body.reference);
         if (!row) throw fail(404, 'CONTENT_UNAVAILABLE');
         return { workbook: id, source: row.source, current: row.place === book.revision };
@@ -118,7 +119,7 @@ test('the picker inserts a chart as a picture', async ({ page }) => {
   page.on('console', (entry) => { if (/Content.Security.Policy/i.test(entry.text())) refused.push(entry.text()); });
   await page.evaluate(() => (window as any).pick());
   await page.getByRole('button', { name: /Costs/ }).click();
-  await page.getByRole('combobox', { name: /^Insert/ }).selectOption({ label: 'Chart: Prices' });
+  await page.getByRole('combobox', { name: 'What to insert' }).selectOption({ label: 'Chart: Prices' });
   await expect(page.getByRole('img', { name: /Column chart: Prices/ })).toBeVisible();
   await page.getByRole('button', { name: 'Insert', exact: true }).click();
   await expect.poll(async () => (await read(page, 'calls')).length).toBe(1);
@@ -129,12 +130,22 @@ test('the picker inserts a chart as a picture', async ({ page }) => {
   expect(refused).toEqual([]);
 });
 
+test('a chart with nothing to show cannot be inserted', async ({ page }) => {
+  await workspace(page);
+  await page.evaluate(() => { (window as any).book.content.sheets[0].meta.charts[0].range = 'Nothing'; return (window as any).pick(); });
+  await page.getByRole('button', { name: /Costs/ }).click();
+  await page.getByRole('combobox', { name: 'What to insert' }).selectOption({ label: 'Chart: Prices' });
+  await expect(page.getByText('This chart has nothing to show.')).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Insert', exact: true })).toBeDisabled();
+});
+
 test('the picker says when it could not store the content, and shows the present spreadsheet', async ({ page }) => {
   await workspace(page, { role: 'viewer' });
   await page.evaluate(() => { (window as any).refusals.push([409, 'CONTENT_CHANGED'], [413, 'CONTENT_LIMIT']); return (window as any).pick(); });
   await page.getByRole('searchbox').fill('none');
   await expect(page.getByText('No spreadsheet has this name.')).toBeVisible();
-  await page.getByRole('searchbox').fill('');
+  await page.getByRole('searchbox').fill('cost');
+  await expect(page.getByRole('status')).toHaveText('1 spreadsheet found.');
   await page.getByRole('button', { name: /Costs/ }).click();
   await expect(page.getByText('only a fixed copy can be inserted')).toBeVisible();
   const insert = page.getByRole('button', { name: 'Insert', exact: true });
@@ -142,6 +153,7 @@ test('the picker says when it could not store the content, and shows the present
   await insert.click();
   await expect(page.getByRole('alert')).toContainText('has just been changed');
   await expect(page.getByLabel('Range')).toHaveValue('A1:B2');
+  await expect(insert).toBeFocused();
   await insert.click();
   await expect(page.getByRole('alert')).toContainText('already show too much');
   expect(await read(page, 'calls')).toEqual([]);
@@ -169,7 +181,13 @@ test('the source opens at its cells, and one that is not available says so', asy
   // It counts for one opening only.
   await start(page, '/workbook/' + BOOK);
   await expect(page.getByTestId('name-box')).toHaveValue('A1');
+  await page.evaluate(() => { (window as any).away = 2; });
   await start(page, '/content-source', { contentSource: { reference: 'other' } });
+  const again = page.getByRole('button', { name: 'Try again' });
+  await again.click();
+  await expect(page.getByRole('alert')).toHaveText('The source could not be opened.');
+  await expect(again).toBeFocused();
+  await again.click();
   await expect(page.getByRole('alert')).toContainText('The source is not available.');
   expect(await read(page, 'calls')).toHaveLength(1);
 });
@@ -197,9 +215,17 @@ test('a person chooses the cells again when nobody knows where they are, and can
   await menu(page, 'Data', 'Shown in other applications');
   const dialog = page.getByRole('dialog', { name: 'Shown in other applications' });
   await expect(dialog).toContainText('No longer in the spreadsheet.');
-  await dialog.getByRole('button', { name: 'Show Ledger, A4:B4 instead of Ledger, A1:B2' }).click();
+  await page.setViewportSize({ width: 320, height: 568 });
+  await dialog.getByText('Ledger, A1:B2').scrollIntoViewIfNeeded();
+  await expect(dialog.getByText('Ledger, A1:B2')).toBeInViewport();
+  await page.evaluate(() => (window as any).refusals.push([500, '']));
+  const use = dialog.getByRole('button', { name: /^Use selected cells/ });
+  await use.click();
+  await expect(dialog.getByRole('status')).toHaveText('This could not be changed. Try again.');
+  await expect(use).toBeFocused();
+  await dialog.getByRole('button', { name: 'Use selected cells, Ledger, A4:B4, instead of Ledger, A1:B2' }).click();
   await expect(dialog.getByRole('status')).toHaveText('Other applications now show Ledger, A4:B4.');
-  await expect(dialog.getByRole('button', { name: /^Show / })).toHaveCount(0);
+  await expect(dialog.getByRole('button', { name: /^Use selected/ })).toHaveCount(0);
   expect((await read(page, 'sent')).at(-1)).toMatchObject({ action: 'choose', source: { r1: 3, r2: 3 }, content: { table: { rows: [[{ text: 'Milk' }, { text: '4' }]] } } });
   await dialog.getByRole('button', { name: 'Stop showing Ledger, A4:B4' }).click();
   await expect(dialog).toContainText('No other application shows a part of this spreadsheet.');

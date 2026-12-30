@@ -3,7 +3,7 @@
 import { sameContent, type WorkbookDelta } from './delta';
 import { api, change, type Request } from './services';
 import { transient } from './availability';
-import { describe, moved, shownTable, type Made, type Move, type ShownTable, type Source } from '../model/shown';
+import { describe, moved, shownTable, type Made, type Move, type ShownTable, type Source, type Trail } from '../model/shown';
 import { shownChart, type ShownPicture } from '../render/chartShown';
 import type { ChangeEvent, Workbook } from '../model/workbook';
 import type { ShownElsewhere } from '../services/types';
@@ -48,6 +48,10 @@ export class ShownContent {
   /** From this revision on, every change that moves cells is known. Without one, from the next save on. */
   private since: number | undefined;
   private sending = 0;
+  /** Counts what makes earlier knowledge about moves worthless. */
+  private epoch = 0;
+  /** For each result, what its range went through until its place, so that undo works after a save too. */
+  private trails = new Map<string, { place: number; trail: Trail }>();
   private running?: Promise<void>;
   private wanted = false;
   private closed = false;
@@ -60,12 +64,15 @@ export class ShownContent {
 
   /** The workbook was replaced by one with changes that nobody described. */
   reset(revision?: number) {
+    this.epoch++;
+    this.sending = 0;
+    this.trails.clear();
     this.moves = [];
     this.since = revision;
   }
 
   changed(event: ChangeEvent) {
-    for (const op of event.ops) if (op.t === 'insert' || op.t === 'delete') this.moves.push({ move: { ...op, replayed: !!event.replayed } });
+    for (const op of event.ops) if (op.t === 'insert' || op.t === 'delete') this.moves.push({ move: { ...op, replayed: event.replayed } });
   }
 
   private unsaved() { return this.moves.slice(0, this.sending).filter(({ revision }) => revision === undefined); }
@@ -78,12 +85,18 @@ export class ShownContent {
     const unsaved = this.unsaved();
     if (!unsaved.length) return;
     this.moves = this.moves.filter((entry) => !unsaved.includes(entry));
-    this.sending = this.moves.length;
+    // What was changed after this save began is still not stored.
+    this.sending -= unsaved.length;
     this.since = undefined;
+    this.epoch++;
+    this.trails.clear();
   }
 
   /** Changes of others up to this revision came without a description. Those of this member stay known. */
-  gap(revision: number) { if (this.since !== undefined) this.since = Math.max(this.since, revision); }
+  gap(revision: number) {
+    this.epoch++;
+    if (this.since !== undefined) this.since = Math.max(this.since, revision);
+  }
 
   private async stored() {
     const { results } = await this.request<{ results: Stored[] }>(route(this.book));
@@ -104,7 +117,8 @@ export class ShownContent {
     if (!state || !stored) return 'changed';
     const content = await make(state.wb, source);
     if (typeof content === 'string') return content === 'gone' ? 'changed' : content;
-    if (this.settled()?.revision !== state.revision) return 'changed';
+    const now = this.settled();
+    if (now?.revision !== state.revision || now.wb !== state.wb) return 'changed';
     await change(this.request, route(this.book), 'PUT', { id, action: 'choose', from: stored.place, revision: state.revision, source, content });
     return 'stored';
   }
@@ -163,20 +177,25 @@ export class ShownContent {
   /** False when the service has newer information than the list. */
   private async bring(stored: Stored): Promise<boolean> {
     if (stored.source.kind === 'range' && stored.state === 'gone') return true;
+    const { epoch } = this;
     const moves = stored.source.kind === 'range' ? await this.movesSince(stored.place) : [];
     // Nobody may guess where the range is now. A person has to choose it again.
     if (!moves) return true;
     const state = this.settled();
-    if (!state) return true;
+    if (!state || epoch !== this.epoch) return true;
     const { wb, revision } = state;
+    const known = this.trails.get(stored.id);
+    const trail = known?.place === stored.place ? [...known.trail] : [];
     let source: Source | undefined = stored.source;
     if (source.kind === 'range') {
-      const rect = moved(source.sheet, source, moves);
+      const rect = moved(source.sheet, source, moves, trail);
+      if (rect === 'unknown') return true;
       source = rect && { ...source, ...rect } || undefined;
     }
     const made = source ? await make(wb, source) : 'gone';
     // A picture takes a moment. It may have been drawn from a newer state.
-    if (this.settled()?.revision !== revision) return true;
+    const now = this.settled();
+    if (now?.revision !== revision || now.wb !== wb || epoch !== this.epoch) return true;
     const place = { id: stored.id, from: stored.place, revision, ...(source && !sameContent(source, stored.source) ? { source } : {}) };
     const body = typeof made === 'string' ? { action: made, ...place }
       : made.mark === stored.mark && stored.state === 'ready' ? { action: 'same', ...place }
@@ -185,6 +204,7 @@ export class ShownContent {
     if (body.action === 'later' && stored.state !== 'ready') return true;
     try {
       await change(this.request, route(this.book), 'PUT', body);
+      this.trails.set(stored.id, { place: revision, trail });
       return true;
     } catch (error) {
       const status = (error as { status?: number })?.status;

@@ -220,6 +220,29 @@ def places():
     read(results[0], 404, code="CONTENT_UNAVAILABLE")
     print("PASS a workbook keeps at most 50 results and 16 MiB, and none after it was deleted")
 
+    # Small results that grow later count too, whatever the workbook and whether they are shared.
+    grown, books, refused = [], [], None
+    for number in range(40):
+        if number % 8 == 0:
+            path, book = create([])
+            books.append(path)
+        result = add(book, 1, source=dict(SOURCE, r1=number, r2=number), shared=len(books) % 2 == 0)
+        try:
+            change(book, result, "store", 1, 1, content=full)
+        except AssertionError:
+            refused = result
+            break
+        grown.append((book, result))
+    assert 20 < len(grown) <= 33 and refused, len(grown)
+    assert change(book, refused, "store", 1, 1, content=full, expected=413)["code"] == "CONTENT_LIMIT"
+    # A result that does not grow is renewed also at the limit.
+    change(*grown[0], "store", 1, 1, content=full)
+    change(*grown[1], "store", 1, 1, content=TABLE)
+    change(book, refused, "store", 1, 1, content=full)
+    for path in books:
+        request(path, method="DELETE", revision=1)
+    print("PASS all results of a member stay within 64 MiB, also when they grow later, and renewing at the limit works")
+
 
 if __name__ == "__main__":
     globals()[sys.argv[1]](*sys.argv[2:])

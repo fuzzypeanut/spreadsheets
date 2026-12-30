@@ -22,6 +22,8 @@
   let headerColumn=$state(false);
   let storing=$state(false);
   let picture=$state<HTMLElement>();
+  let unshown=$state('');
+  let list=$state<HTMLElement>();
   let heading=$state<HTMLHeadingElement>();
   let timer:ReturnType<typeof setTimeout>;
   let latest=0;
@@ -44,6 +46,15 @@
     }
   }
   onMount(()=>{void load();return ()=>{closed=true;clearTimeout(timer);};});
+
+  async function more() {
+    if (pending || !found.nextCursor) return;
+    const first=found.items.length;
+    await load(found.nextCursor);
+    await tick();
+    // The button can be gone now.
+    if (found.items.length>first) list?.querySelectorAll('button')[first]?.focus();
+  }
 
   async function open(entry:{id:string},again=false) {
     const wanted=++latest;
@@ -88,20 +99,29 @@
   });
   const source=$derived<Source|null>(what!=='cells'?{kind:'chart',sheet,chart:what}:rect?{kind:'range',sheet,...rect,headerRow,headerColumn}:null);
   const table=$derived(book && source?.kind==='range'?shownTable(book.wb,source):null);
-  const problem=$derived(what!=='cells'?''
+  const problem=$derived(what!=='cells'?unshown
     :!rect?'Enter a range of this sheet, such as A1:D10.'
     :table==='large'?`Choose at most ${MOST_ROWS} rows and ${MOST_COLUMNS} columns, with less text.`
     :table==='later'?'This range has nothing to show: its cells are hidden or were not calculated.':'');
 
   $effect(()=>{
     const place=picture;
+    unshown='';
     if (!place || !book || source?.kind!=='chart') return;
     let current=true;
     void make(book.wb,source).then(content=>{
       if (!current) return;
-      if (typeof content==='string') {place.replaceChildren('This chart has nothing to show.');return;}
+      if (typeof content==='string') {
+        place.replaceChildren();
+        unshown=content==='large'?'This chart is too large to be inserted.':'This chart has nothing to show.';
+        return;
+      }
       return drawn(content).then(canvas=>{if (current) place.replaceChildren(canvas);});
-    }).catch(()=>{if (current) place.replaceChildren('This chart cannot be shown.');});
+    }).catch(()=>{
+      if (!current) return;
+      place.replaceChildren();
+      unshown='This chart cannot be shown.';
+    });
     return ()=>{current=false;};
   });
 
@@ -112,7 +132,6 @@
     canvas.width=bitmap.width;
     canvas.height=bitmap.height;
     canvas.style.maxWidth='100%';
-    // It fits into the preview, so nobody has to scroll.
     canvas.style.width=Math.min(1,270/(bitmap.height/scale))*bitmap.width/scale+'px';
     canvas.style.display='block';
     canvas.setAttribute('role','img');
@@ -123,7 +142,7 @@
   }
 
   async function insert() {
-    if (!book || !source || problem || storing) return;
+    if (!book || !source || problem || storing || pending) return;
     storing=true;
     error='';
     const {id,role,revision,wb}=book;
@@ -152,13 +171,13 @@
     <h2 id="picker-heading" tabindex="-1" bind:this={heading}>Choose a spreadsheet</h2>
     <input class="fp-input" type="search" aria-label="Search spreadsheets" placeholder="Search spreadsheets" maxlength="256" bind:value={search}
       oninput={()=>{clearTimeout(timer);timer=setTimeout(load,180);}}>
-    <p role="status">{pending?'Loading spreadsheets…':found.items.length?'':search?'No spreadsheet has this name.':'You have no spreadsheets yet.'}</p>
-    <ul>
+    <p role="status">{pending?'Loading spreadsheets…':found.items.length?(search?`${found.items.length}${found.nextCursor?' or more':''} ${found.items.length===1&&!found.nextCursor?'spreadsheet':'spreadsheets'} found.`:''):search?'No spreadsheet has this name.':'You have no spreadsheets yet.'}</p>
+    <ul bind:this={list}>
       {#each found.items as entry (entry.id)}
         <li><button type="button" disabled={pending} onclick={()=>open(entry)}><strong>{entry.title}</strong><time datetime={entry.updatedAt}>{time.format(new Date(entry.updatedAt))}</time></button></li>
       {/each}
     </ul>
-    {#if found.nextCursor}<button class="fp-button" type="button" disabled={pending} onclick={()=>load(found.nextCursor!)}>Show more</button>{/if}
+    {#if found.nextCursor}<button class="fp-button" type="button" aria-disabled={pending} onclick={more}>Show more</button>{/if}
   {:else}
     <h2 id="picker-heading" tabindex="-1" bind:this={heading}>{book.title}</h2>
     <form onsubmit={event=>{event.preventDefault();void insert();}}>
@@ -167,7 +186,7 @@
           {#each book.wb.sheets as one (one.id)}<option value={one.id}>{one.name}</option>{/each}
         </select></label>
         {#if charts.length}
-          <label>Insert <select class="fp-input" bind:value={what}><option value="cells">Cells</option>
+          <label>What to insert <select class="fp-input" bind:value={what}><option value="cells">Cells</option>
             {#each charts as chart,index (chart.id)}<option value={chart.id}>Chart: {chart.title || 'without a title, number '+(index+1)}</option>{/each}
           </select></label>
         {/if}
@@ -178,7 +197,7 @@
         {/if}
       </div>
       <p id="picker-problem" class="problem" role="status">{problem}</p>
-      {#if what!=='cells'}<div class="preview" bind:this={picture}></div>
+      {#if what!=='cells'}<div class="preview picture" hidden={!!unshown} bind:this={picture}></div>
       {:else if table && typeof table==='object'}
         <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
         <div class="preview" role="region" aria-label="Preview" tabindex="0">
@@ -195,7 +214,7 @@
       {#if book.role!=='owner' && book.role!=='editor'}<p>You can view this spreadsheet but not change it, so only a fixed copy can be inserted.</p>{/if}
       <footer>
         <button class="fp-button" type="button" disabled={storing} onclick={async()=>{book=undefined;error='';await tick();heading?.focus();}}>Choose another spreadsheet</button>
-        <button class="fp-button" data-variant="primary" type="submit" disabled={storing || pending || !source || !!problem}>{storing?'Inserting…':'Insert'}</button>
+        <button class="fp-button" data-variant="primary" type="submit" aria-disabled={storing || pending || !source || !!problem}>{storing?'Inserting…':'Insert'}</button>
       </footer>
     </form>
   {/if}
@@ -219,6 +238,8 @@
   .range {width:9rem;}
   .problem {min-height:1.4em;margin:.5rem 0;}
   .preview {max-height:18rem;overflow:auto;border:1px solid var(--divider);border-radius:var(--radius);background:#fff;color:#000;}
+  .picture {max-height:none;}
+  [aria-disabled=true] {opacity:.65;cursor:default;}
   table {border-collapse:collapse;}
   th,td {border:1px solid #c4c7c5;padding:.2rem .5rem;white-space:pre-wrap;font-weight:normal;text-align:left;vertical-align:top;}
   th {background:#edf2fa;font-weight:bold;}

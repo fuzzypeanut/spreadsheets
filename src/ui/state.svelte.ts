@@ -459,7 +459,11 @@ export class App {
 
   async saveRevision(label: string): Promise<Revision> {
     await this.flushSave();
+    const { shown } = this;
+    // The version can hold changes that an earlier save did not store.
+    shown?.saving();
     const revision = await this.services.revisions.create(this.docId, this.wb.toJSON(), label || 'Named version', this.userName);
+    shown?.saved();
     void this.shown?.renew();
     return revision;
   }

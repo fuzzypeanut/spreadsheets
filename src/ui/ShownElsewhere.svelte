@@ -25,7 +25,9 @@
   const selected = $derived(`${app.sheet.name}, ${rectName(app.primary)}`);
 
   async function choose(entry: ShownElsewhere) {
+    if (busy) return;
     busy = true;
+    status = '';
     try {
       const result = await app.showSelection(entry);
       status = result === 'stored' ? `Other applications now show ${selected}.`
@@ -45,7 +47,9 @@
   const notes = { ready: '', large: 'Too large to be shown.', gone: 'No longer in the spreadsheet.', unsure: 'Not up to date, because rows or columns may have moved.' };
 
   async function stop(entry: ShownElsewhere) {
+    if (busy) return;
     busy = true;
+    status = '';
     try {
       await app.stopShowing(entry.id);
       entries = entries!.filter((one) => one !== entry);
@@ -64,8 +68,8 @@
   <ul bind:this={list} tabindex="-1" aria-label="Cells and charts">
     {#each entries ?? [] as entry (entry.id)}
       <li><div>{place(entry)}{#if notes[entry.state]}<br />{notes[entry.state]}{/if}</div>
-        {#if entry.source.kind === 'range' && entry.state !== 'ready'}<button class="btn" disabled={busy} aria-label={`Show ${selected} instead of ${place(entry)}`} onclick={() => choose(entry)}>Use selected cells</button>{/if}
-        <button class="btn" disabled={busy} aria-label={'Stop showing ' + place(entry)} onclick={() => stop(entry)}>Stop showing</button></li>
+        {#if entry.source.kind === 'range' && entry.state !== 'ready'}<button class="btn" aria-disabled={busy} aria-label={`Use selected cells, ${selected}, instead of ${place(entry)}`} onclick={() => choose(entry)}>Use selected cells</button>{/if}
+        <button class="btn" aria-disabled={busy} aria-label={'Stop showing ' + place(entry)} onclick={() => stop(entry)}>Stop showing</button></li>
     {/each}
   </ul>
   {#if entries && !entries.length}<p>No other application shows a part of this spreadsheet.</p>{/if}
@@ -75,8 +79,9 @@
 </Modal>
 
 <style>
-  ul { list-style: none; margin: 0; padding: 0; max-height: 50vh; overflow: auto; }
+  ul { list-style: none; margin: 0; padding: 0; flex-shrink: 0; }
   ul:focus { outline: none; }
-  li { display: flex; align-items: center; gap: var(--space-3); padding: var(--space-2) 0; }
-  li div { flex: 1; overflow-wrap: anywhere; }
+  li { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-3); padding: var(--space-2) 0; }
+  [aria-disabled='true'] { opacity: 0.65; cursor: default; }
+  li div { flex: 1 1 12rem; overflow-wrap: anywhere; }
 </style>

@@ -16,8 +16,7 @@ export interface Txn {
 export interface ChangeEvent {
   ops: Op[];
   local: boolean;
-  /** From undo or redo. */
-  replayed?: boolean;
+  replayed?: 'undo' | 'redo';
   stats?: RecalcStats;
 }
 
@@ -179,7 +178,7 @@ export class Workbook implements EngineSource {
   undo(): Txn | null {
     const t = this.undoStack.pop();
     if (!t) return null;
-    const inv = this.applyRaw(t.inverse, true, true);
+    const inv = this.applyRaw(t.inverse, true, 'undo');
     const redo = { label: t.label, inverse: inv, ui: t.ui };
     this.redoStack.push(redo);
     return t;
@@ -188,12 +187,12 @@ export class Workbook implements EngineSource {
   redo(): Txn | null {
     const t = this.redoStack.pop();
     if (!t) return null;
-    const inv = this.applyRaw(t.inverse, true, true);
+    const inv = this.applyRaw(t.inverse, true, 'redo');
     this.undoStack.push({ label: t.label, inverse: inv, ui: t.ui });
     return t;
   }
 
-  private applyRaw(ops: Op[], local: boolean, replayed = false): Op[] {
+  private applyRaw(ops: Op[], local: boolean, replayed?: 'undo' | 'redo'): Op[] {
     const invGroups: Op[][] = [];
     const changedCells: { sheetId: string; row: number; col: number }[] = [];
     let rebuild = false;

@@ -104,22 +104,33 @@ export function describe(wb: Workbook, source: Source, shown?: ShownTable, chart
 }
 
 /** A change that moves cells to other rows or columns. */
-export type Move = Extract<Op, { t: 'insert' | 'delete' }> & { replayed: boolean };
+export type Move = Extract<Op, { t: 'insert' | 'delete' }> & { replayed?: 'undo' | 'redo' };
+/** The moves that a range went through, each with the range before it. */
+export type Trail = { move: Move; before: Rect | null }[];
 
-/** Where a range is after these changes. Null when all of it was deleted. */
-export function moved(sheet: string, range: Rect, moves: Move[]): Rect | null {
-  const cuts: { move: Move; before: Rect | null }[] = [];
+/**
+ * Where a range is after these changes: null when all of it was deleted, 'unknown' when nobody can say. `trail` holds the
+ * earlier moves, and gets these.
+ */
+export function moved(sheet: string, range: Rect, moves: Move[], trail: Trail = []): Rect | null | 'unknown' {
   let now: Rect | null = { r1: range.r1, c1: range.c1, r2: range.r2, c2: range.c2 };
   for (const move of moves) {
     if (move.s !== sheet) continue;
-    const last = cuts.at(-1);
-    // Undo brings back what was cut off at the edge of the range too.
-    if (move.t === 'insert' && move.replayed && last && last.move.axis === move.axis && last.move.i === move.i && last.move.n === move.n) {
-      now = last.before;
-      cuts.pop();
-      continue;
+    if (move.replayed === 'undo') {
+      // Undo goes back one change at a time, so the change that it takes back is the last one. It brings back what was cut off too.
+      const last = trail.at(-1);
+      if (last && last.move.t !== move.t && last.move.axis === move.axis && last.move.i === move.i && last.move.n === move.n) {
+        now = last.before;
+        trail.pop();
+        continue;
+      }
+      if (move.t === 'insert') {
+        const [from, to]: [number, number] | [] = now ? (move.axis === 'row' ? [now.r1, now.r2] : [now.c1, now.c2]) : [];
+        // At its edge, the rows that come back were a part of the range or not.
+        if (from === undefined || move.i === from || move.i === to! + 1) return 'unknown';
+      }
     }
-    if (move.t === 'delete') cuts.push({ move, before: now });
+    trail.push({ move, before: now });
     if (now) now = adjustRect(now, move.axis, move.i, move.n, move.t === 'delete');
   }
   return now;
