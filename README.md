@@ -143,7 +143,7 @@ Pull requests use the platform revision in `compat/suite.json`. Weekly and manua
 
 ## Content in other applications
 
-Spreadsheets provides the interface `fp.content.provider` 1.0.0 (platform [PRD 0101](https://github.com/fuzzypeanut/fuzzypeanut/blob/main/prds/Todo/0101-insert-content.md)): a member can insert cells or a chart into a document or a presentation, as a fixed copy or as an element that follows the workbook. The interface delivers a finished table or a PNG picture, never HTML. Hidden rows and columns are left out of a table. A chart shows the same data as in the workbook.
+Spreadsheets provides the interface `fp.content.provider` 1.0.0 (platform [PRD 0101](https://github.com/fuzzypeanut/fuzzypeanut/blob/main/prds/Todo/0101-insert-content.md)): a member can insert cells or a chart into a document or a presentation, as a fixed copy or as an element that follows the workbook. The interface delivers a finished table or a PNG picture, never HTML. Hidden rows and columns are left out of a table. Merged cells show their text as long as a part of them is visible, as in the grid. A chart shows the same data as in the workbook.
 
 The service does not calculate. The browser that chooses content stores the finished result with the workbook, up to 200 rows, 50 columns and 1 MiB, or 2 MiB for a picture. After every save, and when an owner or editor opens the workbook, the editor stores the results again that are older than the workbook. So
 

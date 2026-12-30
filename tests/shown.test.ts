@@ -161,6 +161,22 @@ describe('keeping it present', () => {
     }
   });
 
+  it('does not bring back an earlier range after a person chose another one', async () => {
+    const wb = rows();
+    const results = [row(range(wb, 2, 0, 4, 0))];
+    const { sent, shown, save } = setup(wb, results);
+    wb.apply([{ t: 'delete', s: wb.sheets[0].id, axis: 'row', i: 4, n: 1 }]);
+    save();
+    await shown.renew();
+    expect(await shown.choose('one', range(wb, 6, 0, 7, 0))).toBe('stored');
+    expect(last(sent)).toEqual(['r7', 'r8']);
+    wb.undo();
+    save();
+    await shown.renew();
+    expect(last(sent)).toEqual(['r7', 'r8']);
+    expect(sent.at(-1)).toMatchObject({ source: { r1: 7, r2: 8 } });
+  });
+
   it('is back at the start after everything was undone, whatever the changes were', () => {
     let seed = 7;
     const pick = (n: number) => (seed = (seed * 1103515245 + 12345) % 2147483648) % n;

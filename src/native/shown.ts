@@ -51,7 +51,7 @@ export class ShownContent {
   /** Counts what makes earlier knowledge about moves worthless. */
   private epoch = 0;
   /** For each result, what its range went through until its place, so that undo works after a save too. */
-  private trails = new Map<string, { place: number; trail: Trail }>();
+  private trails = new Map<string, { place: number; source: Source; trail: Trail }>();
   private running?: Promise<void>;
   private wanted = false;
   private closed = false;
@@ -185,7 +185,7 @@ export class ShownContent {
     if (!state || epoch !== this.epoch) return true;
     const { wb, revision } = state;
     const known = this.trails.get(stored.id);
-    const trail = known?.place === stored.place ? [...known.trail] : [];
+    const trail = known?.place === stored.place && sameContent(known.source, stored.source) ? [...known.trail] : [];
     let source: Source | undefined = stored.source;
     if (source.kind === 'range') {
       const rect = moved(source.sheet, source, moves, trail);
@@ -204,7 +204,7 @@ export class ShownContent {
     if (body.action === 'later' && stored.state !== 'ready') return true;
     try {
       await change(this.request, route(this.book), 'PUT', body);
-      this.trails.set(stored.id, { place: revision, trail });
+      this.trails.set(stored.id, { place: revision, source: source ?? stored.source, trail });
       return true;
     } catch (error) {
       const status = (error as { status?: number })?.status;
