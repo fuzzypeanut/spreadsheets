@@ -342,9 +342,10 @@ describe('XLSX files as Excel writes them', () => {
     const { wb, report } = await load((x) => {
       const ws = x.addWorksheet('Grid'), style = { style: 'thin' } as const;
       ws.getCell('A1').value = 7;
-      for (let r = 2; r <= 1001; r++) for (let c = 1; c <= 101; c++) ws.getCell(r, c).border = { top: style };
+      for (let r = 2; r <= 1001; r++) for (let c = 1; c <= 101; c++) ws.getCell(r, c).style = { border: { top: style }, alignment: { textRotation: 45 } };
     });
     expect([v(wb, 'A1'), wb.sheets[0].cells.size]).toEqual([7, 1]);
+    expect(wb.sheets[0].meta.dims.rows).toBeLessThan(1001);
     expect(report.lost).toEqual(['Borders and fills of empty cells were not imported, because the workbook would become too large.']);
   });
 

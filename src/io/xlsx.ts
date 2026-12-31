@@ -124,7 +124,8 @@ export async function importXLSX(data: ArrayBuffer, title: string): Promise<{ do
     if (short === undefined) fitted.set(text, (short = fitText(text, lost)));
     return short;
   };
-  const blanks: { s: Sheet; k: number; style: CellStyle }[] = [];
+  const blanks: { s: Sheet; r: number; c: number; style: CellStyle }[] = [];
+  const blankLosses = new Set<string>();
   const countCell = () => {
     if (++cellCount > MAX_CELLS) throw new Error(`The file has more than ${MAX_CELLS.toLocaleString('en-US')} used cells. The file was not imported.`);
   };
@@ -229,11 +230,10 @@ export async function importXLSX(data: ArrayBuffer, title: string): Promise<{ do
       // ExcelJS leaves out cells without a value above, also when they have a border.
       (row as unknown as { _cells: ExcelJSType.Cell[] })._cells.forEach((cell, c) => {
         if (cell.type !== ExcelJS.ValueType.Null || blanks.length > MAX_BLANKS) return;
-        const style = importStyle(cell, lost, theme);
+        const losses = new Set<string>(), style = importStyle(cell, losses, theme);
         if (!style?.borders && !style?.fill) return;
-        blanks.push({ s, k: cellKey(r, c), style });
-        maxR = Math.max(maxR, r + 1);
-        maxC = Math.max(maxC, c + 1);
+        blanks.push({ s, r, c, style });
+        for (const loss of losses) blankLosses.add(loss);
       });
     });
     const own = parts.sheets.get(ws.name.toLowerCase());
@@ -296,10 +296,16 @@ export async function importXLSX(data: ArrayBuffer, title: string): Promise<{ do
   let doc = write();
   if (blanks.length) {
     const fits = blanks.length <= MAX_BLANKS && cellCount + blanks.length <= MAX_CELLS;
-    if (fits) for (const { s, k, style } of blanks) s.cells.set(k, { ...s.cells.get(k), s: style });
+    if (fits) for (const { s, r, c, style } of blanks) {
+      const k = cellKey(r, c), { rows, cols } = s.meta.dims;
+      s.cells.set(k, { ...s.cells.get(k), s: style });
+      s.meta.dims = { rows: Math.min(1_048_576, Math.max(rows, r + 101)), cols: Math.min(16_384, Math.max(cols, c + 3)) };
+    }
     const all = fits ? write() : doc;
-    if (fits && new TextEncoder().encode(JSON.stringify(all)).length <= MAX_WITH_BLANKS) doc = all;
-    else lost.add('Borders and fills of empty cells were not imported, because the workbook would become too large.');
+    if (fits && new TextEncoder().encode(JSON.stringify(all)).length <= MAX_WITH_BLANKS) {
+      doc = all;
+      for (const loss of blankLosses) lost.add(loss);
+    } else lost.add('Borders and fills of empty cells were not imported, because the workbook would become too large.');
   }
   const different = compareResults(doc, stored, macEpoch);
   if (different) lost.add(different);
