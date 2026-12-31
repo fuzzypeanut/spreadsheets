@@ -35,7 +35,7 @@ test.describe('file import and export', () => {
     expect(await shown(page, 'A1', 'Sheet2')).toBe('20');
   });
 
-  // The browser build of ExcelJS exports less than the one of the unit tests.
+  // The entry of ExcelJS in the editor exports less than the one that the unit tests use.
   test('XLSX import keeps the fill and border of an empty cell', async ({ page }) => {
     const book = new ExcelJS.Workbook(), sheet = book.addWorksheet('Plan');
     sheet.getCell('A1').value = 'Name';
