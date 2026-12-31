@@ -637,6 +637,7 @@ export class App {
 
   /** Enter/Tab movement that cycles inside a multi-cell selection. */
   advance(dr: number, dc: number) {
+    this.selectedChart = null;
     const r = this.primary;
     const multi = this.sel.ranges.length === 1 && (r.r1 !== r.r2 || r.c1 !== r.c2) && !this.sheet.mergeAt(r.r1, r.c1);
     if (!multi) return this.move(dr, dc);

@@ -388,6 +388,13 @@ async function limits() {
   await go('B2');
   await page.keyboard.press('Delete');
   assert.equal(await bar.inputValue(), '');
+  for (const key of ['Tab', 'Enter']) {
+    await go('A1:B2');
+    await page.mouse.click(box.x + 560, box.y + 260);
+    await chart.waitFor({timeout:5000});
+    await page.keyboard.press(key);
+    await chart.waitFor({state:'detached', timeout:5000});
+  }
   await page.mouse.click(box.x + 560, box.y + 260);
   await chart.waitFor({timeout:5000});
   await page.keyboard.press('Delete');
