@@ -135,6 +135,8 @@ function column(m: Matrix, j: number): Scalar[] {
 }
 
 function vhlookup(args: Value[], ctx: FnCtx, vertical: boolean): Value {
+  // An argument may have been a lookup too. Its cell is not the result of this one.
+  if (ctx.found) ctx.found.cell = undefined;
   const needle = toScalar(args[0], ctx);
   if (isError(needle)) return needle;
   const table = vertical && args[1] instanceof RefValue ? clampRef(args[1], ctx, false) : null;

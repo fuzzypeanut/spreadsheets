@@ -1,7 +1,7 @@
 // Expression evaluator: turns an AST into a Value.
 import type { Node, RefInfo } from './parser';
 import { err, FormulaError, isError, LimitError, RefValue, MAX_COLS, MAX_ROWS, type Matrix, type Rect, type Scalar, type Value } from './types';
-import { FUNCTIONS, toMatrix, toNumber, toText, compareScalars, round15, type FnCtx, type FnImpl, type LazyImpl, type FormatHint } from './functions/registry';
+import { FUNCTIONS, toMatrix, toNumber, toText, compareScalars, round15, type FnCtx, type FnImpl, type LazyImpl, type FormatHint, type Found } from './functions/registry';
 import './functions/math';
 import './functions/text';
 import './functions/lookup';
@@ -214,7 +214,7 @@ export function evaluate(node: Node, ctx: EvalCtx): Value {
       if (special && arity(node.name, node.args.length) === null) return special(node.args, ctx);
       if (!ctx.found || !LOOKUPS.has(node.name)) return callFunction(node.name, node.args, ctx);
       ctx.found.cell = undefined;
-      const v = callFunction(node.name, node.args, ctx), cell = v instanceof RefValue ? v : ctx.found.cell;
+      const v = callFunction(node.name, node.args, ctx), cell = v instanceof RefValue ? v : /^[VH]LOOKUP$/.test(node.name) ? ctx.found.cell : undefined;
       if (cell) ctx.found.cells.set(node, cell);
       return v;
     }
@@ -322,7 +322,10 @@ function callFunction(name: string, argNodes: Node[], ctx: EvalCtx): Value {
   const wrong = arity(def.name, argNodes.length);
   if (wrong) return wrong;
   if (def.kind === 'lazy') {
-    const thunks = argNodes.map((a) => () => evaluate(a, ctx));
+    const thunks = argNodes.map((a) => () => {
+      if (ctx.found && def.name === 'IF') (ctx.found.taken ??= new Set()).add(a);
+      return evaluate(a, ctx);
+    });
     return (def.impl as LazyImpl)(thunks, ctx);
   }
   const args = argNodes.map((a) => evaluate(a, ctx));
@@ -522,24 +525,24 @@ export function canFill(node: Node, name: (name: string) => Rect | undefined, va
 
 const LOOKUPS = new Set(['VLOOKUP', 'HLOOKUP', 'XLOOKUP', 'INDEX']);
 /** The arguments that a result takes its format from, not those that only select: the dates of SUMIF(dates, ">0", amounts). */
-const FORMAT_FROM: Record<string, (args: Node[]) => Node[]> = {
+const FORMAT_FROM: Record<string, (args: Node[], found: Found) => Node[]> = {
   ...Object.fromEntries(['MAX', 'MIN', 'SUM', 'AVERAGE', 'MEDIAN', 'IFERROR'].map((name) => [name, (args: Node[]) => args])),
   ...Object.fromEntries(['ROUND', 'LARGE', 'SMALL', 'SUMIFS', 'AVERAGEIFS', 'MAXIFS', 'MINIFS'].map((name) => [name, (args: Node[]) => args.slice(0, 1)])),
   ...Object.fromEntries(['SUMIF', 'AVERAGEIF'].map((name) => [name, (args: Node[]) => [args[2] ?? args[0]]])),
-  IF: (args) => args.slice(1),
+  IF: (args, found) => args.slice(1).filter((a) => found.taken?.has(a)),
 };
 
 /** Infer a display format for the result of a formula that was just calculated. */
-export function inferHint(node: Node, refHint: (ref: RefInfo | RefValue) => FormatHint | undefined, found: Map<unknown, RefValue>): FormatHint | undefined {
+export function inferHint(node: Node, refHint: (ref: RefInfo | RefValue) => FormatHint | undefined, found: Found): FormatHint | undefined {
   switch (node.t) {
     case 'fn': {
       const def = FUNCTIONS.get(node.name);
       if (def?.hint) return def.hint;
       if (LOOKUPS.has(node.name)) {
-        const cell = found.get(node);
+        const cell = found.cells.get(node);
         return cell && refHint(cell);
       }
-      for (const a of FORMAT_FROM[node.name]?.(node.args) ?? []) {
+      for (const a of FORMAT_FROM[node.name]?.(node.args, found) ?? []) {
         const h = inferHint(a, refHint, found);
         if (h) return h;
       }

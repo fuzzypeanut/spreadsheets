@@ -1448,7 +1448,7 @@ export class Engine implements EvalHost {
     else if (this.limited.size && (c.cost > FREE_READS || cost > FREE_READS || limited)) this.unsettled = true;
     c.state = CLEAN;
     // Only now it is known which cell a lookup returned, and the cells that the formula reads have their formats.
-    const hint = c.ast && inferHint(c.ast, (ref) => this.refHint(ref, c.st.id), found.cells);
+    const hint = c.ast && inferHint(c.ast, (ref) => this.refHint(ref, c.st.id), found);
     if (hint) c.st.hints.set(c.k, HINT_FORMATS[hint]);
     else c.st.hints.delete(c.k);
     this.bump(c.st, c.row, c.col);

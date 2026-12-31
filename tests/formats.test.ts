@@ -29,6 +29,11 @@ const AMOUNTS: Record<string, string> = {
   '=ROUND(VLOOKUP(A1,A1:B2,2,0),0)': '251',
   '=VLOOKUP(A2,A1:B2,2,0)+1': '18641',
   '=IF(A1,B2,0)': '18640',
+  '=IF(B1>1000,A2,B2)': '18640',
+  '=IF(B1>1000,A2,IF(B1>1000,A1,B2))+1': '18641',
+  '=IF(B1>1000,A2)': 'FALSE',
+  '=IFERROR(VLOOKUP(VLOOKUP(A1,A1:A2,1,0),B1:C2,2,0),B2)': '18640',
+  '=XLOOKUP(VLOOKUP(A1,A1:A2,1,0),B1:B2,C1:C2,5)': '5',
 };
 const DATES: Record<string, string> = {
   '=VLOOKUP(B2,B1:C2,2,0)': 'C2',
@@ -41,6 +46,8 @@ const DATES: Record<string, string> = {
   '=SUMIF(A1:A1,">0")': 'A1',
   '=MAX(A1:A2)': 'A2',
   '=IF(B1>0,A2,"")': 'A2',
+  '=IF(B1>1000,B2,A2)': 'A2',
+  '=VLOOKUP(VLOOKUP("car",{"car",18640},2,0),B1:C2,2,0)': 'C2',
 };
 const at = (i: number) => 'F' + (i + 1);
 const sheet = () => {

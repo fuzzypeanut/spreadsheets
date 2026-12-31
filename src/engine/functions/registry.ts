@@ -44,6 +44,8 @@ export interface Found {
   /** The cell of the last VLOOKUP or HLOOKUP, which return a value. */
   cell?: RefValue;
   cells: Map<unknown, RefValue>;
+  /** The arguments of IF that were calculated. */
+  taken?: Set<unknown>;
 }
 
 export type FnImpl = (args: Value[], ctx: FnCtx) => Value;
