@@ -94,6 +94,15 @@ async function editor() {
   const toggle = page.getByTestId('theme-toggle');
   const workspace = theme => page.evaluate(value => { document.documentElement.dataset.theme = value; }, theme);
   await shown('light');
+  // "System" is the setting of the computer, also when it changes while the workbook is open.
+  await workspace('system');
+  const paper = () => page.getByTestId('grid-canvas').evaluate(grid => grid.getContext('2d').getImageData(grid.width / 2, grid.height / 2, 1, 1).data[0]);
+  for (const colorScheme of ['dark', 'light']) {
+    await page.emulateMedia({colorScheme});
+    await shown(colorScheme);
+    await page.waitForTimeout(200);
+    assert.equal(await paper() > 128, colorScheme === 'light');
+  }
   await workspace('dark');
   await shown('dark');
   await page.locator('[data-testid=theme-toggle][title="Light theme"]').waitFor();
@@ -104,6 +113,8 @@ async function editor() {
   await workspace('light');
   await workspace('dark');
   await shown('light');
+  // The colors of the Shell follow the member's own choice.
+  await page.locator('.fp-sheets.fp-theme-preview[data-theme=light]').waitFor();
   const menu = async label => {
     await page.getByText('View', {exact:true}).first().click();
     await page.getByText('Theme', {exact:true}).first().hover();
