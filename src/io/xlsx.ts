@@ -52,6 +52,9 @@ const MAX_TEXT = 32_768; // bytes
 const MAX_SOURCE = 16_384;
 /** Cells of all array formulas in a file. */
 const MAX_ARRAY = 1_000_000;
+/** Empty cells whose borders and fills are kept. Formats alone must not make a workbook too large to store. */
+const MAX_BLANKS = 100_000;
+const MAX_WITH_BLANKS = 12 * 1024 * 1024;
 /** Characters in all cells of a file. Many cells can point to one long text or share one long formula. */
 const MAX_CHARACTERS = 50_000_000;
 const MAX_NAME_DEPTH = 64;
@@ -121,6 +124,7 @@ export async function importXLSX(data: ArrayBuffer, title: string): Promise<{ do
     if (short === undefined) fitted.set(text, (short = fitText(text, lost)));
     return short;
   };
+  const blanks: { s: Sheet; k: number; style: CellStyle }[] = [];
   const countCell = () => {
     if (++cellCount > MAX_CELLS) throw new Error(`The file has more than ${MAX_CELLS.toLocaleString('en-US')} used cells. The file was not imported.`);
   };
@@ -222,6 +226,15 @@ export async function importXLSX(data: ArrayBuffer, title: string): Promise<{ do
           maxC = Math.max(maxC, c + 1);
         }
       });
+      // ExcelJS leaves out cells without a value above, also when they have a border.
+      (row as unknown as { _cells: ExcelJSType.Cell[] })._cells.forEach((cell, c) => {
+        if (cell.type !== ExcelJS.ValueType.Null || blanks.length > MAX_BLANKS) return;
+        const style = importStyle(cell, lost, theme);
+        if (!style?.borders && !style?.fill) return;
+        blanks.push({ s, k: cellKey(r, c), style });
+        maxR = Math.max(maxR, r + 1);
+        maxC = Math.max(maxC, c + 1);
+      });
     });
     const own = parts.sheets.get(ws.name.toLowerCase());
     for (const { ref, text } of own?.notes ?? []) {
@@ -279,7 +292,15 @@ export async function importXLSX(data: ArrayBuffer, title: string): Promise<{ do
 
   notes.add('Charts, images, pivot tables and threaded comments are outside the XLSX import subset.');
   if (!sheets.length) throw new Error('The XLSX file contains no usable worksheets.');
-  const doc: WorkbookJSON = { format: 'fuzzypeanut-sheets', version: 1, title, sheets: sheets.map((s) => s.toJSON()), names };
+  const write = (): WorkbookJSON => ({ format: 'fuzzypeanut-sheets', version: 1, title, sheets: sheets.map((s) => s.toJSON()), names });
+  let doc = write();
+  if (blanks.length) {
+    const fits = blanks.length <= MAX_BLANKS && cellCount + blanks.length <= MAX_CELLS;
+    if (fits) for (const { s, k, style } of blanks) s.cells.set(k, { ...s.cells.get(k), s: style });
+    const all = fits ? write() : doc;
+    if (fits && new TextEncoder().encode(JSON.stringify(all)).length <= MAX_WITH_BLANKS) doc = all;
+    else lost.add('Borders and fills of empty cells were not imported, because the workbook would become too large.');
+  }
   const different = compareResults(doc, stored, macEpoch);
   if (different) lost.add(different);
   return {

@@ -73,7 +73,10 @@ Preserved in both directions (covered by `tests/io.test.ts`):
 - Number formats, fonts (name, size, bold, italic, underline, strike, colour),
   solid fills, horizontal/vertical alignment, wrapping, borders (thin, medium,
   thick, dashed, dotted, double; other Excel styles map to the nearest). Theme
-  and indexed colours are imported as the colour they show.
+  and indexed colours are imported as the colour they show. An empty cell keeps
+  its format when it has a border or a fill, unless a file has more than 100,000
+  such cells or the workbook would be larger than 12 MiB with them. The import
+  report says so.
 - Merged cells, column widths, row heights, hidden rows/columns, frozen panes,
   gridline visibility.
 - Named ranges (single rectangular ranges).

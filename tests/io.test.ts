@@ -318,6 +318,36 @@ describe('XLSX files as Excel writes them', () => {
     expect(report.lost).toEqual([]);
   });
 
+  it('keeps the borders and fills of empty cells', async () => {
+    const line = { style: 'thin', color: { argb: 'FF0000FF' } } as const;
+    const { wb, report } = await load((x) => {
+      const ws = x.addWorksheet('Form');
+      ws.getCell('A1').value = 'Name';
+      ws.getCell('C2').border = { bottom: line };
+      ws.getCell('D150').fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFFFFF00' } };
+      ws.getCell('E2').font = { name: 'Georgia', size: 14 };
+      ws.getCell('C2').note = 'Fill in';
+    });
+    const sheet = wb.sheets[0];
+    expect(sheet.get(1, 2)).toEqual({ s: { borders: { bottom: { style: 'thin', color: '#0000ff' } } }, note: 'Fill in' });
+    expect(sheet.get(149, 3)).toEqual({ s: { fill: '#ffff00' } });
+    expect(sheet.get(1, 4)).toBeUndefined();
+    expect(sheet.meta.dims.rows).toBeGreaterThan(150);
+    expect(report.lost).toEqual([]);
+    const { wb: back } = await roundTrip(wb);
+    expect([back.sheets[0].get(1, 2)!.s!.borders, back.sheets[0].get(149, 3)!.s!.fill]).toEqual([{ bottom: { style: 'thin', color: '#0000ff' } }, '#ffff00']);
+  });
+
+  it('imports the values of a file whose empty cells have too many borders', async () => {
+    const { wb, report } = await load((x) => {
+      const ws = x.addWorksheet('Grid'), style = { style: 'thin' } as const;
+      ws.getCell('A1').value = 7;
+      for (let r = 2; r <= 1001; r++) for (let c = 1; c <= 101; c++) ws.getCell(r, c).border = { top: style };
+    });
+    expect([v(wb, 'A1'), wb.sheets[0].cells.size]).toEqual([7, 1]);
+    expect(report.lost).toEqual(['Borders and fills of empty cells were not imported, because the workbook would become too large.']);
+  });
+
   it('escapes quotes in text rules', async () => {
     const wb = book({ A1: 'say "hi"' });
     const at = { ranges: [{ r1: 0, c1: 0, r2: 0, c2: 0 }], style: { bold: true } };
