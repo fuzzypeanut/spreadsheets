@@ -54,6 +54,8 @@ const MAX_SOURCE = 16_384;
 const MAX_ARRAY = 1_000_000;
 /** Empty cells whose borders and fills are kept. Formats alone must not make a workbook too large to store. */
 const MAX_BLANKS = 100_000;
+/** ValueType.Null of ExcelJS. Its browser build, which the editor uses, does not export ValueType. */
+const NO_VALUE = 0;
 const MAX_WITH_BLANKS = 12 * 1024 * 1024;
 /** Characters in all cells of a file. Many cells can point to one long text or share one long formula. */
 const MAX_CHARACTERS = 50_000_000;
@@ -229,7 +231,7 @@ export async function importXLSX(data: ArrayBuffer, title: string): Promise<{ do
       });
       // ExcelJS leaves out cells without a value above, also when they have a border.
       (row as unknown as { _cells: ExcelJSType.Cell[] })._cells.forEach((cell, c) => {
-        if (cell.type !== ExcelJS.ValueType.Null || blanks.length > MAX_BLANKS) return;
+        if (cell.type !== NO_VALUE || blanks.length > MAX_BLANKS) return;
         const losses = new Set<string>(), style = importStyle(cell, losses, theme);
         if (!style?.borders && !style?.fill) return;
         blanks.push({ s, r, c, style });

@@ -1,5 +1,6 @@
 import { test, expect } from '@playwright/test';
 import { readFileSync } from 'node:fs';
+import ExcelJS from 'exceljs';
 import { open, enter, shown, raw, menu } from './helpers';
 
 test.describe('file import and export', () => {
@@ -32,6 +33,24 @@ test.describe('file import and export', () => {
     expect(await shown(page, 'A4')).toBe('10');
     expect(await shown(page, 'B2')).toBe('12.5%');
     expect(await shown(page, 'A1', 'Sheet2')).toBe('20');
+  });
+
+  // The browser build of ExcelJS exports less than the one of the unit tests.
+  test('XLSX import keeps the fill and border of an empty cell', async ({ page }) => {
+    const book = new ExcelJS.Workbook(), sheet = book.addWorksheet('Plan');
+    sheet.getCell('A1').value = 'Name';
+    sheet.getCell('B2').fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFFFFF00' } };
+    sheet.getCell('B2').border = { bottom: { style: 'thin', color: { argb: 'FF000000' } } };
+    await open(page);
+    const chooser = page.waitForEvent('filechooser');
+    await menu(page, 'File', 'Import');
+    await (await chooser).setFiles({ name: 'plan.xlsx', mimeType: 'application/octet-stream', buffer: Buffer.from(await book.xlsx.writeBuffer()) });
+    await page.getByRole('button', { name: 'Open as new spreadsheet' }).click();
+    await expect(page.getByTestId('doc-title')).toHaveValue('plan');
+    expect(await shown(page, 'A1')).toBe('Name');
+    const style = await page.evaluate(() => (window as any).__fpSheets.sheet.get(1, 1)?.s);
+    expect(style?.fill?.toLowerCase()).toBe('#ffff00');
+    expect(style?.borders?.bottom?.style).toBe('thin');
   });
 
   test('CSV export contains displayed values', async ({ page }) => {
