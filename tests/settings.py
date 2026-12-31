@@ -55,6 +55,7 @@ def prepare():
     write("gateway-ca.crt", (root/"ca.crt").read_text())
     write("application.json", dict(databaseUrl=(root/"spreadsheets-runtime").read_text(),
             authorizationOrigin="https://fp-client:8443", workloadIdentity=workload, organization="org-first",
+            services={"origin":"https://gateway-services:8445"},
             audit=dict(issuer=workload,origin="https://fp-client:8443",key=encoded((root/"readiness.pk8").read_bytes()))))
     write("application-second.json", {**json.loads((root/"application.json").read_text()), "organization":"org-second"})
     return
