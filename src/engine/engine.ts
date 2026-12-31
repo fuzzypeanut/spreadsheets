@@ -8,7 +8,7 @@ import { parseFormula, ParseError, type Node, type RefInfo } from './parser';
 import { canFill, evaluate, collectDeps, inferHint, resolveRef } from './evaluator';
 import { err, FormulaError, isError, LimitError, RefValue, UNCALCULATED, MAX_COLS, MAX_ROWS, rectsIntersect, type Scalar, type Value, type Rect, type Matrix } from './types';
 import { MarkedRows, RangePool, SheetRanges, SHARED_FROM } from './ranges';
-import { toMatrix, type EvalHost, type FormatHint } from './functions/registry';
+import { toMatrix, type EvalHost, type FormatHint, type Found } from './functions/registry';
 import { isDateFormat } from './format';
 
 export interface RawCell {
@@ -712,6 +712,7 @@ export class Engine implements EvalHost {
   /** Display format inferred for a formula cell (e.g. a date from DATE()). */
   inferredFormat(sheetId: string, row: number, col: number): string | undefined {
     const s = this.sheets.get(sheetId);
+    if (s?.formulas.has(row * MAX_COLS + col)) this.getCellValue(sheetId, row, col); // calculates the cell first if it is pending
     return s && s.hints.size ? s.hints.get(row * MAX_COLS + col) : undefined;
   }
 
@@ -884,9 +885,6 @@ export class Engine implements EvalHost {
       if (this.unlinked.size) this.unsettled = true;
       if (c.volatile) this.volatile.add(id);
       if (c.volatile && /\b(OFFSET|INDIRECT)\s*\(/i.test(f)) this.dynamic.add(c);
-      const hint = inferHint(c.ast, (ref: RefInfo) => this.refHint(ref, sheetId));
-      if (hint) st.hints.set(k, HINT_FORMATS[hint]);
-      else st.hints.delete(k);
     }
     st.formulas.set(k, c);
     if (/\b(SUBTOTAL|AGGREGATE)\s*\(/i.test(f)) {
@@ -938,8 +936,8 @@ export class Engine implements EvalHost {
     this.repriced = true;
   }
 
-  private refHint(ref: RefInfo, sheetId: string): FormatHint | undefined {
-    const sid = ref.sheet !== undefined ? this.src.sheetIdByName(ref.sheet) : sheetId;
+  private refHint(ref: RefInfo | RefValue, sheetId: string): FormatHint | undefined {
+    const sid = ref instanceof RefValue ? ref.sheetId : ref.sheet !== undefined ? this.src.sheetIdByName(ref.sheet) : sheetId;
     if (!sid) return undefined;
     const k = ref.r1 * MAX_COLS + ref.c1;
     const fmt = this.src.sheetCells(sid)?.get(k)?.s?.fmt ?? this.sheets.get(sid)?.hints.get(k);
@@ -1399,7 +1397,8 @@ export class Engine implements EvalHost {
     if (c.state === PENDING) this.decPending(c.st, c.col);
     c.state = COMPUTING;
     this.evalCount++;
-    const ctx = { host: this, sheetId: c.st.id, row: c.row, col: c.col };
+    const found: Found = { cells: new Map() };
+    const ctx = { host: this, sheetId: c.st.id, row: c.row, col: c.col, found };
     const outer = this.current, outerMissed = this.missed;
     let missed = false;
     this.missed = false;
@@ -1448,6 +1447,10 @@ export class Engine implements EvalHost {
     if (stopped && c.linked && !c.tooLarge) this.unsettled = true;
     else if (this.limited.size && (c.cost > FREE_READS || cost > FREE_READS || limited)) this.unsettled = true;
     c.state = CLEAN;
+    // Only now it is known which cell a lookup returned, and the cells that the formula reads have their formats.
+    const hint = c.ast && inferHint(c.ast, (ref) => this.refHint(ref, c.st.id), found.cells);
+    if (hint) c.st.hints.set(c.k, HINT_FORMATS[hint]);
+    else c.st.hints.delete(c.k);
     this.bump(c.st, c.row, c.col);
     const values = c.st.values;
     if (Array.isArray(result)) {

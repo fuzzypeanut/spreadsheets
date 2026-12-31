@@ -2,7 +2,7 @@
   import { onMount } from 'svelte';
   import type { App } from './state.svelte';
   import { Geometry } from '../render/geometry';
-  import { GridRenderer, readTheme, fontFor, type Theme } from '../render/renderer';
+  import { GridRenderer, readTheme, fontFor, textOn, type Theme } from '../render/renderer';
   import { CondFormatter, validationAt, whyInvalid } from '../model/rules';
   import { isError, normRect, type Rect } from '../engine/types';
   import { chartData } from '../model/chartdata';
@@ -29,7 +29,7 @@
   let chartDrag = $state<{ id: string; x: number; y: number; w: number; h: number } | null>(null);
   let addCount = $state(1000);
   let renderer: GridRenderer | null = null;
-  let theme: Theme | null = null;
+  let theme = $state.raw<Theme | null>(null);
   let themeKey = '';
   let cf = new CondFormatter(app.wb);
   let cfWb = app.wb;
@@ -196,7 +196,7 @@
     void app.version;
     const rc = cellRect(pos.row, pos.col);
     const st = app.sheet.get(pos.row, pos.col)?.s;
-    return { ...rc, font: fontFor(st, app.zoom), align: st?.halign ?? 'left', fill: st?.fill, color: st?.color };
+    return { ...rc, font: fontFor(st, app.zoom), align: st?.halign ?? 'left', fill: st?.fill, color: st?.color ?? (st?.fill && theme ? textOn(st.fill, theme.text) : undefined) };
   });
 
   function clampHit(x: number, y: number) {

@@ -212,7 +212,11 @@ export function evaluate(node: Node, ctx: EvalCtx): Value {
       if (local instanceof Lambda) return call(local, node.args.map((a) => () => evaluate(a, ctx)));
       const special = SPECIAL[node.name];
       if (special && arity(node.name, node.args.length) === null) return special(node.args, ctx);
-      return callFunction(node.name, node.args, ctx);
+      if (!ctx.found || !LOOKUPS.has(node.name)) return callFunction(node.name, node.args, ctx);
+      ctx.found.cell = undefined;
+      const v = callFunction(node.name, node.args, ctx), cell = v instanceof RefValue ? v : ctx.found.cell;
+      if (cell) ctx.found.cells.set(node, cell);
+      return v;
     }
   }
 }
@@ -516,17 +520,28 @@ export function canFill(node: Node, name: (name: string) => Rect | undefined, va
   return fills(node, new Map());
 }
 
-/** Infer a display format for a formula result from its top-level function. */
-export function inferHint(node: Node, refHint: (ref: RefInfo) => FormatHint | undefined): FormatHint | undefined {
+const LOOKUPS = new Set(['VLOOKUP', 'HLOOKUP', 'XLOOKUP', 'INDEX']);
+/** The arguments that a result takes its format from, not those that only select: the dates of SUMIF(dates, ">0", amounts). */
+const FORMAT_FROM: Record<string, (args: Node[]) => Node[]> = {
+  ...Object.fromEntries(['MAX', 'MIN', 'SUM', 'AVERAGE', 'MEDIAN', 'IFERROR'].map((name) => [name, (args: Node[]) => args])),
+  ...Object.fromEntries(['ROUND', 'LARGE', 'SMALL', 'SUMIFS', 'AVERAGEIFS', 'MAXIFS', 'MINIFS'].map((name) => [name, (args: Node[]) => args.slice(0, 1)])),
+  ...Object.fromEntries(['SUMIF', 'AVERAGEIF'].map((name) => [name, (args: Node[]) => [args[2] ?? args[0]]])),
+  IF: (args) => args.slice(1),
+};
+
+/** Infer a display format for the result of a formula that was just calculated. */
+export function inferHint(node: Node, refHint: (ref: RefInfo | RefValue) => FormatHint | undefined, found: Map<unknown, RefValue>): FormatHint | undefined {
   switch (node.t) {
     case 'fn': {
       const def = FUNCTIONS.get(node.name);
       if (def?.hint) return def.hint;
-      if (['MAX', 'MIN', 'SUM', 'AVERAGE', 'MEDIAN', 'ROUND', 'IF', 'IFERROR', 'VLOOKUP', 'HLOOKUP', 'XLOOKUP', 'INDEX', 'LARGE', 'SMALL', 'SUMIF', 'SUMIFS', 'AVERAGEIF', 'AVERAGEIFS', 'MAXIFS', 'MINIFS'].includes(node.name)) {
-        for (const a of node.args) {
-          const h = inferHint(a, refHint);
-          if (h) return h;
-        }
+      if (LOOKUPS.has(node.name)) {
+        const cell = found.get(node);
+        return cell && refHint(cell);
+      }
+      for (const a of FORMAT_FROM[node.name]?.(node.args) ?? []) {
+        const h = inferHint(a, refHint, found);
+        if (h) return h;
       }
       return undefined;
     }
@@ -534,19 +549,19 @@ export function inferHint(node: Node, refHint: (ref: RefInfo) => FormatHint | un
       return refHint(node.ref);
     case 'bin': {
       if (node.op === '+' || node.op === '-') {
-        const a = inferHint(node.a, refHint);
-        const b = inferHint(node.b, refHint);
+        const a = inferHint(node.a, refHint, found);
+        const b = inferHint(node.b, refHint, found);
         if (node.op === '-' && (a === 'date' || a === 'datetime') && (b === 'date' || b === 'datetime')) return undefined;
         return a ?? b;
       }
       if (node.op === '*' || node.op === '/') {
-        const a = inferHint(node.a, refHint);
+        const a = inferHint(node.a, refHint, found);
         return a === 'currency' ? a : undefined;
       }
       return undefined;
     }
     case 'un':
-      return inferHint(node.a, refHint);
+      return inferHint(node.a, refHint, found);
   }
   return undefined;
 }

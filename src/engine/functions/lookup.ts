@@ -151,6 +151,10 @@ function vhlookup(args: Value[], ctx: FnCtx, vertical: boolean): Value {
   const first = keys ?? listVector(column(m, 0), true);
   const i = sorted ? approxAsc(first, needle, ctx) : findExact(first, needle, true);
   if (i < 0) return err('#N/A', `Did not find value '${toText(needle)}' in ${vertical ? 'VLOOKUP' : 'HLOOKUP'} evaluation.`);
+  if (ctx.found && args[1] instanceof RefValue) {
+    const { sheetId, r1, c1 } = args[1], [r, c] = vertical ? [r1 + i, c1 + k - 1] : [r1 + k - 1, c1 + i];
+    ctx.found.cell = new RefValue(sheetId, r, c, r, c);
+  }
   return keys ? ctx.host.getCellValue(table!.sheetId, table!.r1 + i, table!.c1 + k - 1) : m[i][k - 1];
 }
 

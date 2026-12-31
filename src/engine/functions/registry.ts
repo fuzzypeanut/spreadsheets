@@ -37,6 +37,13 @@ export interface FnCtx {
   sheetId: string;
   row: number;
   col: number;
+  /** Where lookups found their results, for the number format of the formula. */
+  found?: Found;
+}
+export interface Found {
+  /** The cell of the last VLOOKUP or HLOOKUP, which return a value. */
+  cell?: RefValue;
+  cells: Map<unknown, RefValue>;
 }
 
 export type FnImpl = (args: Value[], ctx: FnCtx) => Value;
