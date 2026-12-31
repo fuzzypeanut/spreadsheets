@@ -38,14 +38,27 @@ export async function mount(target:HTMLElement,context:Context) {
   // Without a choice, the editor follows the workspace theme.
   let choice = preferences.read<ThemeChoice>('theme', 'system');
   let themeChanged = () => {};
-  const currentTheme = () => (choice === 'system' ? document.documentElement.dataset.theme : choice) === 'dark' ? 'dark' : 'light';
-  const setTheme = () => {root.dataset.theme=currentTheme();themeChanged();};
+  const computer = matchMedia('(prefers-color-scheme: dark)');
+  const workspaceTheme = () => {
+    const theme = document.documentElement.dataset.theme;
+    // The theme "System" of the workspace is the setting of the computer.
+    return theme === 'dark' || (theme !== 'light' && computer.matches) ? 'dark' : 'light';
+  };
+  const currentTheme = () => choice === 'dark' || choice === 'light' ? choice : workspaceTheme();
+  const setTheme = () => {
+    root.dataset.theme=currentTheme();
+    // With this class of the Shell its colors are those of the member's own choice.
+    root.classList.toggle('fp-theme-preview',!!route&&currentTheme()!==workspaceTheme());
+    themeChanged();
+  };
   const theme = new MutationObserver(setTheme);
   setTheme();
   theme.observe(document.documentElement,{attributes:true,attributeFilter:['data-theme']});
+  computer.addEventListener('change',setTheme);
   const dispose=()=>{
     document.adoptedStyleSheets=document.adoptedStyleSheets.filter(candidate=>candidate!==stylesheet);
     theme.disconnect();
+    computer.removeEventListener('change',setTheme);
     preferences.dispose();
     root.remove();
   };
